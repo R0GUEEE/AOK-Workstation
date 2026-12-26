@@ -764,6 +764,8 @@ int pipe_create_pair(struct fd **read_end, struct fd **write_end,
         qword_t shared_inode);
 // this is for the "wtf is apple smoking" section
 bool is_adhoc_fd(struct fd *fd);
+// What statfs(2) calls the filesystem such an fd is on, 0 for any other fd.
+dword_t adhoc_statfs_type(struct fd *fd);
 
 // filesystems
 extern const struct fs_ops procfs;

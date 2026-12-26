@@ -997,41 +997,49 @@ int_t sys_setgroups_guest(dword_t size, guest_addr_t list) {
 
 #include "kernel/getset/ids16.inc"
 
-// this does not really work
 int_t sys_capget(addr_t header_addr, addr_t data_addr) {
     return sys_capget_guest(header_addr, data_addr);
 }
 
+// Any task's, as Linux has it (getpcaps). Without a place for the answer it is
+// a question about the version, which is answered in the header.
 int_t sys_capget_guest(guest_addr_t header_addr, guest_addr_t data_addr) {
     STRACE("capget(%#llx, %#llx)", (unsigned long long) header_addr, (unsigned long long) data_addr);
     struct cap_user_header_ header;
-    if (user_read(header_addr, &header, sizeof(header)))
+    if (user_read(header_addr, &header.version, sizeof(header.version)))
         return _EFAULT;
     int count = cap_data_count(header.version);
     if (count < 0) {
         header.version = _LINUX_CAPABILITY_VERSION_3_;
-        if (user_write(header_addr, &header, sizeof(header)))
+        if (user_write(header_addr, &header.version, sizeof(header.version)))
             return _EFAULT;
+        return data_addr == 0 ? 0 : _EINVAL;
+    }
+    if (data_addr == 0)
+        return 0;
+    if (user_read(header_addr, &header, sizeof(header)))
+        return _EFAULT;
+    if (header.pid < 0)
         return _EINVAL;
-    }
-    // Accept the tgid too: glibc/systemd pass getpid() (the tgid) here,
-    // while current->pid is the tid.
-    if (header.pid != 0 && current_pid_global(header.pid) != current->pid && current_pid_global(header.pid) != current->tgid)
-        return _EPERM;
 
-    struct cap_user_data_ data[2] = {};
-    data[0].effective = current->cap_effective[0];
-    data[0].permitted = current->cap_permitted[0];
-    data[0].inheritable = current->cap_inheritable[0];
-    if (count > 1) {
-        data[1].effective = current->cap_effective[1];
-        data[1].permitted = current->cap_permitted[1];
-        data[1].inheritable = current->cap_inheritable[1];
+    struct cap_user_data_ data[2];
+    lock(&pids_lock, 0);
+    struct task *task = header.pid == 0 ? current : pid_get_task(current_pid_global(header.pid));
+    if (task == NULL) {
+        unlock(&pids_lock);
+        return _ESRCH;
     }
+    for (int i = 0; i < 2; i++) {
+        data[i].effective = task->cap_effective[i];
+        data[i].permitted = task->cap_permitted[i];
+        data[i].inheritable = task->cap_inheritable[i];
+    }
+    unlock(&pids_lock);
     if (user_write(data_addr, data, sizeof(data[0]) * count))
         return _EFAULT;
     return 0;
 }
+
 int_t sys_capset(addr_t header_addr, addr_t data_addr) {
     return sys_capset_guest(header_addr, data_addr);
 }

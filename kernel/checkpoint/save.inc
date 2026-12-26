@@ -213,11 +213,27 @@ static int ckpt_pipe_drain(struct fd *fd, char **out, uint64_t *len) {
     *out = NULL;
     *len = 0;
     int avail = 0;
-    if (ioctl(fd->real_fd, FIONREAD, &avail) < 0 || avail <= 0)
+    if (ioctl(fd->real_fd, FIONREAD, &avail) < 0 || avail < 0)
+        avail = 0;
+    // One that tee(2) has looked at keeps its front in AOK (fs/pipe.h), and
+    // looking at the rest takes nothing away.
+    size_t ahead = pipe_ahead_size(&fd->pipe_ahead);
+    if (ahead + (size_t) avail == 0)
         return 0;
-    char *buf = malloc((size_t) avail);
+    char *buf = malloc(ahead + (size_t) avail);
     if (buf == NULL)
         return _ENOMEM;
+    if (ahead > 0) {
+        bool moved;
+        ssize_t all = pipe_ahead_peek(&fd->pipe_ahead, fd->real_fd, buf, ahead + (size_t) avail, &moved);
+        if (all < 0) {
+            free(buf);
+            return _ENOMEM;
+        }
+        *out = buf;
+        *len = (uint64_t) all;
+        return 0;
+    }
     ssize_t got = read(fd->real_fd, buf, (size_t) avail);
     if (got <= 0) {
         free(buf);

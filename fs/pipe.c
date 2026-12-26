@@ -1,9 +1,137 @@
+#include <errno.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernel/calls.h"
 #include "fs/fd.h"
+#include "fs/pipe.h"
 #include "fs/real.h"
 #include "debug.h"
+
+struct pipe_ahead_bytes {
+    lock_t lock;
+    char *buf;
+    size_t cap;
+    size_t start, size;
+};
+
+ssize_t pipe_ahead_read(struct pipe_ahead *ahead, int real_fd, void *buf, size_t size) {
+    atomic_fetch_add(&ahead->reading, 1);
+    struct pipe_ahead_bytes *bytes = atomic_load(&ahead->bytes);
+    if (bytes == NULL) {
+        ssize_t res = read(real_fd, buf, size);
+        int err = errno;
+        atomic_fetch_sub(&ahead->reading, 1);
+        errno = err;
+        return res;
+    }
+    atomic_fetch_sub(&ahead->reading, 1);
+
+    lock(&bytes->lock, 0);
+    size_t n = size < bytes->size ? size : bytes->size;
+    if (n > 0) {
+        memcpy(buf, bytes->buf + bytes->start, n);
+        bytes->start += n;
+        bytes->size -= n;
+    }
+    ssize_t res = (ssize_t) n;
+    int err = 0;
+    if (n < size) {
+        // What was looked at need not be all of a message, and one read gets
+        // all of it.
+        ssize_t more = read(real_fd, (char *) buf + n, size - n);
+        err = errno;
+        if (n == 0)
+            res = more;
+        else if (more > 0)
+            res += more;
+    }
+    unlock(&bytes->lock);
+    errno = err;
+    return res;
+}
+
+ssize_t pipe_ahead_peek(struct pipe_ahead *ahead, int real_fd, void *buf, size_t size, bool *moved) {
+    *moved = false;
+    struct pipe_ahead_bytes *bytes = atomic_load(&ahead->bytes);
+    if (bytes == NULL) {
+        struct pipe_ahead_bytes *new = calloc(1, sizeof(*new));
+        if (new == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        lock_init(&new->lock, "pipe_ahead\0");
+        if (atomic_compare_exchange_strong(&ahead->bytes, &bytes, new))
+            bytes = new;
+        else
+            free(new); // another tee made one, and it is in `bytes`
+    }
+    while (atomic_load(&ahead->reading) != 0)
+        sched_yield();
+
+    lock(&bytes->lock, 0);
+    ssize_t res = 0;
+    int err = 0;
+    if (bytes->size < size) {
+        // Room for what is there, so that a large count costs nothing.
+        int avail = 0;
+        size_t want = size - bytes->size;
+        if (ioctl(real_fd, FIONREAD, &avail) == 0 && avail > 0 && (size_t) avail < want)
+            want = (size_t) avail;
+        else if (avail <= 0)
+            want = 1; // to be told: nothing yet, or the end
+        if (bytes->start + bytes->size + want > bytes->cap) {
+            size_t cap = bytes->size + want;
+            char *bigger = malloc(cap);
+            if (bigger == NULL) {
+                unlock(&bytes->lock);
+                errno = ENOMEM;
+                return -1;
+            }
+            if (bytes->size > 0)
+                memcpy(bigger, bytes->buf + bytes->start, bytes->size);
+            free(bytes->buf);
+            bytes->buf = bigger;
+            bytes->cap = cap;
+            bytes->start = 0;
+        }
+        res = read(real_fd, bytes->buf + bytes->start + bytes->size, want);
+        err = errno;
+        if (res > 0) {
+            bytes->size += (size_t) res;
+            *moved = true;
+        }
+    }
+    if (bytes->size > 0) {
+        size_t n = size < bytes->size ? size : bytes->size;
+        memcpy(buf, bytes->buf + bytes->start, n);
+        res = (ssize_t) n;
+    }
+    unlock(&bytes->lock);
+    errno = err;
+    return res;
+}
+
+size_t pipe_ahead_size(struct pipe_ahead *ahead) {
+    struct pipe_ahead_bytes *bytes = atomic_load(&ahead->bytes);
+    if (bytes == NULL)
+        return 0;
+    lock(&bytes->lock, 0);
+    size_t size = bytes->size;
+    unlock(&bytes->lock);
+    return size;
+}
+
+void pipe_ahead_destroy(struct pipe_ahead *ahead) {
+    struct pipe_ahead_bytes *bytes = atomic_exchange(&ahead->bytes, NULL);
+    if (bytes == NULL)
+        return;
+    free(bytes->buf);
+    free(bytes);
+}
 
 static struct fd *pipe_fd_new(int pipe_fd, qword_t shared_inode, bool write_end) {
     struct fd *fd = adhoc_fd_create(&realfs_fdops);

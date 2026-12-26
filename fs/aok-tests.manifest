@@ -387,6 +387,9 @@ keyctl_link.c                  run
 landlock_calls.c               run
 memfd_secret.c                 run
 quotactl_calls.c               run root
+tee_pipe.c                     run
+fstatfs_anon.c                 run
+capget_calls.c                 run
 mountinfo_epollet.c            run root
 mountinfo_tree.c               run
 mount_bind_id.c                run root

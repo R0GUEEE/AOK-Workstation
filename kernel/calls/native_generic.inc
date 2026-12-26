@@ -388,8 +388,8 @@ static bool handle_asm_generic_native_syscall(struct cpu_state *cpu, qword_t sys
                  (fd_t) raw_args[2], raw_args[3], raw_args[4], (dword_t) raw_args[5]); break; // splice
     case 75: result = (dword_t) sys_vmsplice_guest((fd_t) raw_args[0], raw_args[1],
                  raw_args[2], (dword_t) raw_args[3]); break; // vmsplice
-    case 77: result = (dword_t) sys_tee((fd_t) raw_args[0], (fd_t) raw_args[1],
-                 (dword_t) raw_args[2], (dword_t) raw_args[3]); break; // tee
+    case 77: result = (dword_t) sys_tee_guest((fd_t) raw_args[0], (fd_t) raw_args[1],
+                 raw_args[2], (dword_t) raw_args[3]); break; // tee
     // settimeofday is an argument-ignoring stub (EPERM); dispatch natively
     // with zeros so 64-bit pointers can't be rejected or truncated on the way
     // to code that never reads them.

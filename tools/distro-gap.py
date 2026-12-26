@@ -10,6 +10,12 @@ docs/distro_gap_plan.md has the reasons and the labels to give what it finds.
     tools/distro-gap.py linux --tar T --out DIR --host camd
     tools/distro-gap.py compare --out DIR                write DIR/report.md again
 
+--vm DIR has the Linux side in virtual machines on this Mac instead of Docker:
+each part boots the root on its own disk with QEMU, so its init is a machine's
+and not a container's. DIR holds `vmlinuz`, `modules.cpio` (its lib/modules),
+`busybox` and `ld-musl-aarch64.so.1`, of an arm64 Alpine `linux-virt`; QEMU and
+e2fsprogs come from Homebrew.
+
 --host is an ssh name whose user may run Docker there; without it, Docker on
 this Mac (colima, for an arm64 root). The machine's processor must be the
 root's. The container is not --privileged: it gets the capabilities an init
@@ -37,7 +43,7 @@ PARTS = ('tree', 'base', 'boot')
 
 # Files either side's own set-up writes, so no difference in them is a gap.
 OURS = re.compile(r'^/(\.dockerenv|etc/(hosts|hostname|resolv\.conf|mtab|fstab|localtime|timezone)'
-                  r'|root/distro-check.*|etc/profile\.d/\d\d-aok-.*|AOK.*|proc|sys|dev|run|tmp)$')
+                  r'|root/distro-check.*|lost\+found|(usr/)?lib/modules|etc/profile\.d/\d\d-aok-.*|AOK.*|proc|sys|dev|run|tmp)$')
 
 # The boot script: the checks beside the init, which must be process 1. They
 # are in a session of their own because a getty hangs up the console's.
@@ -106,7 +112,9 @@ def aok_part(args, part, root):
         # A guest's ports are this Mac's, which may have an sshd on 22.
         script = 'd=/etc/ssh/sshd_config.d; [ ! -d $d ] || echo Port 20022 > $d/distro-gap.conf; ' + script
     else:
-        script = 'sh /root/distro-check.sh %s > /root/distro-check.%s 2>/root/distro-check.err; ' % (part, part) + missing
+        # (No init has mounted the cgroups; the Linux side has them.)
+        script = ('mount -t cgroup2 c /sys/fs/cgroup 2>/dev/null; '
+                  'sh /root/distro-check.sh %s > /root/distro-check.%s 2>/root/distro-check.err; ' % (part, part) + missing)
     with open(os.path.join(args.out, 'aok.%s.log' % part), 'wb') as log:
         # A silent input that stays open: at its end AOK hangs the console up.
         proc = subprocess.Popen(ish + ['/bin/sh', '-c', script], stdin=subprocess.PIPE, stdout=log, stderr=log)
@@ -181,6 +189,109 @@ def linux_part(args, there, image, part):
     say('linux', '%s in %d s %s' % (part, time.time() - start, end))
 
 
+# The virtual machine's first program. It loads what the disks and the network
+# need, then does one of two things: has the archive's own tar unpack the
+# archive onto the empty disk, or hands the root's own shell the script, as
+# process 1. The kernel's modules are a mount, so that the root's files stay
+# the archive's.
+VM_INIT = """#!/bin/busybox sh
+/bin/busybox --install -s /bin; export PATH=/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+for m in virtio_pci virtio_blk virtio_net ext4 af_packet ipv6 fuse overlay loop; do modprobe $m 2>/dev/null; done
+n=0; while [ ! -b /dev/vda ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+mount -t ext4 /dev/vda /new || { echo "no root disk"; poweroff -f; }
+if [ -b /dev/vdb ]; then
+    mkdir /first; mount -t tmpfs -o size=90% t /first; tar xf /dev/vdb -C /first
+    mkdir -p /first/new /first/dev; mount --move /new /first/new; mount --bind /dev /first/dev
+    chroot /first tar --numeric-owner --xattrs --xattrs-include='*' -xpf /dev/vdb -C /new && echo UNPACKED
+    umount /first/new; sync; poweroff -f
+fi
+ip link set lo up; ip link set eth0 up; ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+mkdir -p /new/lib/modules /new/root; mount -t tmpfs m /new/lib/modules; cp -a /lib/modules/* /new/lib/modules/
+rm -f /new/etc/resolv.conf /new/.dockerenv; echo nameserver 10.0.2.3 > /new/etc/resolv.conf
+cp /check.sh /new/root/distro-check.sh; cp /part.sh /new/root/distro-check.start
+umount /sys; umount /proc
+mount --move /dev /new/dev; mount -t proc p /new/proc; mount -t sysfs s /new/sys
+mount -t cgroup2 c /new/sys/fs/cgroup; mkdir -p /new/dev/pts /new/dev/shm
+mount -t devpts p /new/dev/pts; mount -t tmpfs s /new/dev/shm; mount -t tmpfs r /new/run
+exec switch_root /new /bin/sh /root/distro-check.start
+"""
+E2FS = '/opt/homebrew/opt/e2fsprogs/sbin/'
+
+
+def boot_vm(args, name, disks, script=''):
+    """Boots a machine of these disks; what is wrong with how it ended, or ''."""
+    tree = os.path.join(args.out, 'linux.initrd-' + name)
+    for d in ('bin', 'lib', 'proc', 'sys', 'dev', 'new'):
+        os.makedirs(os.path.join(tree, d))
+    shutil.copy(os.path.join(args.vm, 'busybox'), os.path.join(tree, 'bin'))
+    shutil.copy(os.path.join(args.vm, 'ld-musl-aarch64.so.1'), os.path.join(tree, 'lib'))
+    for f in ('bin/busybox', 'lib/ld-musl-aarch64.so.1'):
+        os.chmod(os.path.join(tree, f), 0o755)
+    shutil.copy(CHECK, os.path.join(tree, 'check.sh'))
+    write(os.path.join(tree, 'part.sh'), script)
+    write(os.path.join(tree, 'init'), VM_INIT)
+    os.chmod(os.path.join(tree, 'init'), 0o755)
+    initrd = tree + '.cpio'
+    with open(initrd, 'wb') as out:
+        names = subprocess.run(['find', '.'], cwd=tree, stdout=subprocess.PIPE, check=True).stdout
+        subprocess.run(['cpio', '-o', '-H', 'newc'], cwd=tree, input=names, stdout=out, stderr=subprocess.DEVNULL, check=True)
+        # The kernel takes one archive after another, each from a multiple of 4.
+        out.seek(0, os.SEEK_END)
+        out.write(b'\0' * (-out.tell() % 4))
+        with open(os.path.join(args.vm, 'modules.cpio'), 'rb') as modules:
+            shutil.copyfileobj(modules, out)
+    shutil.rmtree(tree)
+    command = ['/opt/homebrew/bin/qemu-system-aarch64', '-M', 'virt', '-accel', 'hvf', '-cpu', 'host', '-smp', '4', '-m', '4096',
+               '-nographic', '-no-reboot', '-kernel', os.path.join(args.vm, 'vmlinuz'), '-initrd', initrd,
+               '-append', 'console=ttyAMA0 quiet panic=1 systemd.firstboot=off', '-nic', 'user,model=virtio-net-pci']
+    for i, disk in enumerate(disks):
+        command += ['-drive', 'file=%s,format=raw,if=none,id=d%d' % (disk, i), '-device', 'virtio-blk-pci,drive=d%d,addr=%d' % (i, i + 8)]
+    end = ''
+    with open(os.path.join(args.out, 'linux.%s.log' % name), 'wb') as log:
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=args.limit)
+        except subprocess.TimeoutExpired:
+            end = 'still running after %d s' % args.limit
+    os.remove(initrd)
+    return end
+
+
+def run_vm(args):
+    disk = os.path.join(args.out, 'linux.img')
+    plain = os.path.join(args.out, 'linux.tar')
+    with open(plain, 'wb') as out:
+        subprocess.run(['xz' if args.tar.endswith('xz') else 'gzip', '-dc', args.tar], stdout=out, check=True)
+    subprocess.run([E2FS + 'mke2fs', '-q', '-F', '-t', 'ext4', disk, '8G'], check=True)
+    boot_vm(args, 'unpack', [disk, plain])
+    os.remove(plain)
+    if 'UNPACKED' not in read(args, 'linux.unpack.log'):
+        sys.exit('distro-gap: the archive did not unpack: see linux.unpack.log')
+    say('linux', 'unpacked')
+    at_once([lambda part=part: vm_part(args, part, disk) for part in args.parts])
+    os.remove(disk)
+
+
+def vm_part(args, part, disk):
+    start = time.time()
+    own = os.path.join(args.out, 'linux.%s.img' % part)
+    subprocess.run(['cp', '-c', disk, own], check=True)
+    end = boot_vm(args, part, [own], BOOT if part == 'boot' else
+                  'sh /root/distro-check.sh %s > /root/distro-check.%s 2>/root/distro-check.err\n'
+                  'sync; echo o > /proc/sysrq-trigger; sleep 30\n' % (part, part))
+    # The journal is replayed first: a machine that was cut off left one.
+    subprocess.run([E2FS + 'e2fsck', '-fy', own], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    text = subprocess.run([E2FS + 'debugfs', '-R', 'cat /root/distro-check.' + part, own],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode('utf-8', 'surrogateescape')
+    # 97 is BOOT's "no init", and process 1's end a panic that names it.
+    if part == 'boot' and 'exitcode=0x00006100' not in read(args, 'linux.boot.log'):
+        text += power_off_line(end)
+    write(os.path.join(args.out, 'linux.' + part), text)
+    if not args.keep_root:
+        os.remove(own)
+    say('linux', '%s in %d s %s' % (part, time.time() - start, end))
+
+
 def read(args, name):
     path = os.path.join(args.out, name)
     if not os.path.exists(path):
@@ -222,7 +333,11 @@ def compare(args):
     aok, linux = results(args, 'aok'), results(args, 'linux')
     # Docker mounts these files into a container, and systemd lists the mounts.
     docker = {('unit', 'etc-%s.mount' % name) for name in ('hostname', 'hosts', 'resolv.conf')}
-    checks = {k for k in aok.keys() | linux.keys() if k[0] != 'names'} - docker
+    # What the virtual machine has and AOK has not is the machine's: a serial
+    # port, and the kernel's modules, which boot_vm mounts.
+    machine = {('unit', name) for name in ('serial-getty@ttyAMA0.service', 'usr-lib-modules.mount',
+                                           'lib-modules.mount', 'kmod-static-nodes.service')}
+    checks = {k for k in aok.keys() | linux.keys() if k[0] != 'names'} - docker - machine
 
     def verdict(found, key):
         return found.get(key, ('absent', ''))
@@ -296,6 +411,7 @@ def main():
     p.add_argument('--root', help='an unpacked AOK root to use instead, copied first')
     p.add_argument('--out', required=True, help='where the results go')
     p.add_argument('--host', help='ssh name of the Linux machine')
+    p.add_argument('--vm', help='directory with a kernel: the Linux side in QEMU, not Docker')
     p.add_argument('--parts', default=','.join(PARTS), help='of ' + ','.join(PARTS))
     p.add_argument('--ish', default=os.path.join(TOP, 'build-o2/ish'))
     p.add_argument('--fakefsify', default=os.path.join(TOP, 'build-o2/tools/fakefsify'))
@@ -317,7 +433,8 @@ def main():
         except (subprocess.CalledProcessError, OSError, SystemExit) as e:
             failed.append(e)
             print('distro-gap: %s: %s' % (f.__name__, e), file=sys.stderr)
-    todo = {'all': [run_aok, run_linux], 'aok': [run_aok], 'linux': [run_linux], 'compare': []}[args.what]
+    linux = run_vm if args.vm else run_linux
+    todo = {'all': [run_aok, linux], 'aok': [run_aok], 'linux': [linux], 'compare': []}[args.what]
     if todo:
         at_once([lambda f=f: side(f) for f in todo])
     if failed:

@@ -1,5 +1,6 @@
 #ifndef FS_FIFO_H
 #define FS_FIFO_H
+#include <stdbool.h>
 #include <sys/types.h>
 #include <stddef.h>
 
@@ -28,8 +29,14 @@ int fifo_file_open(struct fifo_file *fifo, struct fd *fd);
 void fifo_file_close(struct fifo_file *fifo, struct fd *fd);
 
 ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize);
+// For tee(2): the same leaving the bytes to be read, and the write. `wait`
+// false is one call's own O_NONBLOCK.
+ssize_t fifo_file_look(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize, bool wait);
+ssize_t fifo_file_put(struct fifo_file *fifo, struct fd *fd, const void *buf, size_t bufsize, bool wait);
 ssize_t fifo_file_write(struct fifo_file *fifo, struct fd *fd, const void *buf, size_t bufsize);
 int fifo_file_poll(struct fifo_file *fifo, struct fd *fd);
+// What FIONREAD says: the bytes waiting to be read.
+size_t fifo_file_queued(struct fifo_file *fifo);
 
 // For a checkpoint: a copy of what is buffered, without consuming it (NULL with
 // *len 0 when empty), and on the far side, those bytes put back into a FIFO as

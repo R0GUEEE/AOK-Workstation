@@ -70,9 +70,17 @@ static int memfd_fsetattr(struct fd *fd, struct attr attr);
 static int memfd_futime(struct fd *fd, struct timespec atime, struct timespec mtime);
 static int memfd_getpath(struct fd *fd, char *buf);
 
+// TMPFS_MAGIC: Linux keeps memfds on a tmpfs of its own. (.magic is what a file
+// handle is told apart by, and one of these is no file of a tmpfs mount's.)
+static int memfd_statfs(struct mount *UNUSED(mount), struct statfsbuf *stat) {
+    stat->type = 0x01021994;
+    return 0;
+}
+
 static const struct fs_ops memfd_fs = {
     .name = "memfd",
     .magic = 0x4d454d46,
+    .statfs = memfd_statfs,
     .fstat = memfd_fstat,
     .fsetattr = memfd_fsetattr,
     .futime = memfd_futime,

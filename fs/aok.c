@@ -1287,6 +1287,13 @@ static int aokfs_readdir(struct fd *fd, struct dir_entry *entry) {
                 default: return 0;
             }
             break;
+        // Where the app mounts something. With nothing there (the command-line
+        // build has none of the three) they are empty, not unreadable: a walk
+        // of the whole tree, `getcap -r /` for one, ended at the first.
+        case aokfs_persist_dir:
+        case aokfs_roots_dir:
+        case aokfs_fakefs_dir:
+            return 0;
         case aokfs_fixes_arch_dir:
             switch (fd->offset++) {
                 case 0: child = aokfs_fixes_arch_readme; break;

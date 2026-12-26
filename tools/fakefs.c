@@ -91,6 +91,54 @@ static bool path_normalize(const char *path, char *out) {
     return true;
 }
 
+// POSIX ACLs, which a tar may carry as text of their own ("SCHILY.acl.access")
+// rather than as the attribute the kernel keeps them in.
+struct acl_attr {
+    uint32_t version;
+    struct { uint16_t tag, perm; uint32_t id; } entries[];
+};
+static size_t acl_attr_from_entry(struct archive_entry *entry, int type, struct acl_attr **out) {
+    // In the order an ACL is kept in.
+    static const struct { int archive; uint16_t tag; } kinds[] = {
+        {ARCHIVE_ENTRY_ACL_USER_OBJ, 0x01}, {ARCHIVE_ENTRY_ACL_USER, 0x02},
+        {ARCHIVE_ENTRY_ACL_GROUP_OBJ, 0x04}, {ARCHIVE_ENTRY_ACL_GROUP, 0x08},
+        {ARCHIVE_ENTRY_ACL_MASK, 0x10}, {ARCHIVE_ENTRY_ACL_OTHER, 0x20},
+    };
+    *out = NULL;
+    int count = archive_entry_acl_reset(entry, type);
+    if (count <= 0)
+        return 0;
+    // libarchive adds the three the mode stands for to an access ACL.
+    struct acl_attr *acl = malloc(sizeof(*acl) + (size_t) (count + 3) * sizeof(acl->entries[0]));
+    if (acl == NULL)
+        return 0;
+    acl->version = 2;
+    size_t n = 0;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        int entry_type, permset, tag, id;
+        const char *name;
+        archive_entry_acl_reset(entry, type);
+        while (n < (size_t) count + 3 && archive_entry_acl_next(entry, type, &entry_type, &permset, &tag, &id, &name) == ARCHIVE_OK) {
+            if (tag != kinds[i].archive)
+                continue;
+            acl->entries[n].tag = kinds[i].tag;
+            acl->entries[n].perm = (uint16_t) (permset & 7);
+            acl->entries[n].id = tag == ARCHIVE_ENTRY_ACL_USER || tag == ARCHIVE_ENTRY_ACL_GROUP ? (uint32_t) id : UINT32_MAX;
+            n++;
+        }
+    }
+    *out = acl;
+    return sizeof(*acl) + n * sizeof(acl->entries[0]);
+}
+
+// The extended attributes AOK keeps (kernel/xattr.c). Others -- an SELinux
+// label, a Mac's -- mean nothing here.
+static bool xattr_is_kept(const char *name) {
+    return strncmp(name, "user.", 5) == 0 || strncmp(name, "trusted.", 8) == 0 ||
+        strcmp(name, "security.capability") == 0 ||
+        strcmp(name, "system.posix_acl_access") == 0 || strcmp(name, "system.posix_acl_default") == 0;
+}
+
 static const char *schema = Q(
     create table meta (id integer unique default 0, db_inode integer);
     insert into meta (db_inode) values (0);
@@ -102,9 +150,11 @@ static const char *schema = Q(
     // including non-ASCII bytes; fakefs_import writes them that way, so no
     // migration is needed. version 6 repairs what the v4/v5 rename passes
     // stranded, which for the same reason cannot exist here, and version 7
-    // the inode aliasing left by concurrent allocators -- a root written in
-    // one pass by one writer has none, so it would only pay for the sweep.
-    pragma user_version=7;
+    // the inode aliasing left by concurrent allocators, and version 8 the
+    // duplicate host entries those passes left -- a root written in one pass
+    // by one writer has none, so it would only pay for the sweep. version 9 is
+    // the xattrs table (FAKEFS_XATTRS_SCHEMA), which fakefs_import fills.
+    pragma user_version=9;
 );
 
 // Host file names are the escaped on-disk form of the guest names (see
@@ -157,8 +207,9 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
     int fd = -1;
     sqlite3 *db = NULL;
     struct archive *archive = NULL;
-    sqlite3_stmt *insert_stat = NULL, *insert_path = NULL, *insert_hardlink = NULL;
+    sqlite3_stmt *insert_stat = NULL, *insert_path = NULL, *insert_hardlink = NULL, *insert_xattr = NULL;
     char *host_path_copy = NULL;
+    struct acl_attr *acl = NULL;
 
     int err = mkdir(fs, 0777);
     if (err < 0)
@@ -181,6 +232,7 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
     EXEC("pragma journal_mode=wal")
     EXEC("begin");
     EXEC(schema);
+    EXEC(FAKEFS_XATTRS_SCHEMA);
 
     // open the archive
     archive = archive_read_new();
@@ -198,6 +250,7 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
 
     insert_stat = PREPARE("insert into stats (stat) values (?)");
     insert_path = PREPARE("insert or replace into paths values (?, ?)");
+    insert_xattr = PREPARE("insert or replace into xattrs (inode, name, value) values (?, ?, ?)");
     insert_hardlink = PREPARE("insert or replace into paths values (?, (select inode from paths where path = ? limit 1))");
 
     bool archive_has_root = false;
@@ -333,8 +386,40 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
         sqlite3_bind_blob64(insert_stat, 1, &stat, sizeof(stat), SQLITE_TRANSIENT);
         STEP_RESET(insert_stat);
         sqlite3_bind_blob64(insert_path, 1, entry_path, strlen(entry_path), SQLITE_TRANSIENT);
-        sqlite3_bind_int64(insert_path, 2, sqlite3_last_insert_rowid(db));
+        sqlite3_int64 inode = sqlite3_last_insert_rowid(db);
+        sqlite3_bind_int64(insert_path, 2, inode);
         STEP_RESET(insert_path);
+
+        // Extended attributes: file capabilities (a ping or a newuidmap that
+        // is not setuid has them instead) and ACLs. After them the ACLs a tar
+        // has as text, which are the same thing said again when it has both.
+        const char *name;
+        const void *value;
+        size_t value_size;
+        archive_entry_xattr_reset(entry);
+        while (archive_entry_xattr_next(entry, &name, &value, &value_size) == ARCHIVE_OK) {
+            if (name == NULL || !xattr_is_kept(name))
+                continue;
+            sqlite3_bind_int64(insert_xattr, 1, inode);
+            sqlite3_bind_blob64(insert_xattr, 2, name, strlen(name), SQLITE_TRANSIENT);
+            sqlite3_bind_blob64(insert_xattr, 3, value != NULL ? value : "", value_size, SQLITE_TRANSIENT);
+            STEP_RESET(insert_xattr);
+        }
+        static const struct { int type; const char *name; } acls[] = {
+            {ARCHIVE_ENTRY_ACL_TYPE_ACCESS, "system.posix_acl_access"},
+            {ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, "system.posix_acl_default"},
+        };
+        for (size_t i = 0; i < sizeof(acls) / sizeof(acls[0]); i++) {
+            size_t size = acl_attr_from_entry(entry, acls[i].type, &acl);
+            if (size == 0)
+                continue;
+            sqlite3_bind_int64(insert_xattr, 1, inode);
+            sqlite3_bind_blob64(insert_xattr, 2, acls[i].name, strlen(acls[i].name), SQLITE_TRANSIENT);
+            sqlite3_bind_blob64(insert_xattr, 3, acl, size, SQLITE_TRANSIENT);
+            STEP_RESET(insert_xattr);
+            free(acl);
+            acl = NULL;
+        }
     }
     // (EOF reached normally above; ARCHIVE_WARN entries were imported and hard
     // errors already returned, so no trailing status check is needed.)
@@ -365,6 +450,8 @@ out:
     sqlite3_finalize(insert_stat);
     sqlite3_finalize(insert_path);
     sqlite3_finalize(insert_hardlink);
+    sqlite3_finalize(insert_xattr);
+    free(acl);
     if (db != NULL)
         sqlite3_close(db);  // without the commit, this rolls the import back
     if (fd != -1)
@@ -403,6 +490,7 @@ bool fakefs_init_empty(const char *fs, struct fakefsify_error *err_out) {
     EXEC("pragma journal_mode=wal")
     EXEC("begin");
     EXEC(schema);
+    EXEC(FAKEFS_XATTRS_SCHEMA);
 
     insert_stat = PREPARE("insert into stats (stat) values (?)");
     insert_path = PREPARE("insert or replace into paths values (?, ?)");
@@ -430,7 +518,7 @@ bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_er
     int root_fd = -1;
     int fd = -1;
     sqlite3 *db = NULL;
-    sqlite3_stmt *count_stmt = NULL, *query = NULL;
+    sqlite3_stmt *count_stmt = NULL, *query = NULL, *xattrs = NULL;
     struct archive *archive = NULL;
     struct archive_entry_linkresolver *linkresolver = NULL;
     struct archive_entry *entry = NULL;
@@ -474,6 +562,16 @@ bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_er
     if (linkresolver == NULL)
         FILL_ERR(ERR_POSIX, ENOMEM, "out of memory");
     archive_entry_linkresolver_set_strategy(linkresolver, ARCHIVE_FORMAT_TAR_PAX_INTERCHANGE);
+
+    // A root last opened by an AOK older than the attributes has no table.
+    count_stmt = PREPARE("select count(*) from sqlite_master where type = 'table' and name = 'xattrs'");
+    STEP(count_stmt);
+    bool has_xattrs = sqlite3_column_int(count_stmt, 0) != 0;
+    err = sqlite3_finalize(count_stmt);
+    count_stmt = NULL;
+    CHECK_ERR();
+    if (has_xattrs)
+        xattrs = PREPARE("select name, value from xattrs where inode = ?");
 
     query = PREPARE("select path, inode, stat from paths, stats using (inode)");
     while (STEP(query)) {
@@ -537,6 +635,24 @@ bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_er
             archive_entry_set_symlink(entry, buf);
         }
 
+        // Extended attributes, capabilities and ACLs among them, as tar has
+        // them: "SCHILY.xattr.<name>", which GNU tar's --xattrs restores.
+        if (xattrs != NULL) {
+            sqlite3_bind_int64(xattrs, 1, sqlite3_column_int64(query, 1));
+            while (STEP(xattrs)) {
+                char name[256];
+                int name_len = sqlite3_column_bytes(xattrs, 0);
+                if (name_len <= 0 || name_len >= (int) sizeof(name))
+                    continue;
+                memcpy(name, sqlite3_column_blob(xattrs, 0), (size_t) name_len);
+                name[name_len] = '\0';
+                archive_entry_xattr_add_entry(entry, name, sqlite3_column_blob(xattrs, 1),
+                                              (size_t) sqlite3_column_bytes(xattrs, 1));
+            }
+            err = sqlite3_reset(xattrs);
+            CHECK_ERR();
+        }
+
         struct archive_entry *sparse;
         archive_entry_linkify(linkresolver, &entry, &sparse);
         if (entry != NULL)
@@ -577,6 +693,7 @@ bool fakefs_export(const char *fs, const char *archive_path, struct fakefsify_er
 out:
     sqlite3_finalize(count_stmt);  // finalize(NULL) is a no-op
     sqlite3_finalize(query);
+    sqlite3_finalize(xattrs);
     if (db != NULL)
         sqlite3_close(db);
     if (fd != -1)

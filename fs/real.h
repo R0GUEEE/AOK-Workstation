@@ -58,6 +58,10 @@ int realfs_statfs(struct mount *mount, struct statfsbuf *stat);
 int realfs_flock(struct fd *fd, int operation);
 int realfs_getpath(struct fd *fd, char *buf);
 ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize);
+// For a host pipe or FIFO: the same, leaving the bytes to be read.
+ssize_t realfs_pipe_look(struct fd *fd, void *buf, size_t bufsize, bool wait);
+// realfs_write, with `wait` false for a call that must not.
+ssize_t realfs_write_waiting(struct fd *fd, const void *buf, size_t bufsize, bool wait);
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize);
 
 int realfs_readdir(struct fd *fd, struct dir_entry *entry);

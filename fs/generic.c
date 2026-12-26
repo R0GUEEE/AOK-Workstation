@@ -743,9 +743,17 @@ static struct fd *procns_openat(struct fd *at, const char *path_raw, int flags) 
     // O_NOFOLLOW must fail the open with ELOOP and O_PATH|O_NOFOLLOW must
     // open the magic symlink itself; both are the link's own semantics, so
     // leave them to normal path resolution (same rule as procfd_openat).
-    if (flags & (O_NOFOLLOW_ | O_PATH_))
+    if (flags & O_NOFOLLOW_)
         return NULL;
-    return procns_open_path(at, path_raw);
+    struct fd *fd = procns_open_path(at, path_raw);
+    if (!(flags & O_PATH_) || fd == NULL || IS_ERR(fd))
+        return fd;
+    // O_PATH alone follows the link, to a handle on the namespace.
+    if (flags & O_DIRECTORY_) {
+        fd_close(fd);
+        return ERR_PTR(_ENOTDIR);
+    }
+    return opath_held_fd_create(fd, flags);
 }
 
 // stat(2)/access(2) following the final component of a /proc/PID/ns/* magic

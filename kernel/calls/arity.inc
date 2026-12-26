@@ -269,11 +269,9 @@ static unsigned amd64_syscall_legacy_arg_count(qword_t syscall_num) {
               // reliably a >4 GiB address, and `syscall(SYS_tee, a, b, 7, 0)`
               // was SIGSYS-KILLED every time; on musl it usually is not, so the
               // same source passed on Alpine and died on Devuan -- and passed
-              // or died in the suite depending on what ran before it. AOK
-              // answers tee with ENOSYS on purpose (kernel/fs.c), and a caller
-              // has to survive the call to receive it. Same bug class as
-              // tkill(200)/membarrier(324) above. arm64 is unaffected: its tee
-              // (77) is dispatched natively and never reaches this classifier.
+              // or died in the suite depending on what ran before it. Same bug
+              // class as tkill(200)/membarrier(324) above. (Dispatched natively
+              // since, as arm64's always was.)
         return 4;
     case 56:  // clone
     case 25:  // mremap

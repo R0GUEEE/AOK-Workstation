@@ -1,4 +1,4 @@
-// splice(2) and vmsplice(2), and what tee(2) says when it cannot be done.
+// splice(2) and vmsplice(2), and that tee(2) is dispatched right.
 //
 //   splice was an unconditional EINVAL and vmsplice and tee were ENOSYS, so
 //   every caller of them -- and of the pipe-shaped fast paths libraries build
@@ -11,14 +11,8 @@
 //   not observable through the syscall, so AOK moves them through the same
 //   buffered engine sendfile and copy_file_range use.
 //
-//   tee is different, and stays ENOSYS on purpose. It duplicates between two
-//   pipes WITHOUT consuming the source, which is a statement about the pipe's
-//   own buffer -- Linux takes another reference to the pages already in it.
-//   AOK's pipes are host pipes and the buffer belongs to the host kernel,
-//   which offers no way to read without consuming; emulating it by reading and
-//   writing the bytes back would reorder anything else queued and deadlock
-//   against a full pipe. ENOSYS is what a caller must already handle, since
-//   tee is Linux 2.6.17+.
+//   tee has a test of its own, tee_pipe.c. What is here is how its arguments
+//   and its table entries have gone wrong.
 //
 // Measured against x86_64 glibc on Linux 6.12.
 #define _GNU_SOURCE
@@ -349,7 +343,7 @@ int main(int argc, char **argv) {
         close(pf[1]);
     }
 
-    // ---- tee: implemented, or honestly absent ------------------------------
+    // ---- tee: its arguments ------------------------------------------------
     //
     // The FOUR-argument call below is itself a regression, so do not "tidy" it
     // into anything else. amd64's legacy marshaller classified tee as taking
@@ -367,8 +361,7 @@ int main(int argc, char **argv) {
         ck("seed pipe a", (long) write(pa[1], "teetest", 7), 7);
         errno = 0;
         long r = rc_of(syscall(SYS_tee, pa[0], pb[1], (size_t) 7, 0));
-        test_logf("  %-56s got=%ld\n", "tee answers", r);
-        ck("tee either works or is ENOSYS", r == 7 || r == -ENOSYS, 1);
+        ck("tee duplicates", r, 7);
 
         // The same call with the two registers past tee's fourth argument
         // carrying values that cannot fit a dword. A four-argument syscall()
@@ -381,19 +374,12 @@ int main(int argc, char **argv) {
         errno = 0;
         long rx = rc_of(syscall(SYS_tee, pa[0], pb[1], (size_t) 7, 0,
                                 0x7fffffffffffULL, 0x7fffffffffffULL));
-        ck("tee ignores what is past its fourth argument", rx == 7 || rx == -ENOSYS, 1);
-        if (r == 7) {
-            // If it worked it must not have consumed: both pipes hold it.
-            char x[16] = { 0 }, y[16] = { 0 };
-            ck("  the destination got it", (long) read(pb[0], x, 7), 7);
-            ck("  and the SOURCE still has it", (long) read(pa[0], y, 7), 7);
-            ck("  unchanged", strncmp(y, "teetest", 7) == 0, 1);
-        } else {
-            // Refused: it must not have consumed either.
-            char y[16] = { 0 };
-            ck("  a refusal did not consume the source", (long) read(pa[0], y, 7), 7);
-            ck("  which is unchanged", strncmp(y, "teetest", 7) == 0, 1);
-        }
+        ck("tee ignores what is past its fourth argument", rx, 7);
+        // Both pipes hold it: the destination twice, the source still once.
+        char x[16] = { 0 }, y[16] = { 0 };
+        ck("  the destination got both", (long) read(pb[0], x, sizeof x), 14);
+        ck("  and the SOURCE still has it", (long) read(pa[0], y, sizeof y), 7);
+        ck("  unchanged", strncmp(y, "teetest", 7) == 0, 1);
         close(pa[0]);
         close(pa[1]);
         close(pb[0]);
@@ -437,9 +423,10 @@ int main(int argc, char **argv) {
 
             int pb[2];
             ck("pipe", pipe(pb), 0);
+            ck("something to duplicate", (long) write(pf[1], "more", 4), 4);
             errno = 0;
             long t = rc_of(syscall(SYS_tee, pf[0], pb[1], (size_t) 4, 0));
-            ck("tee either works or is ENOSYS", t == 4 || t == -ENOSYS, 1);
+            ck("tee duplicates", t, 4);
 
             static char klog_text[64 * 1024];
             kmsg_slurp(klog, klog_text, sizeof klog_text);
@@ -447,10 +434,6 @@ int main(int argc, char **argv) {
                log_has(klog_text, "stub", (long) SYS_vmsplice), 0);
             ck("  nor as missing",
                log_has(klog_text, "missing", (long) SYS_vmsplice), 0);
-            // tee's ENOSYS is sys_tee's own documented decision -- AOK pipes are
-            // host pipes, which cannot be read without consuming -- and the
-            // i386 and amd64 tables name sys_tee for exactly that reason. An
-            // implemented refusal is not an absent table entry.
             ck("tee is not logged as a stub either",
                log_has(klog_text, "stub", (long) SYS_tee), 0);
             ck("  nor as missing",

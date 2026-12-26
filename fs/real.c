@@ -30,6 +30,7 @@
 #include "kernel/fs.h"
 #include "kernel/native.h"
 #include "fs/dev.h"
+#include "fs/poll.h"
 #include "fs/real.h"
 #include "fs/file_handle.h"
 #include "fs/host_fifo.h"
@@ -734,6 +735,7 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
 
 int realfs_close(struct fd *fd) {
     host_fifo_detach(fd);
+    pipe_ahead_destroy(&fd->pipe_ahead);
     if (fd->dir != NULL)
         closedir(fd->dir);
     int err = close(fd->real_fd);
@@ -859,16 +861,43 @@ static ssize_t realfs_write_own(struct fd *fd, const void *buf, size_t bufsize) 
     return res;
 }
 
-ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
-    if (fd->realfs_own_offset)
-        return realfs_read_own(fd, buf, bufsize);
+// What tee(2) has looked at in front of this pipe or FIFO; NULL for a file
+// that is neither.
+static struct pipe_ahead *realfs_pipe_ahead(struct fd *fd) {
+    if (!S_ISFIFO(fd->stat.mode))
+        return NULL;
+    return host_fifo_tracked(fd) ? host_fifo_ahead(fd) : &fd->pipe_ahead;
+}
+
+// The host read of a file set O_NONBLOCK, or (`look`) a pipe's bytes left where
+// they are.
+static ssize_t realfs_read_host(struct fd *fd, void *buf, size_t size, bool look) {
+    struct pipe_ahead *ahead = realfs_pipe_ahead(fd);
+    if (ahead == NULL)
+        return read(fd->real_fd, buf, size);
+    if (!look)
+        return pipe_ahead_read(ahead, fd->real_fd, buf, size);
+    bool moved;
+    ssize_t res = pipe_ahead_peek(ahead, fd->real_fd, buf, size, &moved);
+    int err = errno;
+    // A poller asleep on the host pipe may wake to find it empty.
+    if (moved)
+        poll_wakeup_for_host(fd, POLL_READ);
+    errno = err;
+    return res;
+}
+
+// `wait` false is one call's own O_NONBLOCK.
+static ssize_t realfs_read_waiting(struct fd *fd, void *buf, size_t bufsize, bool look, bool wait) {
     if (bufsize == 0)
         return 0;
     size_t read_size = bufsize;
 
-    if (fd->flags & O_NONBLOCK_) {
+    if (!wait)
+        realfs_force_nonblock(fd->real_fd);
+    if (!wait || (fd->flags & O_NONBLOCK_)) {
         realfs_trace_io_enter("read", fd, read_size);
-        ssize_t res = read(fd->real_fd, buf, read_size);
+        ssize_t res = realfs_read_host(fd, buf, read_size, look);
         if (res < 0)
             return errno_map();
         if (res > 0 && is_adhoc_fd(fd) && S_ISFIFO(fd->stat.mode))
@@ -910,7 +939,7 @@ ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
     int spinning = -1; // not yet tried; 1 while looking; 0 once done
     for (;;) {
         realfs_trace_io_enter("read", fd, read_size);
-        ssize_t res = read(fd->real_fd, buf, read_size);
+        ssize_t res = realfs_read_host(fd, buf, read_size, look);
         if (res >= 0) {
             if (spinning == 1)
                 wait_spin_end(true);
@@ -939,13 +968,29 @@ ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
     }
 }
 
+ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
+    if (fd->realfs_own_offset)
+        return realfs_read_own(fd, buf, bufsize);
+    return realfs_read_waiting(fd, buf, bufsize, false, true);
+}
+
+ssize_t realfs_pipe_look(struct fd *fd, void *buf, size_t bufsize, bool wait) {
+    return realfs_read_waiting(fd, buf, bufsize, true, wait);
+}
+
 ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize) {
+    return realfs_write_waiting(fd, buf, bufsize, true);
+}
+
+ssize_t realfs_write_waiting(struct fd *fd, const void *buf, size_t bufsize, bool wait) {
     if (fd->realfs_own_offset)
         return realfs_write_own(fd, buf, bufsize);
     if (bufsize == 0)
         return 0;
 
-    if (fd->flags & O_NONBLOCK_) {
+    if (!wait)
+        realfs_force_nonblock(fd->real_fd);
+    if (!wait || (fd->flags & O_NONBLOCK_)) {
         ssize_t res = realfs_write_host(fd->real_fd, buf, bufsize);
         if (res < 0)
             return errno_map();
@@ -1191,7 +1236,7 @@ off_t realfs_lseek(struct fd *fd, off_t offset, int whence) {
     return res;
 }
 
-int realfs_poll(struct fd *fd) {
+static int realfs_poll_host(struct fd *fd) {
     // Linux has no ->poll operation for a regular file or a directory, so both
     // are polled through DEFAULT_POLLMASK: always readable and always
     // writable, never POLLPRI, whatever the open access mode (measured on
@@ -1323,6 +1368,14 @@ int realfs_poll(struct fd *fd) {
 
     assert(!(p.revents & POLLNVAL));
     return p.revents;
+}
+
+int realfs_poll(struct fd *fd) {
+    int events = realfs_poll_host(fd);
+    struct pipe_ahead *ahead = realfs_pipe_ahead(fd);
+    if (ahead != NULL && !(events & POLLIN) && pipe_ahead_size(ahead) > 0)
+        events |= POLLIN;
+    return events;
 }
 
 // Create an unlinked host temp file and return its fd (CLOEXEC), or a negative
@@ -1919,7 +1972,7 @@ ssize_t realfs_ioctl_size(int cmd) {
 
 int realfs_ioctl(struct fd *fd, int cmd, void *arg) {
     int err;
-    size_t nread;
+    int nread = 0;
     switch (cmd) {
         case FIONREAD_:
             if (fd->realfs_own_offset) {
@@ -1934,7 +1987,9 @@ int realfs_ioctl(struct fd *fd, int cmd, void *arg) {
             err = ioctl(fd->real_fd, FIONREAD, &nread);
             if (err < 0)
                 return errno_map();
-            *(dword_t *) arg = nread;
+            if (realfs_pipe_ahead(fd) != NULL)
+                nread += (int) pipe_ahead_size(realfs_pipe_ahead(fd));
+            *(dword_t *) arg = (dword_t) nread;
             return 0;
     }
     return _ENOTTY;

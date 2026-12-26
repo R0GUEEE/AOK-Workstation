@@ -154,6 +154,10 @@ int poll_del_fd(struct poll *poll, struct fd *fd, fd_t guest_fd);
 // generate a new edge-triggered notification.
 // please do not call this while holding any locks you would acquire in your poll operation
 void poll_wakeup(struct fd *fd, int events);
+// The same for what the host would have said, and may not have had time to
+// before it stopped being so of the host's file: an edge-triggered watch of one
+// takes only the host's word (poll_fd.host_edges), and this is given as that.
+void poll_wakeup_for_host(struct fd *fd, int events);
 // The host object behind fd changed under it (fs/sockrestart.c): re-program
 // every poll's host watch of it, and wake their waiters.
 void poll_rearm_host_fd(struct fd *fd);

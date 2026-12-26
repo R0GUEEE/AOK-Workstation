@@ -1025,6 +1025,11 @@ static bool amd64_native_ipc_and_io(struct cpu_state *cpu, qword_t syscall_num,
         amd64_syscall_result_dword(cpu, sys_vmsplice_guest(
                 (fd_t) raw_args[0], raw_args[1], raw_args[2], (dword_t) raw_args[3]));
         return true;
+    // tee(fd_in, fd_out, len, flags): the length is 64 bits wide.
+    case 276:
+        amd64_syscall_result_dword(cpu, sys_tee_guest(
+                (fd_t) raw_args[0], (fd_t) raw_args[1], raw_args[2], (dword_t) raw_args[3]));
+        return true;
     // fsopen/fsconfig/move_mount (new mount API, fs/mount.c) carry real
     // 64-bit guest pointer args (fsname/key/value/from_path/to_path) that
     // would trip the legacy marshalled dispatch's dword-fit check on a
