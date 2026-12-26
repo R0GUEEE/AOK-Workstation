@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include "kernel/host_policy.h"
 #include "emu/cpu.h"
 #include "kernel/abi.h"
 #include "kernel/mm.h"
@@ -126,6 +127,11 @@ struct task {
     // only impersonating it (kernel/init.c's boot-command launcher does
     // exactly that, then hands the task to its own thread).
     struct native_exec_pending *native_exec;
+    // Its forks of late, and when the last was (kernel/host_policy.c).
+    double fork_recent;
+    uint64_t fork_last_ns;
+    // The last syscall made, for a host-side monitor. ish-arm64's name.
+    unsigned syscall_restart_num;
     // The environment that native program sees, seeded from execve's envp.
     // Here rather than in a global because two native programs really can run
     // at once, one per guest task (kernel/native.h).
@@ -970,6 +976,8 @@ struct tgroup {
     // The embedding app's, opaque here: which of its per-context directories
     // this process sees (fs/hostfs.c). Inherited by fork.
     uint64_t fs_context;
+    _Atomic unsigned syscall_count;
+    bool counted; // in ish_live_guest_procs
     struct list threads; // locked by pids_lock
     struct task *leader; // immutable
     struct rusage_ rusage;

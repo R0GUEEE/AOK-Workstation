@@ -2,6 +2,7 @@
 #include <signal.h>
 #include <string.h>
 #include "emu/cpu.h"
+#include "kernel/diag.h"
 #include "kernel/net_ns.h"
 #include "kernel/pid_ns.h"
 #include "kernel/user_ns.h"
@@ -1463,6 +1464,8 @@ noreturn void do_exit_group(int status) {
         if (!group->doing_group_exit) {
             group->doing_group_exit = true;
             group->group_exit_code = status;
+            ish_diag_add(DIAG_EXIT_GROUPS, 1);
+            ish_diag_event(DIAG_EV_EXIT_GROUP, status, (int64_t) list_size(&group->threads));
         } else {
             status = group->group_exit_code;
         }

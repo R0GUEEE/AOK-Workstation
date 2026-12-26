@@ -24,6 +24,7 @@ kernel_src = files(
     'exec.c',
     'native.c',
     'native_offload.c',
+    'host_policy.c',
     'native_offload_policy.c',
     'native_bench.c',
     'native_io.c',

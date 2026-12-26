@@ -1,6 +1,7 @@
 #include "debug.h"
 #include "kernel/net_ns.h"
 #include "kernel/task.h"
+#include "kernel/diag.h"
 #include "kernel/cgroup.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
@@ -75,6 +76,9 @@ static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     if (group == NULL)
         return NULL;
     *group = *old_group;
+    group->counted = true;
+    group->syscall_count = 0;
+    host_policy_proc_new();
     list_init(&group->threads);
     // The parent's reference, not the child's: it joins the cgroup its parent
     // is in by then, in copy_task's last hold of pids_lock.
@@ -806,6 +810,11 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
                 !current_capable(CAP_SYS_ADMIN_) &&
                 task_nproc_exceeded(current, rlimit(RLIMIT_NPROC_)))
             return _EAGAIN;
+        int policy_err = host_policy_fork();
+        if (policy_err < 0) {
+            ish_diag_add(DIAG_FORK_REFUSED, 1);
+            return policy_err;
+        }
     }
 
     struct task *task = task_create_(current);
@@ -977,6 +986,7 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
         }
         return _EAGAIN;
     }
+    atomic_fetch_add_explicit(&ish_guest_forks, 1, memory_order_relaxed);
     if (trace_child) {
         struct siginfo_ info = {
             .sig = SIGTRAP_,

@@ -2,6 +2,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include "debug.h"
+#include "kernel/diag.h"
 #include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/fs.h"
@@ -349,6 +350,7 @@ void mm_release(struct mm *mm) {
 
         ipc_mm_release(mm);
         mem_destroy(&mm->mem);
+        ish_diag_add(DIAG_MM_DESTROYED, 1);
         free(mm);
     }
 }
@@ -679,7 +681,7 @@ static bool mmap_is_pure_growth(dword_t flags) {
 #define MEM_GROWTH_FLOOR_FRACTION 64ull
 
 static bool mem_growth_refused(uint64_t bytes) {
-    if (!host_mem_headroom_low())
+    if (!host_mem_headroom_low() && !host_policy_memory_low())
         return false;
     // Scaled off the same floor the guard defends, so the two move together:
     // a build or a device with a smaller ceiling gets a smaller exemption. The
@@ -1159,7 +1161,7 @@ guest_addr_t sys_mremap_guest(guest_addr_t addr, qword_t old_len, qword_t new_le
     // Same jetsam-headroom backpressure as mmap_common_guest (grow only), with
     // the same attempt to make room first. Before the barrier below, because
     // reclaim takes it.
-    if (new_pages > old_pages && host_mem_headroom_low()) {
+    if (new_pages > old_pages && (host_mem_headroom_low() || host_policy_memory_low())) {
         swap_direct_reclaim(current, current->mem,
                 (uint64_t) (new_pages - old_pages) << PAGE_BITS);
         if (mem_growth_refused((uint64_t) (new_pages - old_pages) << PAGE_BITS))

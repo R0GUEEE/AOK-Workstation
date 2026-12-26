@@ -351,6 +351,13 @@ void task_unlink_locked(struct task *task) {
     // a second unlink of the same task arrives here with nothing to unlink.
     if (pid == NULL)
         return;
+    // Reaped, though the structs may wait a while to be freed. (The order of
+    // the tests: see task_free_final.)
+    if (task->group != NULL && task->pid == task->tgid && task->group->leader == task &&
+            task->group->counted) {
+        task->group->counted = false;
+        host_policy_proc_gone();
+    }
     pid->task = NULL;
     // Re-init rather than leave it NULL. list_remove sets next and prev to
     // NULL (util/list.h), list_init leaves a node pointing at itself, and
@@ -884,6 +891,7 @@ static void *task_thread(void *task) {
     pthread_sigmask(SIG_UNBLOCK, &wake_sigs, NULL);
 
     update_thread_name();
+    ish_diag_thread_own(current->pid);
     task_pthread_canary_register();
 
     // A child its parent's tracer attached to at clone time owes that tracer

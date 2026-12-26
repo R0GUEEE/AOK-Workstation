@@ -1243,6 +1243,8 @@ static struct task *ckpt_new_task(struct task *parent, pid_t_ pid,
         if (group == NULL)
             return NULL;
         *group = (struct tgroup) {};
+        group->counted = true;
+        host_policy_proc_new();
         list_init(&group->threads);
         lock_init(&group->lock, "ckpt_new_task\0");
         cond_init(&group->child_exit);

@@ -1017,6 +1017,7 @@ static void amd64_syscall_seed_legacy_regs(struct cpu_state *cpu) {
 }
 
 static void handle_arm64_syscall_interrupt(struct cpu_state *cpu) {
+    current->syscall_restart_num = (unsigned) cpu->arm64_regs[arm64_x8];
     if (current->abi != GUEST_ABI_ARM64) {
         printk("ERROR: %d(%s) arm64 SVC in non-arm64 task at pc=%#llx\n",
                current->pid, current->comm, (unsigned long long) cpu->arm64_pc);
@@ -1753,11 +1754,17 @@ void handle_interrupt(int interrupt) {
             break;
         case INT_TIMER:
             handle_timer_interrupt(cpu); // Just a stub for now
+            host_policy_tick();
             break;
         default:
             printk("WARNING: %d(%s) unhandled interrupt %d\n", current->pid, current->comm, interrupt);
             sys_exit(interrupt);
             break;
+    }
+    if (interrupt == INT_SYSCALL || interrupt == INT_AMD64_SYSCALL || interrupt == INT_ARM64_SVC ||
+            interrupt == INT_RISCV64_ECALL || interrupt == INT_PPC64_SC) {
+        atomic_fetch_add_explicit(&ish_guest_syscalls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&current->group->syscall_count, 1, memory_order_relaxed);
     }
     // Memory it was given since the last time counts against its cgroup's
     // memory.max. Nothing is held here, and before the signals, one of which may

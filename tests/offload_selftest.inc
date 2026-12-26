@@ -1,6 +1,9 @@
 // Handlers for the command-line build only (-DISH_OFFLOAD_SELFTEST), to
 // exercise kernel/native_offload.c without the app.
 #include "kernel/native_offload.h"
+#include "kernel/diag.h"
+#include "kernel/host_policy.h"
+#include "kernel/errno.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 
@@ -91,7 +94,44 @@ static int hostfs_test_bind(int argc, char **argv, int UNUSED(in), int out, int 
     return res < 0;
 }
 
+static _Atomic int policy_refuse;
+static _Atomic unsigned long policy_ticks;
+static int policy_test_guard(void) {
+    return policy_refuse ? _EAGAIN : 0;
+}
+static int policy_test_tick(void) {
+    policy_ticks++;
+    return 0;
+}
+// minis-policy rate PER_SEC BURST | refuse 0|1 | mem LIMIT AVAIL CRITICAL (MB) | stats | crash
+static int policy_test(int argc, char **argv, int UNUSED(in), int out, int UNUSED(err)) {
+    const char *what = argc > 1 ? argv[1] : "";
+    unsigned long n[3] = {0};
+    for (int i = 2; i < argc && i < 5; i++)
+        n[i - 2] = strtoul(argv[i], NULL, 10);
+    if (strcmp(what, "rate") == 0)
+        ish_set_fork_rate_limit((unsigned) n[0], (unsigned) n[1]);
+    else if (strcmp(what, "refuse") == 0)
+        policy_refuse = (int) n[0];
+    else if (strcmp(what, "mem") == 0)
+        ish_set_memory_status((uint64_t) n[0] << 20, (uint64_t) n[1] << 20, n[2] != 0);
+    else if (strcmp(what, "crash") == 0)
+        ish_diag_write_crash(out);
+    else {
+        uint64_t throttled, bypassed, slept;
+        ish_fork_rate_stats(&throttled, &bypassed, &slept);
+        dprintf(out, "live=%lld ticks=%s throttled=%llu bypassed=%llu slept_ms=%llu\n",
+                (long long) ish_live_guest_procs, policy_ticks > 0 ? "yes" : "no",
+                (unsigned long long) throttled, (unsigned long long) bypassed,
+                (unsigned long long) slept / 1000000);
+    }
+    return 0;
+}
+
 static void offload_selftest_register(void) {
+    native_offload_add_handler("minis-policy", policy_test);
+    ish_set_fork_guard(policy_test_guard);
+    ish_set_timer_tick_hook(policy_test_tick);
     native_offload_add_handler("minis-context", hostfs_test_context);
     native_offload_add_handler("minis-bind", hostfs_test_bind);
     if (getenv("ISH_TEST_EVENTS") != NULL)

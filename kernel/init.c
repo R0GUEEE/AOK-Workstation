@@ -282,6 +282,8 @@ static struct task *construct_task(struct task *parent) {
     }
     
     *group = (struct tgroup) {};
+    group->counted = true;
+    host_policy_proc_new();
     list_init(&group->threads);
     lock_init(&group->lock, "construct_task\0");
     cond_init(&group->child_exit);

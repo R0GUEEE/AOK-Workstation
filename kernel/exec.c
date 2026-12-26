@@ -32,6 +32,7 @@
 #include "kernel/native.h"
 #include "kernel/native_syscall.h"
 #include "kernel/native_offload.h"
+#include "kernel/diag.h"
 #include "kernel/vdso.h"
 #include "jit/jit.h"
 #include "tools/ptraceomatic-config.h"
@@ -452,6 +453,9 @@ static int __do_execve_body(const struct exec_file *exe, struct exec_args argv, 
     strncpy(current->comm, basename, sizeof(current->comm));
     current->comm[sizeof(current->comm) - 1] = '\0';
     unlock(&current->general_lock);
+
+    ish_diag_add(DIAG_EXECS, 1);
+    ish_diag_event(DIAG_EV_EXEC, 0, 0);
 
     bool force_safe_i386 = current->abi == GUEST_ABI_I386 &&
             i386_force_safe_exec_comm(current->comm);
