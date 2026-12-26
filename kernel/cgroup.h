@@ -119,16 +119,23 @@ struct fd;
 struct cgroup *cgroup2_fd_cgroup(struct fd *fd);
 int cgroup2_procs_write_permission(struct cgroup *from, struct cgroup *to);
 
+// ---- pressure (PSI) ----
+// Root cgroup's accumulated "some" stall time in ns, for /proc/pressure/memory.
+uint64_t cgroup_psi_total_ns(void);
+
 // ---- checkpoint ----
 // A cgroup's settings and counts, as the image holds them. Which processes are
 // in it is saved with it (fs/tmp/cgroup2.inc, which walks the directories).
+#define CGROUP_EVENT_COUNT 6
 struct cgroup_saved {
     uint8_t subtree_control;
     uint8_t freeze;
     uint8_t oom_group;
     uint64_t mem_max, swap_max; // pages, UINT64_MAX for none
     uint64_t mem_peak;
-    uint64_t events[4], events_local[4];
+    uint64_t mem_high, mem_min; // pages, UINT64_MAX for none / 0 for min
+    uint64_t psi_some_total_ns;
+    uint64_t events[CGROUP_EVENT_COUNT], events_local[CGROUP_EVENT_COUNT];
     int64_t pids_max, pids_peak, pids_events, pids_events_local;
 };
 struct cgroup_member {
