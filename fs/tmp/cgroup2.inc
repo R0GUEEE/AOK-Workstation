@@ -220,7 +220,9 @@ static ssize_t cgroup2_read(struct fd *fd, void *buf, size_t bufsize, size_t off
 static int cgroup2_write_procs(struct mount *mount, struct tmp_dirent *dirent, char *text) {
     struct cgroup *to = cgroup2_file_cgroup(dirent), *from;
     pid_t_ pid;
-    int err = cgroup_move_parse(text, &pid, &from);
+    bool threads = strcmp(dirent->name, "cgroup.threads") == 0;
+    int err = threads ? cgroup_threads_parse(text, &pid, &from) :
+        cgroup_move_parse(text, &pid, &from);
     if (err < 0)
         return err;
     struct cgroup *common = cgroup_common_ancestor(from, to);
@@ -234,7 +236,7 @@ static int cgroup2_write_procs(struct mount *mount, struct tmp_dirent *dirent, c
         dir = dir->parent;
     }
     lock(&dir->lock, 0);
-    struct tmp_dirent *procs = tmpfs_dir_lookup(dir, dirent->name);
+    struct tmp_dirent *procs = tmpfs_dir_lookup(dir, "cgroup.procs");
     unlock(&dir->lock);
     if (IS_ERR(procs)) {
         err = _ENODEV;
@@ -246,7 +248,7 @@ static int cgroup2_write_procs(struct mount *mount, struct tmp_dirent *dirent, c
         tmp_dirent_release(procs);
     }
     if (err == 0)
-        err = cgroup_move(pid, to);
+        err = threads ? cgroup_threads_move(pid, to) : cgroup_move(pid, to);
     cgroup_release(from);
     return err;
 }
@@ -268,7 +270,8 @@ static ssize_t cgroup2_write(struct fd *fd, const void *buf, size_t bufsize) {
         return _ENOMEM;
     memcpy(text, buf, bufsize);
     text[bufsize] = '\0';
-    int err = cgroup_file_is_procs(file) ? cgroup2_write_procs(fd->mount, dirent, text) :
+    int err = cgroup_file_is_procs(file) || strcmp(cgroup_file_name(file), "cgroup.threads") == 0 ?
+        cgroup2_write_procs(fd->mount, dirent, text) :
         cgroup_file_write(file, cg, text);
     free(text);
     if (err < 0)

@@ -43,6 +43,9 @@ struct cgroup {
     char *path;
     bool dead;
     bool freeze;                        // cgroup.freeze, this cgroup's own
+    bool threaded;                      // cgroup.type == "threaded"
+    bool domain_invalid;                // cgroup.type == "domain invalid"
+    bool domain_threaded;               // has a threaded child
     uint8_t subtree_control;
     uint64_t kill_gen;                  // kill_seq at the last cgroup.kill
     // What cgroup.events said when it was last announced.
@@ -128,9 +131,23 @@ struct cgroup *cgroup_of_group(struct tgroup *group) {
     return cgroup_retain(group_cgroup(group));
 }
 
+// A thread's own cgroup, falling back to its process's domain cgroup.
+static struct cgroup *task_cgroup(struct task *task) {
+    if (task == NULL)
+        return cgroup_root;
+    return task->cgroup != NULL ? task->cgroup :
+        (task->group != NULL ? group_cgroup(task->group) : cgroup_root);
+}
+struct cgroup *cgroup_of_task(struct task *task) {
+    return cgroup_retain(task_cgroup(task));
+}
+bool cgroup_is_threaded(const struct cgroup *cg) {
+    return cg->threaded || cg->domain_invalid;
+}
+
 void cgroup_path_of_task(struct task *task, char *buf, size_t size) {
     complex_lockt(&pids_lock, 0);
-    struct cgroup *cg = task->group != NULL ? group_cgroup(task->group) : cgroup_root;
+    struct cgroup *cg = task_cgroup(task);
     snprintf(buf, size, "%s%s", cg->path, cg->dead ? " (deleted)" : "");
     unlock(&pids_lock);
 }
@@ -139,13 +156,13 @@ static uint8_t controllers_offered(const struct cgroup *cg) {
     return cg->parent == NULL ? CTL_ALL : cg->parent->subtree_control;
 }
 
-static bool has_memory(const struct cgroup *cg) {
-    return cg->parent != NULL && (cg->parent->subtree_control & CTL_MEMORY);
+static bool has_controller(const struct cgroup *cg, uint8_t bit) {
+    if (cg->parent == NULL || cg->threaded || cg->domain_invalid)
+        return false;
+    return (cg->parent->subtree_control & bit) != 0;
 }
-
-static bool has_pids(const struct cgroup *cg) {
-    return cg->parent != NULL && (cg->parent->subtree_control & CTL_PIDS);
-}
+#define has_memory(cg) has_controller(cg, CTL_MEMORY)
+#define has_pids(cg) has_controller(cg, CTL_PIDS)
 
 // Frozen by its own cgroup.freeze or by one above it.
 static bool asked_to_freeze(const struct cgroup *cg) {
@@ -205,11 +222,13 @@ static void cgroup_state_locked(struct cgroup *cg, bool *populated, bool *frozen
     struct pid *entry;
     list_for_each_entry(&alive_pids_list, entry, alive) {
         struct tgroup *group = process_of(entry);
-        if (group == NULL || !cgroup_within(group_cgroup(group), cg))
+        if (group == NULL)
             continue;
-        *populated = true;
         struct task *thread;
         list_for_each_entry(&group->threads, thread, group_links) {
+            if (!cgroup_within(task_cgroup(thread), cg))
+                continue;
+            *populated = true;
             if (!*frozen)
                 return;
             *frozen = atomic_load(&thread->cgroup_quiet);
@@ -284,7 +303,9 @@ void cgroup_task_born(struct task *task) {
     atomic_store_explicit(&task->cgroup_parked, false, memory_order_relaxed);
     task->cgroup_mem_look = false;
     task->cgroup_pids = NULL;
-    task_follow_cgroup_locked(task, task->group != NULL ? group_cgroup(task->group) : cgroup_root);
+    if (task->cgroup == NULL && task->group != NULL)
+        task->cgroup = cgroup_retain(group_cgroup(task->group));
+    task_follow_cgroup_locked(task, task_cgroup(task));
 }
 
 // ---------------------------------------------------------------- pids
@@ -397,6 +418,8 @@ bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task
     struct cgroup *cg = into != NULL ? into : group_cgroup(parent);
     if (child != NULL)
         child->cgroup = cgroup_retain(cg);
+    cgroup_release(task->cgroup);
+    task->cgroup = cgroup_retain(cg);
     task_follow_cgroup_locked(task, cg);
     pids_count_in_locked(task, pids_home(cg));  // moved since it was counted
     for (; cg != NULL; cg = cg->parent)
@@ -410,15 +433,17 @@ static void tasks_below_locked(struct cgroup *cg, bool leaders, struct task_list
     struct pid *entry;
     list_for_each_entry(&alive_pids_list, entry, alive) {
         struct tgroup *group = process_of(entry);
-        if (group == NULL || !cgroup_within(group_cgroup(group), cg))
+        if (group == NULL)
             continue;
         if (leaders) {
-            task_list_add_locked(list, group->leader);
+            if (cgroup_within(group_cgroup(group), cg))
+                task_list_add_locked(list, group->leader);
             continue;
         }
         struct task *thread;
         list_for_each_entry(&group->threads, thread, group_links)
-            task_list_add_locked(list, thread);
+            if (cgroup_within(task_cgroup(thread), cg))
+                task_list_add_locked(list, thread);
     }
 }
 
@@ -430,9 +455,13 @@ static void follow_below_locked(struct cgroup *cg) {
     checkpoint_lot_lock();
     struct pid *entry;
     list_for_each_entry(&alive_pids_list, entry, alive) {
-        struct task *task = entry->task;
-        if (task != NULL && task->group != NULL && cgroup_within(group_cgroup(task->group), cg))
-            task_follow_cgroup_locked(task, group_cgroup(task->group));
+        struct tgroup *group = process_of(entry);
+        if (group == NULL)
+            continue;
+        struct task *thread;
+        list_for_each_entry(&group->threads, thread, group_links)
+            if (cgroup_within(task_cgroup(thread), cg))
+                task_follow_cgroup_locked(thread, task_cgroup(thread));
     }
     checkpoint_lot_unlock();
 }
@@ -462,6 +491,7 @@ struct cgroup *cgroup_create(struct cgroup *parent, const char *name) {
     atomic_init(&cg->swap_max, MEM_NO_LIMIT);
     cg->pids_max = PIDS_NO_LIMIT;
     list_init(&cg->children);
+    cg->domain_invalid = parent->threaded || parent->domain_invalid;
     cg->parent = cgroup_retain(parent);
     complex_lockt(&pids_lock, 0);
     bool dead = parent->dead;
@@ -500,6 +530,13 @@ int cgroup_remove(struct cgroup *cg) {
         err = _EBUSY;
     } else if (!cg->dead) {
         cg->dead = true;
+        if (cg->parent != NULL) {
+            bool has_threaded = false;
+            struct cgroup *sib;
+            list_for_each_entry(&cg->parent->children, sib, siblings)
+                if (sib->threaded) has_threaded = true;
+            cg->parent->domain_threaded = has_threaded;
+        }
         list_remove(&cg->siblings);
         if (cg->freeze)
             atomic_fetch_sub(&cgroup_freezes, 1);
@@ -549,7 +586,7 @@ int cgroup_move_parse(char *text, pid_t_ *pid, struct cgroup **from) {
     complex_lockt(&pids_lock, 0);
     struct task *task = value == 0 ? current : pid_get_task_zombie((pid_t_) value);
     if (task != NULL && task->group != NULL) {
-        *from = cgroup_of_group(task->group);
+        *from = cgroup_of_task(task);
         *pid = (pid_t_) value;
         err = 0;
     }
@@ -568,6 +605,10 @@ static bool has_populated_child(struct cgroup *cg) {
     return false;
 }
 
+int cgroup_threads_parse(char *text, pid_t_ *pid, struct cgroup **from) {
+    return cgroup_move_parse(text, pid, from);
+}
+
 int cgroup_move(pid_t_ pid, struct cgroup *to) {
     int err = 0;
     struct cgroup *from = NULL;
@@ -579,6 +620,8 @@ int cgroup_move(pid_t_ pid, struct cgroup *to) {
         err = _ESRCH;
     else if (to->dead)
         err = _ENODEV;
+    else if (to->domain_invalid)
+        err = _EINVAL; // a domain invalid cgroup cannot be populated
     else if (group_cgroup(group) == to || list_empty(&group->threads))
         ;   // there already, or a zombie, which is nowhere
     else if (to->parent != NULL && ((to->subtree_control & CTL_DOMAIN) ||
@@ -591,6 +634,8 @@ int cgroup_move(pid_t_ pid, struct cgroup *to) {
         struct task *thread;
         checkpoint_lot_lock();
         list_for_each_entry(&group->threads, thread, group_links) {
+            cgroup_release(thread->cgroup);
+            thread->cgroup = cgroup_retain(to);
             task_follow_cgroup_locked(thread, to);
             if (!thread->exiting)
                 pids_count_in_locked(thread, pids_home(to));
@@ -598,6 +643,82 @@ int cgroup_move(pid_t_ pid, struct cgroup *to) {
                 task_list_add_locked(&wake, thread);
         }
         checkpoint_lot_unlock();
+    }
+    unlock(&pids_lock);
+    for (unsigned i = 0; i < wake.count; i++)
+        task_wake_for_freeze(wake.tasks[i]);
+    task_list_release(&wake);
+    if (from != NULL) {
+        events_update(from, false);
+        events_update(to, false);
+        cgroup_release(from);
+    }
+    return err;
+}
+
+// cgroup.threads: write a tid. Linux 6.18 rules:
+//  - into a domain invalid cgroup, the first thread makes it threaded;
+//  - into a threaded cgroup, the thread must come from within the same
+//    threaded domain (nearest domain-threaded ancestor);
+//  - into a domain cgroup, only a thread-group leader is accepted and moves
+//    the whole process.
+int cgroup_threads_move(pid_t_ pid, struct cgroup *to) {
+    int err = 0;
+    struct cgroup *from = NULL;
+    struct task_list wake = {};
+    complex_lockt(&pids_lock, 0);
+    struct task *task = pid == 0 ? current : pid_get_task_zombie(pid);
+    if (task == NULL || task->group == NULL || list_empty(&task->group->threads)) {
+        err = _ESRCH;
+    } else if (to->dead) {
+        err = _ENODEV;
+    } else if (to->domain_invalid) {
+        // A thread moving into a domain invalid cgroup turns it threaded.
+        to->domain_invalid = false;
+        to->threaded = true;
+        struct cgroup *child;
+        list_for_each_entry(&to->children, child, siblings) {
+            child->domain_invalid = true;
+            child->threaded = false;
+        }
+        from = cgroup_of_task(task);
+        cgroup_release(task->cgroup);
+        task->cgroup = cgroup_retain(to);
+        checkpoint_lot_lock();
+        task_follow_cgroup_locked(task, to);
+        if (!task->exiting)
+            pids_count_in_locked(task, pids_home(to));
+        if (atomic_load_explicit(&task->cgroup_freeze, memory_order_relaxed))
+            task_list_add_locked(&wake, task);
+        checkpoint_lot_unlock();
+    } else if (!to->threaded) {
+        if (task != task->group->leader)
+            err = _EINVAL;
+        else {
+            unlock(&pids_lock);
+            return cgroup_move(pid, to);
+        }
+    } else if (task_cgroup(task) == to) {
+        ; // already there
+    } else {
+        // Nearest domain-threaded ancestor bounds the threaded domain.
+        struct cgroup *domain = to->parent;
+        while (domain != NULL && !domain->domain_threaded && domain->parent != NULL)
+            domain = domain->parent;
+        if (domain != NULL && !cgroup_within(task_cgroup(task), domain))
+            err = _EINVAL;
+        else {
+            from = cgroup_of_task(task);
+            cgroup_release(task->cgroup);
+            task->cgroup = cgroup_retain(to);
+            checkpoint_lot_lock();
+            task_follow_cgroup_locked(task, to);
+            if (!task->exiting)
+                pids_count_in_locked(task, pids_home(to));
+            if (atomic_load_explicit(&task->cgroup_freeze, memory_order_relaxed))
+                task_list_add_locked(&wake, task);
+            checkpoint_lot_unlock();
+        }
     }
     unlock(&pids_lock);
     for (unsigned i = 0; i < wake.count; i++)
@@ -624,7 +745,7 @@ static void quiet_changed(void) {
     if (atomic_load(&cgroup_freezes) == 0)
         return;
     complex_lockt(&pids_lock, 0);
-    struct cgroup *cg = cgroup_of_group(current->group);
+    struct cgroup *cg = cgroup_of_task(current);
     unlock(&pids_lock);
     events_update(cg, false);
     cgroup_release(cg);
@@ -809,7 +930,7 @@ static void mem_users_collect(struct cgroup *cg, struct mem_users *u) {
     task_list_release(&list);
     complex_lockt(&pids_lock, 0);
     for (unsigned i = 0; i < u->count; i++)
-        u->users[i].cg = cgroup_of_group(u->users[i].task->group);
+        u->users[i].cg = cgroup_of_task(u->users[i].task);
     unlock(&pids_lock);
 }
 
@@ -993,7 +1114,7 @@ uint64_t cgroup_swap_room(struct task *task) {
     if (atomic_load_explicit(&swap_limits, memory_order_relaxed) == 0)
         return UINT64_MAX;
     complex_lockt(&pids_lock, 0);
-    struct cgroup *own = cgroup_of_group(task->group);
+    struct cgroup *own = cgroup_of_task(task);
     unlock(&pids_lock);
     uint64_t room = MEM_NO_LIMIT;
     for (struct cgroup *cg = own; cg != NULL && room != 0; cg = cg->parent) {
@@ -1085,7 +1206,7 @@ void cgroup_mem_check(void) {
     if (current->mem == NULL || atomic_load(&mem_limits) == 0)
         return;
     complex_lockt(&pids_lock, 0);
-    struct cgroup *own = cgroup_of_group(current->group);
+    struct cgroup *own = cgroup_of_task(current);
     unlock(&pids_lock);
     uint64_t left = CHARGE_LOOK_MAX;
     for (struct cgroup *cg = own; cg != NULL && !killed(); cg = cg->parent) {
@@ -1110,7 +1231,7 @@ void cgroup_mem_exit(struct task *task) {
         return;
     uint64_t pages = mem_anon_pages_peak(task->mem);
     complex_lockt(&pids_lock, 0);
-    for (struct cgroup *cg = group_cgroup(task->group); cg->parent != NULL; cg = cg->parent) {
+    for (struct cgroup *cg = task_cgroup(task); cg->parent != NULL; cg = cg->parent) {
         uint64_t max = atomic_load(&cg->mem_max);
         peak_raise(cg, pages < max ? pages : max);
     }
@@ -1256,18 +1377,17 @@ static void show_members(struct cgroup *cg, struct text *t, bool threads) {
     struct pid *entry;
     list_for_each_entry(&alive_pids_list, entry, alive) {
         struct tgroup *group = process_of(entry);
-        if (group == NULL || group_cgroup(group) != cg)
-            continue;
-        // By the reader's pid namespace's numbers, and only what it has a
-        // number for (Linux lists the rest as 0).
         if (!threads) {
-            if (current_pid_shown(group->leader->pid) != 0)
+            if (group != NULL && group_cgroup(group) == cg &&
+                    current_pid_shown(group->leader->pid) != 0)
                 text_add(t, "%d\n", current_pid_shown(group->leader->pid));
             continue;
         }
+        if (group == NULL)
+            continue;
         struct task *thread;
         list_for_each_entry(&group->threads, thread, group_links)
-            if (current_pid_shown(thread->pid) != 0)
+            if (task_cgroup(thread) == cg && current_pid_shown(thread->pid) != 0)
                 text_add(t, "%d\n", current_pid_shown(thread->pid));
     }
     unlock(&pids_lock);
@@ -1324,8 +1444,24 @@ static void show_stat(struct cgroup *cg, struct text *t) {
     text_add(t, "nr_descendants %u\nnr_dying_descendants 0\n", n);
 }
 
-static void show_type(struct cgroup *UNUSED(cg), struct text *t) {
+static void show_type(struct cgroup *cg, struct text *t) {
+    if (cg->threaded) { text_add(t, "threaded\n"); return; }
+    if (cg->domain_invalid) { text_add(t, "domain invalid\n"); return; }
+    struct cgroup *child;
+    list_for_each_entry(&cg->children, child, siblings)
+        if (child->threaded) { text_add(t, "domain threaded\n"); return; }
     text_add(t, "domain\n");
+}
+
+// Mark descendants domain invalid when a cgroup becomes threaded (Linux 6.18:
+// children of a threaded cgroup start domain invalid, not threaded).
+static void threaded_invalid_below_locked(struct cgroup *cg) {
+    struct cgroup *child;
+    list_for_each_entry(&cg->children, child, siblings) {
+        child->domain_invalid = true;
+        child->threaded = false;
+        threaded_invalid_below_locked(child);
+    }
 }
 
 static void show_freeze(struct cgroup *cg, struct text *t) {
@@ -1420,20 +1556,49 @@ static void show_pids_events_local(struct cgroup *cg, struct text *t) {
 }
 
 static int write_threads(struct cgroup *cg, char *text) {
-    // Threads of one process in different cgroups: a threaded cgroup's, and
-    // there are none here.
     struct cgroup *from;
     pid_t_ pid;
-    int err = cgroup_move_parse(text, &pid, &from);
+    int err = cgroup_threads_parse(text, &pid, &from);
     if (err < 0)
         return err;
     cgroup_release(from);
-    (void) cg;
-    return _EOPNOTSUPP;
+    return cgroup_threads_move(pid, cg);
 }
 
-static int write_type(struct cgroup *UNUSED(cg), char *text) {
-    return strcmp(strip(text), "threaded") == 0 ? _EOPNOTSUPP : _EINVAL;
+static int write_type(struct cgroup *cg, char *text) {
+    char *s = strip(text);
+    bool want_threaded = strcmp(s, "threaded") == 0;
+    if (!want_threaded && strcmp(s, "domain") != 0)
+        return _EINVAL;
+    if (want_threaded && cg->parent == NULL)
+        return _EBUSY;
+    int err = 0;
+    complex_lockt(&pids_lock, 0);
+    if (cg->dead)
+        err = _ENODEV;
+    else if (want_threaded) {
+        if (!cg->threaded) {
+            if ((controllers_offered(cg) & (CTL_CPU | CTL_PIDS)) == 0)
+                err = _EBUSY;
+            else if (cg->subtree_control & CTL_DOMAIN)
+                err = _EBUSY;
+            else {
+                struct cgroup *child;
+                list_for_each_entry(&cg->children, child, siblings)
+                    if (child->subtree_control & CTL_DOMAIN) { err = _EBUSY; break; }
+            }
+            if (err == 0) {
+                cg->domain_invalid = false;
+                cg->threaded = true;
+                threaded_invalid_below_locked(cg);
+                follow_below_locked(cg);
+            }
+        }
+    } else if (cg->threaded || cg->domain_invalid) {
+        err = _EBUSY;
+    }
+    unlock(&pids_lock);
+    return err;
 }
 
 static int write_subtree_control(struct cgroup *cg, char *text) {
@@ -1463,6 +1628,8 @@ static int write_subtree_control(struct cgroup *cg, char *text) {
     struct cgroup *child;
     if (cg->dead)
         err = _ENODEV;
+    else if ((cg->threaded || cg->domain_invalid) && (on & CTL_DOMAIN))
+        err = _EBUSY;
     else if (on & ~controllers_offered(cg))
         err = _ENOENT;
     list_for_each_entry(&cg->children, child, siblings)
@@ -1683,8 +1850,11 @@ void cgroup_restore_member(struct tgroup *group, struct cgroup *cg) {
         pids_count_in_locked(thread, pids_home(cg));
     // One that has ended and is still to be reaped is not among the threads.
     pids_count_in_locked(group->leader, pids_home(cg));
-    list_for_each_entry(&group->threads, thread, group_links)
+    list_for_each_entry(&group->threads, thread, group_links) {
+        cgroup_release(thread->cgroup);
+        thread->cgroup = cgroup_retain(cg);
         task_follow_cgroup_locked(thread, cg);
+    }
     // As it was before the save, so no news to anyone.
     for (; cg != NULL; cg = cg->parent)
         cgroup_state_locked(cg, &cg->populated_shown, &cg->frozen_shown);
