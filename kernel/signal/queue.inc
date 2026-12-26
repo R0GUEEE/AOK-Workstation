@@ -400,6 +400,8 @@ static struct wait_interruption signal_wait_interruption(struct task *task,
 }
 
 static void signal_wake_task(struct task *task, struct sighand *sighand, int sig) {
+    // An app-implemented command sits in host code no poke below can break.
+    native_offload_signal(task, sig);
     // Worked out now, while sighand->lock is held; the wake below drops it.
     struct wait_interruption interruption = signal_wait_interruption(task, sighand, sig);
     if (task == current) {
