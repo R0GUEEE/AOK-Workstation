@@ -457,6 +457,10 @@ static inline bool poll_fd_has_host_wait(struct poll_fd *pollfd) {
     struct fd *fd = pollfd->fd;
     if (fd == NULL || fd->real_fd < 0)
         return false;
+    // Always ready (realfs_poll), and a Linux host's epoll refuses them: the
+    // failed registration made poll(2) of a file on a realfs mount an error.
+    if (S_ISREG(fd->type) || S_ISDIR(fd->type))
+        return false;
     if (fd->ops == &realfs_fdops || fd->ops == &socket_fdops)
         return true;
     // A named FIFO on the root filesystem is a host FIFO too, opened through
