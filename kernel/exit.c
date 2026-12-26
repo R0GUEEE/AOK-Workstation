@@ -18,6 +18,7 @@
 #include "kernel/ptrace.h"
 #include "kernel/task.h"
 #include "kernel/cgroup.h"
+#include "kernel/cgroup_ns.h"
 #include "util/sync.h"
 #include "fs/fd.h"
 #include "fs/devices.h"
@@ -1075,8 +1076,11 @@ noreturn void do_exit(struct task *task, int status) {
     task->user_ns = NULL;
     user_ns_release(dead_user);
     struct net_namespace *dead_net = task->net_ns;
+
+    struct cgroup_namespace *dead_cgn = task->cgroup_ns;
     task->net_ns = NULL;
     net_ns_release(dead_net);
+    cgroup_ns_release(dead_cgn);
     struct pid_namespace *dead_pid_for_children = task->pid_ns_for_children;
     task->pid_ns_for_children = NULL;
     pid_ns_release(dead_pid_for_children);

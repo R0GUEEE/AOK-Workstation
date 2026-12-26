@@ -263,6 +263,9 @@ struct mount {
         void *data;
         struct fakefs_db fakefs;
     };
+    // cgroup2 mounts inside a cgroup namespace view this cgroup as "/".
+    // Retained; NULL for the machine root.
+    struct cgroup *cgroup_view_root;
 
     // Bind mounts (MS_BIND): a bind has no backing of its own. bind_origin is the
     // real mount whose storage it aliases (held with a reference for the bind's

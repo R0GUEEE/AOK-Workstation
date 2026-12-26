@@ -513,6 +513,11 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
                     "service with private mounts), which a saved session does not carry", task->pid);
         w->err = _EBUSY;
     }
+    if (task->cgroup_ns != NULL && w->err == 0) {
+        ckpt_refuse("pid %d is in a cgroup namespace of its own (a sandbox), which a "
+                    "saved session does not carry", task->pid);
+        w->err = _EBUSY;
+    }
     if (rec.seccomp_nprogs > 0) {
         // The task is frozen, so no sibling's TSYNC can change the chain
         // between the count above and this.

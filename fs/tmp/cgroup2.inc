@@ -87,13 +87,23 @@ static struct tmp_dirent *cgroup2_root_get(void) {
 
 static int cgroup2_mount(struct mount *mount) {
     mount->data = cgroup2_root_get();
-    return mount->data != NULL ? 0 : _ENOMEM;
+    if (mount->data == NULL)
+        return _ENOMEM;
+    // One shared dirent tree for the whole hierarchy; a cgroup namespace only
+    // changes where a mount starts looking in it, so directories made in one
+    // mount are visible in every other mount immediately.
+    struct cgroup *view = current != NULL && current->cgroup_ns != NULL ?
+        current->cgroup_ns->root : NULL;
+    mount->cgroup_view_root = view != NULL ? cgroup_retain(view) : NULL;
+    return 0;
 }
 
 static int cgroup2_umount(struct mount *mount) {
     if (mount->data != NULL)
         tmp_dirent_release(mount->data);
     mount->data = NULL;
+    cgroup_release(mount->cgroup_view_root);
+    mount->cgroup_view_root = NULL;
     return 0;
 }
 
@@ -207,16 +217,22 @@ static ssize_t cgroup2_read(struct fd *fd, void *buf, size_t bufsize, size_t off
 // able to write the cgroup.procs of the nearest cgroup above both its old place
 // and its new one, so that nobody takes a process out of what was delegated to
 // them, or into it from outside.
-static int cgroup2_write_procs(struct tmp_dirent *dirent, char *text) {
+static int cgroup2_write_procs(struct mount *mount, struct tmp_dirent *dirent, char *text) {
     struct cgroup *to = cgroup2_file_cgroup(dirent), *from;
     pid_t_ pid;
     int err = cgroup_move_parse(text, &pid, &from);
     if (err < 0)
         return err;
     struct cgroup *common = cgroup_common_ancestor(from, to);
+    struct cgroup *view = mount->cgroup_view_root;
+    if (view != NULL && cgroup_common_ancestor(common, view) != view)
+        return _EACCES;
     struct tmp_dirent *dir = dirent->parent;
-    while (cgroup2_dir_cgroup(dir) != common)
+    while (cgroup2_dir_cgroup(dir) != common) {
+        if (dir->parent == NULL || cgroup2_dir_cgroup(dir->parent) == NULL)
+            return _EACCES;
         dir = dir->parent;
+    }
     lock(&dir->lock, 0);
     struct tmp_dirent *procs = tmpfs_dir_lookup(dir, dirent->name);
     unlock(&dir->lock);
@@ -252,7 +268,7 @@ static ssize_t cgroup2_write(struct fd *fd, const void *buf, size_t bufsize) {
         return _ENOMEM;
     memcpy(text, buf, bufsize);
     text[bufsize] = '\0';
-    int err = cgroup_file_is_procs(file) ? cgroup2_write_procs(dirent, text) :
+    int err = cgroup_file_is_procs(file) ? cgroup2_write_procs(fd->mount, dirent, text) :
         cgroup_file_write(file, cg, text);
     free(text);
     if (err < 0)

@@ -13,6 +13,7 @@
 #include "kernel/fs.h"
 #include "kernel/posix_acl.h"
 #include "kernel/cgroup.h"
+#include "kernel/cgroup_ns.h"
 #include "kernel/xattr.h"
 #include "fs/path.h"
 #include "kernel/inotify.h"
@@ -631,6 +632,22 @@ static int tmpfs_populate_devtmpfs_root(struct tmp_dirent *dir) {
 
 static struct tmp_dirent *__tmpfs_lookup(struct mount *mount, const char *path, bool parent, const char **filename_out) {
     struct tmp_dirent *root = mount->data;
+    // A cgroup2 mount inside a namespace starts at the namespace's cgroup in
+    // the one shared tree; `path` stays caller-owned for filename_out.
+    if (tmpfs_is_cgroup2_mount(mount) && mount->cgroup_view_root != NULL) {
+        const char *base = cgroup_path(mount->cgroup_view_root);
+        char component[MAX_NAME + 1] = {};
+        int berr = 0;
+        while (path_next_component(&base, component, &berr)) {
+            lock(&root->lock, 0);
+            struct tmp_dirent *child = tmpfs_dir_lookup(root, component);
+            unlock(&root->lock);
+            tmp_dirent_release(root);
+            if (IS_ERR(child))
+                return child;
+            root = child;
+        }
+    }
     struct tmp_dirent *dirent = tmp_dirent_retain(root); // strong reference
 
     char component[MAX_NAME + 1] = {};

@@ -1,4 +1,5 @@
 #include "debug.h"
+#include "kernel/cgroup_ns.h"
 #include "kernel/net_ns.h"
 #include "kernel/task.h"
 #include "kernel/cgroup.h"
@@ -68,7 +69,7 @@
 // CAP_SYS_ADMIN/CAP_SYS_USER_NS) instead of the generic "unrecognized flag"
 // EINVAL -- callers that already fall back when they lack namespace privilege
 // need to see that, not a malformed-argument error.
-#define CLONE_NEW_FLAGS_ (CLONE_NEWCGROUP_)
+#define CLONE_NEW_FLAGS_ 0
 
 static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     struct tgroup *group = malloc(sizeof(struct tgroup));
@@ -280,6 +281,10 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
             goto fail_free_fs;
     } else {
         task->net_ns = net_ns_retain(current->net_ns);
+    }
+    // Inherited like the other namespaces (task_create_ left it NULL).
+    task->cgroup_ns = cgroup_ns_retain(current->cgroup_ns);
+    {
     }
 
     // The parent's mount namespace, or with CLONE_NEWNS a copy of its tree
@@ -538,7 +543,10 @@ fail_free_fs:
     task->pid_ns = NULL;
     struct net_namespace *dead_net_early = task->net_ns;
     task->net_ns = NULL;
+    struct cgroup_namespace *dead_cgn_early = task->cgroup_ns;
+    task->cgroup_ns = NULL;
     unlock(&task->general_lock);
+    cgroup_ns_release(dead_cgn_early);
     net_ns_release(dead_net_early);
     fs_info_release(dead_fs);
     mnt_ns_release(dead_mnt_early);
@@ -606,6 +614,8 @@ void task_never_ran_destroy(struct task *task) {
     task->pid_ns = NULL;
     struct net_namespace *dead_net = task->net_ns;
     task->net_ns = NULL;
+    struct cgroup_namespace *dead_cgn = task->cgroup_ns;
+    task->cgroup_ns = NULL;
     struct fdtable *dead_files = task->files;
     task->files = NULL;
     struct mm *dead_mm = task->mm;
@@ -643,6 +653,7 @@ void task_never_ran_destroy(struct task *task) {
     pid_ns_forget_init(dead_pid, task->pid);
     pid_ns_release(dead_pid);
     net_ns_release(dead_net);
+    cgroup_ns_release(dead_cgn);
     if (dead_files != NULL)
         fdtable_release(dead_files);
     if (dead_mm != NULL)
@@ -732,7 +743,8 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
     // Creating any namespace but a user namespace needs CAP_SYS_ADMIN in
     // the caller's own user namespace -- or comes with a new user namespace,
     // in which the child holds it.
-    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_)) &&
+    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_ |
+                CLONE_NEWCGROUP_)) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
     // A user namespace is a credential of the whole process and of nobody
@@ -1256,7 +1268,7 @@ dword_t sys_unshare(dword_t flags) {
         flags |= CLONE_THREAD_ | CLONE_FS_;
     const dword_t supported = CLONE_THREAD_ | CLONE_SIGHAND_ | CLONE_VM_ |
         CLONE_FILES_ | CLONE_FS_ | CLONE_SYSVSEM_ | CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ |
-        CLONE_NEWUSER_ | CLONE_NEWPID_ | CLONE_NEWNET_;
+        CLONE_NEWUSER_ | CLONE_NEWPID_ | CLONE_NEWNET_ | CLONE_NEWCGROUP_;
     // Recognized, and not provided. The distinction from the ~known case
     // below is the whole point: a flag listed here is a real thing this
     // kernel does not have (ENOSYS), while one that is not listed at all is a
@@ -1274,7 +1286,7 @@ dword_t sys_unshare(dword_t flags) {
     // unshare(CLONE_NEWNS) treats ENOSYS as "not supported here" and EINVAL as
     // a failure (see sys_clone_common_). (CLONE_IO is not a namespace, and Linux's unshare
     // refuses it as malformed, so it is not listed here.)
-    const dword_t known_unsupported = CLONE_NEWCGROUP_ | CLONE_NEWTIME_;
+    const dword_t known_unsupported = CLONE_NEWTIME_;
     const dword_t known = supported | known_unsupported;
 
     if (flags & ~known)
@@ -1284,7 +1296,8 @@ dword_t sys_unshare(dword_t flags) {
         return err;
     if (flags & known_unsupported)
         return _ENOSYS;
-    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_)) &&
+    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_ |
+                CLONE_NEWCGROUP_)) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
 
@@ -1302,6 +1315,16 @@ dword_t sys_unshare(dword_t flags) {
     // where it is, and the next process it forks is the new namespace's init
     // (unshare_pid_namespace). Made last of all below, since nothing after
     // it can fail.
+    struct cgroup_namespace *new_cgn = NULL;
+    if (flags & CLONE_NEWCGROUP_) {
+        struct cgroup *own = cgroup_of_group(current->group);
+        new_cgn = cgroup_ns_new(own, owner);
+        cgroup_release(own);
+        if (new_cgn == NULL) {
+            user_ns_release(new_user);
+            return _ENOMEM;
+        }
+    }
     struct pid_namespace *new_pid = NULL;
     if (flags & CLONE_NEWPID_) {
         struct pid_namespace *below = current->pid_ns_for_children != NULL ?
@@ -1310,6 +1333,7 @@ dword_t sys_unshare(dword_t flags) {
         new_pid = pid_ns_new(below, owner, &pid_err);
         if (new_pid == NULL) {
             user_ns_release(new_user);
+            cgroup_ns_release(new_cgn);
             return pid_err;
         }
     }
@@ -1319,6 +1343,7 @@ dword_t sys_unshare(dword_t flags) {
         if (new_mnt == NULL) {
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return _ENOMEM;
         }
     }
@@ -1329,6 +1354,7 @@ dword_t sys_unshare(dword_t flags) {
             mnt_ns_release(new_mnt);
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return _ENOMEM;
         }
         new_uts->user_ns = user_ns_retain(owner);
@@ -1342,6 +1368,7 @@ dword_t sys_unshare(dword_t flags) {
             mnt_ns_release(new_mnt);
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return _ENOMEM;
         }
     }
@@ -1355,6 +1382,7 @@ dword_t sys_unshare(dword_t flags) {
             mnt_ns_release(new_mnt);
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return err;
         }
     }
@@ -1369,6 +1397,7 @@ dword_t sys_unshare(dword_t flags) {
             mnt_ns_release(new_mnt);
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return _ENOMEM;
         }
         lock(&current->general_lock, 0);
@@ -1388,6 +1417,7 @@ dword_t sys_unshare(dword_t flags) {
             mnt_ns_release(new_mnt);
             user_ns_release(new_user);
             pid_ns_release(new_pid);
+            cgroup_ns_release(new_cgn);
             return err;
         }
         lock(&current->general_lock, 0);
@@ -1406,6 +1436,13 @@ dword_t sys_unshare(dword_t flags) {
         user_ns_release(old_user);
     }
 
+    if (new_cgn != NULL) {
+        lock(&current->general_lock, 0);
+        struct cgroup_namespace *old_cgn = current->cgroup_ns;
+        current->cgroup_ns = new_cgn;
+        unlock(&current->general_lock);
+        cgroup_ns_release(old_cgn);
+    }
     // A network namespace: allocated here, where nothing after it can fail.
     // The caller's sockets stay in the one they were made in.
     if (flags & CLONE_NEWNET_) {
@@ -1600,6 +1637,7 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
     struct user_namespace *user = NULL;
     struct pid_namespace *pid = NULL;
     struct net_namespace *net = NULL;
+    struct cgroup_namespace *cgn = NULL;
     unsigned nstype;
     void *ns;
     int err = 0;
@@ -1619,6 +1657,8 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
             pid = pid_ns_retain(ns);
         if (nstype == CLONE_NEWNET_)
             net = net_ns_retain(ns);
+        if (nstype == CLONE_NEWCGROUP_ && ns != NULL)
+            cgn = cgroup_ns_retain(ns);
     } else {
         // Anything that is neither a namespace fd nor a pidfd is EINVAL too.
         if (flags == 0 || (flags & ~all_kinds))
@@ -1650,6 +1690,8 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
                     pid = pid_ns_retain(task->pid_ns);
                 if (flags & CLONE_NEWNET_)
                     net = net_ns_retain(task->net_ns);
+                if (flags & CLONE_NEWCGROUP_)
+                    cgn = cgroup_ns_retain(task->cgroup_ns);
             }
             unlock(&task->general_lock);
         }
@@ -1702,8 +1744,9 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         else if (!pid_ns_in(pid, current->pid_ns))
             err = _EINVAL;
     }
-    // (The one cgroup namespace is the machine's.)
-    if (err == 0 && (flags & CLONE_NEWCGROUP_) && (!current_capable(CAP_SYS_ADMIN_) || !admin))
+    if (err == 0 && (flags & CLONE_NEWCGROUP_) &&
+            (!current_capable(CAP_SYS_ADMIN_) || !admin ||
+             (cgn != NULL && !ns_capable(cgn->user_ns, CAP_SYS_ADMIN_))))
         err = _EPERM;
     if (err == 0 && (flags & CLONE_NEWNET_) &&
             (!ns_capable(net != NULL ? net->user_ns : NULL, CAP_SYS_ADMIN_) || !admin))
@@ -1728,6 +1771,7 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         user_ns_release(user);
         pid_ns_release(pid);
         net_ns_release(net);
+        cgroup_ns_release(cgn);
         return err;
     }
     if (flags & CLONE_NEWUSER_) {
@@ -1764,6 +1808,13 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         current->net_ns = net; // the reference taken above, or NULL
         unlock(&current->general_lock);
         net_ns_release(old_net);
+    }
+    if (flags & CLONE_NEWCGROUP_) {
+        lock(&current->general_lock, 0);
+        struct cgroup_namespace *old_cgn = current->cgroup_ns;
+        current->cgroup_ns = cgn;
+        unlock(&current->general_lock);
+        cgroup_ns_release(old_cgn);
     }
     // Linux leaves the SEM_UNDO list on any IPC setns, even into the
     // namespace the caller is already in.
