@@ -29,6 +29,9 @@
 #include "kernel/checkpoint.h"
 #include "xX_main_Xx.h"
 #include "platform/platform.h"
+#ifdef ISH_OFFLOAD_SELFTEST
+#include "tests/offload_selftest.inc"
+#endif
 
 extern void run_at_boot(void);
 
@@ -1017,6 +1020,9 @@ int main(int argc, char *const argv[]) {
     // made every /AOK path (and every /dev node this creates) unreachable to
     // the one command the CLI was asked to run.
     ish_boot_setup_hook = setup_host_mounts;
+#ifdef ISH_OFFLOAD_SELFTEST
+    offload_selftest_register();
+#endif
     int err = xX_main_Xx(argc, argv, envp);
     free(envp);
     if (err < 0) {

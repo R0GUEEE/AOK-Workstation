@@ -31,6 +31,7 @@
 #include "kernel/elf.h"
 #include "kernel/native.h"
 #include "kernel/native_syscall.h"
+#include "kernel/native_offload.h"
 #include "kernel/vdso.h"
 #include "jit/jit.h"
 #include "tools/ptraceomatic-config.h"
@@ -137,6 +138,9 @@ static void amd64_trace_exec_loader_failure(const char *stage, const char *file,
 // which every shell answers by re-running the script under /bin/sh. Writing
 // `#!/AOK/native/bash` and being given dash is the worst available outcome:
 // not the program asked for, not the placeholder's diagnostic, no error at all.
+static int native_commit_exec(const struct native_program *prog, struct fd *fd,
+        struct exec_args argv, struct exec_args envp);
+
 static int native_dispatch_exec(struct fd *fd, struct exec_args argv, struct exec_args envp) {
     const char *native_name = aokfs_native_program_name(fd);
     if (native_name == NULL)
@@ -146,7 +150,13 @@ static int native_dispatch_exec(struct fd *fd, struct exec_args argv, struct exe
     // through and runs the /AOK/native stub, which says so out loud.
     if (prog == NULL)
         return _ENOEXEC;
+    return native_commit_exec(prog, fd, argv, envp);
+}
 
+// Replaces the image with `prog`. fd is the file it was reached through, or
+// NULL for one with no file behind it (kernel/native_offload.c).
+static int native_commit_exec(const struct native_program *prog, struct fd *fd,
+        struct exec_args argv, struct exec_args envp) {
     char **native_argv = exec_args_to_vector(argv);
     char **native_envp = exec_args_to_vector(envp);
     if (native_argv == NULL || native_envp == NULL) {
@@ -167,7 +177,7 @@ static int native_dispatch_exec(struct fd *fd, struct exec_args argv, struct exe
     // named the PARENT's binary -- /bin/busybox for anything a shell started --
     // which is worse than either the truth or nothing. For a #! script this is
     // the interpreter, which is what Linux records there too.
-    native_mm->exefile = fd_retain(fd);
+    native_mm->exefile = fd != NULL ? fd_retain(fd) : NULL;
     // Recorded rather than run here. Running a native program never returns, so
     // doing it at this point would strand every buffer the execve syscall still
     // means to free -- including the argv/envp blocks themselves. Instead take
@@ -306,6 +316,18 @@ static int __do_execve_body(const struct exec_file *exe, struct exec_args argv, 
     int args_err = exec_args_check(file, argv, envp);
     if (args_err < 0)
         return args_err;
+
+    // A command the embedding app implements. Before the open, because there
+    // need not be a file: the registration is the command.
+    const struct native_program *offload = exe->fdpath ? NULL :
+        native_offload_lookup_exec(file, envp.args);
+    if (offload != NULL) {
+        int offload_err = native_commit_exec(offload, NULL, argv, envp);
+        if (offload_err != EXEC_NATIVE_DISPATCHED)
+            return offload_err;
+        exec_report_to_tracer(old_pid);
+        return 0;
+    }
 
     // open_exec decides what the file IS and whether this caller may execute
     // it before opening it, which is Linux's do_open_execat order. This used

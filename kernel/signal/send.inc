@@ -131,6 +131,7 @@ static void send_signal_with_sighand(struct task *task, struct sighand *sighand,
         deliver_signal_unlocked_locked(task, sighand, sig, info, from_timer);
     }
     unlock(&sighand->lock);
+    native_offload_signal(task, sig);
     signal_resume_group(task->group, sig);
 }
 

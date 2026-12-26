@@ -23,6 +23,8 @@ kernel_src = files(
     'fork.c',
     'exec.c',
     'native.c',
+    'native_offload.c',
+    'native_offload_policy.c',
     'native_bench.c',
     'native_io.c',
     'native_root.c',
