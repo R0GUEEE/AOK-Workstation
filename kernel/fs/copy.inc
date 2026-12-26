@@ -257,8 +257,6 @@ dword_t sys_sendfile_guest(fd_t out_fd, fd_t in_fd, guest_addr_t offset_addr, ui
 // it is not observable through the syscall. So this moves them through the
 // same buffered engine sendfile and copy_file_range use, which already handles
 // the short-write case that would otherwise lose data taken out of a pipe.
-//
-// tee(2) stays unimplemented on purpose -- see sys_tee below.
 static dword_t do_splice(fd_t in_no, guest_addr_t in_off_addr, fd_t out_no,
         guest_addr_t out_off_addr, uint64_t count, dword_t flags) {
     if (flags & ~(SPLICE_F_MOVE_ | SPLICE_F_NONBLOCK_ | SPLICE_F_MORE_ | SPLICE_F_GIFT_))
@@ -437,19 +435,73 @@ dword_t sys_vmsplice_guest(fd_t f, guest_addr_t iov_addr, uint64_t iov_count, dw
     return do_vmsplice(f, iov_addr, iov_count, flags, current->abi);
 }
 
-// tee(2) duplicates between two pipes WITHOUT consuming the source, which is a
-// statement about the pipe's own buffer: Linux implements it by taking another
-// reference to the pages already sitting in it.
+// tee(2): what is in one pipe, written to another and left where it was. Linux
+// takes another reference to the pages; what the caller can see is the bytes,
+// and these are copied. A host pipe has no way to be read and keep them, which
+// fs/pipe.h is about.
 //
-// AOK's pipes are host pipes -- the guest fd is a real pipe fd, and the buffer
-// belongs to the host kernel, which offers no way to read without consuming.
-// Emulating it by reading and writing the bytes back would reorder anything
-// else already queued, and would deadlock outright against a full pipe. So
-// this stays ENOSYS: a caller that gets it falls back to read+write, which is
-// what it must already do for the kernels that predate tee.
-dword_t sys_tee(fd_t UNUSED(in_fd), fd_t UNUSED(out_fd), dword_t UNUSED(count), dword_t UNUSED(flags)) {
-    return _ENOSYS;
+// This was ENOSYS, on the ground that a caller must be ready for that. One is
+// not: the `tee` of Rust's coreutils, Ubuntu's since 25.10, takes any error for
+// a full pipe and stops the program ("2nd pipe should have enough spare").
+// Every other FIFO is the host's: pipe2's, a named one's, a host stream's.
+static bool pipe_is_host(struct fd *fd) {
+    return fd->real_fd >= 0 && fd->ops->poll == realfs_poll;
 }
+
+static bool same_pipe(struct fd *a, struct fd *b) {
+    struct statbuf sa = {}, sb = {};
+    return a == b || (a->mount != NULL && b->mount != NULL &&
+            a->mount->fs->fstat(a, &sa) == 0 && b->mount->fs->fstat(b, &sb) == 0 &&
+            a->mount == b->mount && sa.inode == sb.inode);
+}
+
+static dword_t do_tee(fd_t in_no, fd_t out_no, uint64_t count, dword_t flags) {
+    if (flags & ~(SPLICE_F_MOVE_ | SPLICE_F_NONBLOCK_ | SPLICE_F_MORE_ | SPLICE_F_GIFT_))
+        return _EINVAL;
+    if (count == 0)
+        return 0;
+    struct fd *in_fd = f_get_io(in_no);
+    struct fd *out_fd = f_get_io(out_no);
+    if (in_fd == NULL || out_fd == NULL)
+        return _EBADF;
+    if ((fd_getflags(in_fd) & O_ACCMODE_) == O_WRONLY_ || (fd_getflags(out_fd) & O_ACCMODE_) == O_RDONLY_)
+        return _EBADF;
+    if (!S_ISFIFO(in_fd->type) || !S_ISFIFO(out_fd->type) || same_pipe(in_fd, out_fd))
+        return _EINVAL;
+    struct fifo_file *in_own = pipe_own_fifo(in_fd), *out_own = pipe_own_fifo(out_fd);
+    if ((in_own == NULL && !pipe_is_host(in_fd)) || (out_own == NULL && !pipe_is_host(out_fd)))
+        return _EINVAL;
+    // (Linux: either end being O_NONBLOCK makes the whole call so.)
+    bool wait = !((flags & SPLICE_F_NONBLOCK_) || ((in_fd->flags | out_fd->flags) & O_NONBLOCK_));
+
+    // A pipe's default size, and Linux duplicates no more than there is.
+    size_t size = count < 65536 ? (size_t) count : 65536;
+    char *buf = malloc(size);
+    if (buf == NULL)
+        return _ENOMEM;
+    ssize_t res;
+    TASK_MAY_BLOCK {
+        res = in_own != NULL ? fifo_file_look(in_own, in_fd, buf, size, wait) :
+            realfs_pipe_look(in_fd, buf, size, wait);
+        // The write takes what fits, and waits only for a pipe with no room.
+        if (res > 0)
+            res = out_own != NULL ? fifo_file_put(out_own, out_fd, buf, (size_t) res, wait) :
+                realfs_write_waiting(out_fd, buf, (size_t) res, wait);
+    }
+    free(buf);
+    return (dword_t) res;
+}
+
+dword_t sys_tee(fd_t in_fd, fd_t out_fd, dword_t count, dword_t flags) {
+    STRACE("tee(%d, %d, %u, %#x)", in_fd, out_fd, count, flags);
+    return do_tee(in_fd, out_fd, count, flags);
+}
+
+dword_t sys_tee_guest(fd_t in_fd, fd_t out_fd, uint64_t count, dword_t flags) {
+    STRACE("tee(%d, %d, %llu, %#x)", in_fd, out_fd, (unsigned long long) count, flags);
+    return do_tee(in_fd, out_fd, count, flags);
+}
+
 // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags). off_in/off_out
 // are loff_t* (64-bit on both ABIs) or NULL. flags must be 0.
 static dword_t do_copy_file_range(fd_t in_fd, guest_addr_t in_off_addr, fd_t out_fd,

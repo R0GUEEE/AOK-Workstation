@@ -960,7 +960,21 @@ static bool ioctl_user_arg_needs_write(dword_t cmd) {
     }
 }
 
+// The named FIFO behind `fd` where the buffer is AOK's own (fs/fifo.c), else
+// NULL: a host pipe's is the host's.
+static struct fifo_file *pipe_own_fifo(struct fd *fd) {
+    struct fifo_file *fifo = tmpfs_fd_fifo(fd);
+    if (fifo == NULL)
+        fifo = fakefs_fd_fifo(fd);
+    return fifo != NULL ? fifo : overlay_fd_fifo(fd);
+}
+
 static int fd_ioctl(struct fd *fd, dword_t cmd, guest_addr_t arg) {
+    if (cmd == FIONREAD_) {
+        struct fifo_file *fifo = pipe_own_fifo(fd);
+        if (fifo != NULL)
+            return user_put(arg, (dword_t) {(dword_t) fifo_file_queued(fifo)}) ? _EFAULT : 0;
+    }
     ssize_t size = -1;
     if (fd->ops->ioctl_size)
         size = fd->ops->ioctl_size(cmd);

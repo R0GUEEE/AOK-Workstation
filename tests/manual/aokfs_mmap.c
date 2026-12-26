@@ -16,6 +16,7 @@
 //   - an unaligned offset is EINVAL, a directory ENODEV
 // Arch-neutral; /AOK/bundled/glibc-x86_64/libish-pixman.so is just bytes here.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -98,6 +99,18 @@ int main(int argc, char **argv) {
     m = mmap(NULL, page, PROT_READ, MAP_PRIVATE, dfd, 0);
     check(dfd >= 0 && m == MAP_FAILED && errno == ENODEV, "a directory is ENODEV");
     close(dfd);
+
+    // Every directory can be listed, those with nothing mounted there too.
+    static const char *const dirs[] = {"/AOK", "/AOK/persist", "/AOK/roots", "/AOK/fakefs"};
+    for (unsigned i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        DIR *d = opendir(dirs[i]);
+        errno = 0;
+        while (d != NULL && readdir(d) != NULL)
+            ;
+        check(d != NULL && errno == 0, dirs[i]);
+        if (d != NULL)
+            closedir(d);
+    }
     free(want);
 
     if (failures_total) {

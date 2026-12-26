@@ -25,6 +25,8 @@ struct host_fifo {
     // Descriptions attached plus wakes in flight; the entry goes when this
     // reaches 0.
     unsigned refs;
+    // Read by every description that reads the FIFO, so it is the FIFO's.
+    struct pipe_ahead ahead;
     // The attached descriptions, walked to wake their pollers. A lock of its
     // own, held across poll_wakeup, and never taken from a poll operation --
     // host_fifo_poll takes only host_fifos_lock -- so the two never nest, as
@@ -88,6 +90,7 @@ void host_fifo_attach(struct fd *fd, int accmode) {
 static void host_fifo_put_locked(struct host_fifo *fifo) {
     if (--fifo->refs == 0) {
         list_remove(&fifo->chain);
+        pipe_ahead_destroy(&fifo->ahead);
         free(fifo);
     }
 }
@@ -121,6 +124,10 @@ void host_fifo_detach(struct fd *fd) {
     lock(&host_fifos_lock, 0);
     host_fifo_put_locked(fifo);
     unlock(&host_fifos_lock);
+}
+
+struct pipe_ahead *host_fifo_ahead(struct fd *fd) {
+    return fd->host_fifo != NULL ? &fd->host_fifo->ahead : NULL;
 }
 
 bool host_fifo_tracked(struct fd *fd) {

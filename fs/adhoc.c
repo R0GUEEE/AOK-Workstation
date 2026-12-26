@@ -7,6 +7,7 @@
 #include "kernel/errno.h"
 
 static struct mount adhoc_mount;
+static const struct fs_ops adhoc_fs;
 static unsigned adhoc_inode_seq;
 
 // One more from the same sequence, for a caller that needs two fds to SHARE an
@@ -68,6 +69,19 @@ static dev_t_ adhoc_anon_dev(struct fd *fd) {
             strcmp(fd->ops->anon_inode_class, "nsfs") == 0)
         return FAKE_DEV_MINOR_NSFS;
     return FAKE_DEV_MINOR_ADHOC;
+}
+
+// And what statfs(2) calls it (measured on Linux 6.18). systemd takes a
+// descriptor for a namespace only if it is on nsfs.
+dword_t adhoc_statfs_type(struct fd *fd) {
+    if (!is_adhoc_fd(fd))
+        return 0;
+    switch (adhoc_anon_dev(fd)) {
+        case FAKE_DEV_MINOR_SOCKFS: return 0x534f434b;
+        case FAKE_DEV_MINOR_PIPEFS: return 0x50495045;
+        case FAKE_DEV_MINOR_NSFS: return 0x6e736673;
+        default: return adhoc_fs.magic;
+    }
 }
 
 static int adhoc_fstat(struct fd *fd, struct statbuf *stat) {
@@ -146,7 +160,7 @@ static int adhoc_futime(struct fd *fd, struct timespec atime, struct timespec mt
 }
 
 static const struct fs_ops adhoc_fs = {
-    .magic = 0x09041934, // FIXME wrong for pipes and sockets
+    .magic = 0x09041934, // for the kinds with no filesystem of their own
     .fstat = adhoc_fstat,
     .fsetattr = adhoc_fsetattr,
     .futime = adhoc_futime,

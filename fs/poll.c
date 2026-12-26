@@ -918,13 +918,15 @@ void poll_cleanup_fd(struct fd *fd) {
     unlock(&fd->poll_lock);
 }
 
-void poll_wakeup(struct fd *fd, int events) {
+static void poll_wakeup_as(struct fd *fd, int events, bool for_host) {
     struct poll_fd *poll_fd;
     lock(&fd->poll_lock, 0);
     list_for_each_entry(&fd->poll_fds, poll_fd, polls) {
         struct poll *poll = poll_fd->poll;
         lock(&poll->lock,0);
         poll_fd_note_event_locked(poll_fd, events);
+        if (for_host && poll_fd->host_edges)
+            poll_fd->host_events |= events & (poll_fd->types | POLL_HUP | POLL_ERR);
         if (poll->notify_pipe[1] != -1) {
             ssize_t wrote;
             do {
@@ -955,6 +957,14 @@ void poll_wakeup(struct fd *fd, int events) {
         // oneshot?
     }
     unlock(&fd->poll_lock);
+}
+
+void poll_wakeup(struct fd *fd, int events) {
+    poll_wakeup_as(fd, events, false);
+}
+
+void poll_wakeup_for_host(struct fd *fd, int events) {
+    poll_wakeup_as(fd, events, true);
 }
 
 // The host object under `fd` has been replaced -- fs/sockrestart.c rebuilds a

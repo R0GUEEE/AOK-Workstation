@@ -22,7 +22,7 @@ LC_ALL=C; export LC_ALL
 TAB=$(printf '\t')
 only=
 W=${TMPDIR:-/tmp}/distro-check.$$
-LIMIT=${DISTRO_CHECK_LIMIT:-60}
+LIMIT=${DISTRO_CHECK_LIMIT:-60} # seconds one check may take
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -158,8 +158,9 @@ names() {
     done
 }
 
+# Downloads, so what a slow mirror takes is no verdict.
 packages() {
-    p=hello
+    LIMIT=$((LIMIT * 4))
     if have apt-get; then
         t packages refresh apt-get 'apt-get update 2>&1 | tee o; ! grep -q "^E:\|^Err" o'
         t packages install apt-get 'DEBIAN_FRONTEND=noninteractive apt-get install -y hello; hello'

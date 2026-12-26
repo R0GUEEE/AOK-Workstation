@@ -16,6 +16,9 @@
 //            reader has gone its next write must fail EPIPE -- if the deferral
 //            left it attached read-write, its own phantom read end would
 //            swallow the write instead.
+//   TEE      what tee(2) has duplicated is still in the pipe it came from,
+//            and waits in AOK rather than in the host's pipe: all of it is
+//            there, in order, in an unnamed pipe and in a FIFO.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -37,6 +41,8 @@ int main(void) {
     unlink("/run/ckfifo");
     mkfifo("/run/ckinitctl", 0600);
     mkfifo("/run/ckfifo", 0600);
+    unlink("/run/cktee");
+    mkfifo("/run/cktee", 0600);
     int ictl = open("/run/ckinitctl", O_RDWR | O_NONBLOCK);
 
     int ready[2];
@@ -61,6 +67,14 @@ int main(void) {
     char c;
     read(ready[0], &c, 1);
     write(wfd, "before|", 7);
+    int src[2], copy[2];
+    pipe(src);
+    pipe(copy);
+    int tfifo = open("/run/cktee", O_RDWR | O_NONBLOCK);
+    write(src[1], "front|back", 10);
+    long teed = syscall(SYS_tee, src[0], copy[1], 6L, 0);
+    write(tfifo, "named|fifo", 10);
+    teed += syscall(SYS_tee, tfifo, copy[1], 6L, 0);
     for (int i = 0; i < 6; i++) sleep(1);               // checkpoint in here
 
     char d[128];
@@ -73,6 +87,16 @@ int main(void) {
              (fl & O_ACCMODE) == O_RDWR, (fl & O_NONBLOCK) != 0, wr, rd, ib);
     check("INITCTL", (fl & O_ACCMODE) == O_RDWR && (fl & O_NONBLOCK) &&
                      wr == 4 && rd == 4 && strcmp(ib, "ping") == 0, d);
+
+    // TEE
+    char sb[32] = {0}, cb[32] = {0}, nb[32] = {0};
+    write(src[1], "|more", 5);
+    read(src[0], sb, sizeof(sb) - 1);
+    read(copy[0], cb, sizeof(cb) - 1);
+    read(tfifo, nb, sizeof(nb) - 1);
+    snprintf(d, sizeof(d), "teed=%ld source=[%s] copy=[%s] fifo=[%s]", teed, sb, cb, nb);
+    check("TEE", teed == 12 && strcmp(sb, "front|back|more") == 0 &&
+                 strcmp(cb, "front|named|") == 0 && strcmp(nb, "named|fifo") == 0, d);
 
     // The writer's own flags: write-only and blocking, as it was opened.
     fl = fcntl(wfd, F_GETFL);

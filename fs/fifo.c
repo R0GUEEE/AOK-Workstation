@@ -142,7 +142,8 @@ void fifo_file_close(struct fifo_file *fifo, struct fd *fd) {
     fifo_file_wake_pollers(fifo, POLL_READ | POLL_WRITE | POLL_HUP);
 }
 
-ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize) {
+static ssize_t fifo_file_get(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize,
+        bool take, bool wait) {
     if (bufsize == 0)
         return 0;
     lock(&fifo->lock, 0);
@@ -151,7 +152,7 @@ ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t 
             unlock(&fifo->lock);
             return 0;
         }
-        if (fd->flags & O_NONBLOCK_) {
+        if (!wait || (fd->flags & O_NONBLOCK_)) {
             unlock(&fifo->lock);
             return _EAGAIN;
         }
@@ -166,6 +167,10 @@ ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t 
         first = n;
     memcpy(buf, fifo->buf + fifo->start, first);
     memcpy((char *) buf + first, fifo->buf, n - first);
+    if (!take) {
+        unlock(&fifo->lock);
+        return (ssize_t) n;
+    }
     fifo->start = (fifo->start + n) % fifo->cap;
     fifo->size -= n;
     notify(&fifo->cond);
@@ -174,7 +179,19 @@ ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t 
     return (ssize_t) n;
 }
 
+ssize_t fifo_file_read(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize) {
+    return fifo_file_get(fifo, fd, buf, bufsize, true, true);
+}
+
+ssize_t fifo_file_look(struct fifo_file *fifo, struct fd *fd, void *buf, size_t bufsize, bool wait) {
+    return fifo_file_get(fifo, fd, buf, bufsize, false, wait);
+}
+
 ssize_t fifo_file_write(struct fifo_file *fifo, struct fd *fd, const void *buf, size_t bufsize) {
+    return fifo_file_put(fifo, fd, buf, bufsize, true);
+}
+
+ssize_t fifo_file_put(struct fifo_file *fifo, struct fd *fd, const void *buf, size_t bufsize, bool wait) {
     if (bufsize == 0)
         return 0;
     lock(&fifo->lock, 0);
@@ -227,7 +244,7 @@ ssize_t fifo_file_write(struct fifo_file *fifo, struct fd *fd, const void *buf, 
             continue;
         }
         // Buffer full: block for a reader to drain it (or fail if O_NONBLOCK).
-        if (fd->flags & O_NONBLOCK_) {
+        if (!wait || (fd->flags & O_NONBLOCK_)) {
             unlock(&fifo->lock);
             return written > 0 ? (ssize_t) written : _EAGAIN;
         }
@@ -259,6 +276,13 @@ int fifo_file_poll(struct fifo_file *fifo, struct fd *fd) {
     }
     unlock(&fifo->lock);
     return types;
+}
+
+size_t fifo_file_queued(struct fifo_file *fifo) {
+    lock(&fifo->lock, 0);
+    size_t n = fifo->size;
+    unlock(&fifo->lock);
+    return n;
 }
 
 char *fifo_file_peek(struct fifo_file *fifo, size_t *len) {

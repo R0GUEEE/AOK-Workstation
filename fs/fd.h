@@ -8,6 +8,7 @@
 #include "util/sync.h"
 #include "util/bits.h"
 #include "fs/stat.h"
+#include "fs/pipe.h"
 #include "fs/proc.h"
 #include "fs/sockrestart.h"
 
@@ -509,6 +510,9 @@ struct fd {
     int mount_flags;
     int real_fd; // seeks on this fd require the lock TODO think about making a special lock just for that
     bool realfs_fifo_had_data;
+    // What tee(2) has looked at in this host pipe (fs/pipe.h). A named FIFO,
+    // which several descriptions may read, has one in its struct host_fifo.
+    struct pipe_ahead pipe_ahead;
     // Whether the setuid/setgid strip on first write has already been done for
     // this descriptor. See file_remove_privs in kernel/fs.c.
     bool privs_checked;

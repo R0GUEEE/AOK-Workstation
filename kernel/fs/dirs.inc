@@ -319,9 +319,39 @@ static int statfs_resolve(const char *path_raw, char *path) {
     return path_normalize(AT_PWD, path_raw, path, N_SYMLINK_FOLLOW);
 }
 
-static int_t statfs_mount(struct mount *mount, addr_t buf_addr) {
+// `fd` is the descriptor asked about, NULL when it was a path: the anonymous
+// ones share a mount and are on filesystems of their own.
+static int mount_or_fd_statfs(struct mount *mount, struct fd *fd, struct statfsbuf *buf) {
+    if (fd != NULL)
+        buf->type = adhoc_statfs_type(fd);
+    return mount_statfs(mount, buf);
+}
+
+// A path that ends at a /proc link to what has no path ("pipe:[12]",
+// "net:[4026531840]") is about that, not about /proc. A descriptor of it, or
+// NULL when the path is any other; *fd is what mount_or_fd_statfs is to be told.
+static struct fd *statfs_held(const char *path_raw, struct mount **mount, struct fd **fd) {
+    *fd = NULL;
+    if ((*mount)->fs != &procfs)
+        return NULL;
+    struct fd *held = generic_open(path_raw, O_PATH_, 0);
+    if (IS_ERR(held))
+        return NULL;
+    struct fd *target = fd_is_opath_held(held) ? fd_opath_held_target(held) : held;
+    if (target->mount == NULL || target->mount == *mount) {
+        fd_close(held);
+        return NULL;
+    }
+    mount_retain(target->mount);
+    mount_release(*mount);
+    *mount = target->mount;
+    *fd = target;
+    return held;
+}
+
+static int_t statfs_mount(struct mount *mount, struct fd *fd, addr_t buf_addr) {
     struct statfsbuf buf = {};
-    int err = mount_statfs(mount, &buf);
+    int err = mount_or_fd_statfs(mount, fd, &buf);
     if (err < 0)
         return err;
     struct statfs_ out_buf = {
@@ -342,9 +372,9 @@ static int_t statfs_mount(struct mount *mount, addr_t buf_addr) {
     return 0;
 }
 
-static int_t statfs_mount_amd64(struct mount *mount, guest_addr_t buf_addr) {
+static int_t statfs_mount_amd64(struct mount *mount, struct fd *fd, guest_addr_t buf_addr) {
     struct statfsbuf buf = {};
-    int err = mount_statfs(mount, &buf);
+    int err = mount_or_fd_statfs(mount, fd, &buf);
     if (err < 0)
         return err;
     struct amd64_statfs_ out_buf = {
@@ -365,9 +395,9 @@ static int_t statfs_mount_amd64(struct mount *mount, guest_addr_t buf_addr) {
     return 0;
 }
 
-static int_t statfs64_mount(struct mount *mount, addr_t buf_addr) {
+static int_t statfs64_mount(struct mount *mount, struct fd *fd, addr_t buf_addr) {
     struct statfsbuf buf = {};
-    int err = mount_statfs(mount, &buf);
+    int err = mount_or_fd_statfs(mount, fd, &buf);
     if (err < 0)
         return err;
     struct statfs64_ out_buf = {
@@ -401,8 +431,11 @@ dword_t sys_statfs(addr_t path_addr, addr_t buf_addr) {
     struct mount *mount = mount_find(path);
     if (mount == NULL)
         return _ENOENT;
-    err = statfs_mount(mount, buf_addr);
+    struct fd *fd, *held = statfs_held(path_raw, &mount, &fd);
+    err = statfs_mount(mount, fd, buf_addr);
     mount_release(mount);
+    if (held != NULL)
+        fd_close(held);
     return err;
 }
 
@@ -447,8 +480,11 @@ static dword_t sys_statfs_amd64_common(guest_addr_t path_addr, guest_addr_t buf_
     struct mount *mount = mount_find(path);
     if (mount == NULL)
         return _ENOENT;
-    err = statfs_mount_amd64(mount, buf_addr);
+    struct fd *fd, *held = statfs_held(path_raw, &mount, &fd);
+    err = statfs_mount_amd64(mount, fd, buf_addr);
     mount_release(mount);
+    if (held != NULL)
+        fd_close(held);
     return err;
 }
 dword_t sys_statfs_amd64_guest(guest_addr_t path_addr, guest_addr_t buf_addr) {
@@ -473,23 +509,32 @@ dword_t sys_statfs64(addr_t path_addr, dword_t buf_size, addr_t buf_addr) {
     struct mount *mount = mount_find(path);
     if (mount == NULL)
         return _ENOENT;
-    err = statfs64_mount(mount, buf_addr);
+    struct fd *fd, *held = statfs_held(path_raw, &mount, &fd);
+    err = statfs64_mount(mount, fd, buf_addr);
     mount_release(mount);
+    if (held != NULL)
+        fd_close(held);
     return err;
 }
 
-dword_t sys_fstatfs(fd_t f, addr_t buf_addr) {
+// The descriptor fstatfs is about: an O_PATH handle's is what it holds.
+static struct fd *fstatfs_fd(fd_t f) {
     struct fd *fd = f_get(f);
+    return fd != NULL && fd_is_opath_held(fd) ? fd_opath_held_target(fd) : fd;
+}
+
+dword_t sys_fstatfs(fd_t f, addr_t buf_addr) {
+    struct fd *fd = fstatfs_fd(f);
     if (fd == NULL)
         return _EBADF;
-    return statfs_mount(fd->mount, buf_addr);
+    return statfs_mount(fd->mount, fd, buf_addr);
 }
 
 dword_t sys_fstatfs_amd64_guest(fd_t f, guest_addr_t buf_addr) {
-    struct fd *fd = f_get(f);
+    struct fd *fd = fstatfs_fd(f);
     if (fd == NULL)
         return _EBADF;
-    return statfs_mount_amd64(fd->mount, buf_addr);
+    return statfs_mount_amd64(fd->mount, fd, buf_addr);
 }
 dword_t sys_fstatfs_amd64(fd_t f, addr_t buf_addr) {
     return sys_fstatfs_amd64_guest(f, buf_addr);
@@ -498,10 +543,10 @@ dword_t sys_fstatfs_amd64(fd_t f, addr_t buf_addr) {
 dword_t sys_fstatfs64(fd_t f, dword_t buf_size, addr_t buf_addr) {
     if (buf_size != sizeof(struct statfs64_))
         return _EINVAL;
-    struct fd *fd = f_get(f);
+    struct fd *fd = fstatfs_fd(f);
     if (fd == NULL)
         return _EBADF;
-    return statfs64_mount(fd->mount, buf_addr);
+    return statfs64_mount(fd->mount, fd, buf_addr);
 }
 
 dword_t sys_flock(fd_t f, dword_t operation) {

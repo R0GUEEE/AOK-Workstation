@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-743 C programs in `tests/manual/`, of which **686 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+746 C programs in `tests/manual/`, of which **689 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -65,6 +65,7 @@ does not say what it is for.
 | `blocked_wait_state.c` | yes | blocked_wait_state -- a task blocked in epoll_wait, msgrcv, msgsnd, semop, semtimedop, io_getevents or a FUSE request is asleep, as Linux says it is. |
 | `brk_mremap_edges.c` | yes | brk_mremap_edges.c -- the edges of brk, munmap and mremap: what stays mapped when the break comes down to the middle of a page, and what a call... |
 | `call_edges.c` | yes | Answers of older calls that were wrong in AOK, each found by asking Linux 6.18 the same thing (this passes there): |
+| `capget_calls.c` | yes | capget(2): whose capabilities it tells, and what it says with no place to put them. |
 | `cat.c` | — | A minimal cat: a file named on the command line, or stdin, copied to stdout through stdio. |
 | `cgroup2_live.c` | yes | cgroup2's cgroup.procs, cgroup.threads and cgroup.events describe the live process table, and cgroup.events raises IN_MODIFY when it changes. |
 | `cgroup2_rmdir.c` | yes | An empty cgroup must be removable with rmdir(2). |
@@ -185,6 +186,7 @@ does not say what it is for.
 | `fs_remove_enoent_order.c` | yes | Which wins when the parent directory is unwritable: the permission check, or the fact that the final component is not there? |
 | `fs_symlink_trailing_slash.c` | yes | A trailing slash on a name whose FINAL component is a symlink. |
 | `fsopen_move_mount.c` | yes | The "new mount API" (fsopen/fsconfig/fsmount/move_mount, kernel 5.2+): before this fix all four were silent ENOSYS stubs, so systemd >= 254's... |
+| `fstatfs_anon.c` | yes | What fstatfs(2) says a descriptor with no path is on. |
 | `ftruncate_fd_mode.c` | yes | ftruncate(2) takes its permission from the DESCRIPTOR, not from the inode's mode bits. Linux's do_sys_ftruncate checks only FMODE_WRITE, and... |
 | `fuse_basic.c` | yes | fuse_basic.c — self-checking regression lock for AOK-Workstation's FUSE support (fs/fuse.c): the /dev/fuse device, the "fuse" filesystem type, and... |
 | `fuse_fsopen.c` | yes | fuse_fsopen.c -- a FUSE filesystem mounted with the new mount API: fsopen, fsconfig (fd, rootmode, user_id, group_id, CREATE), fsmount,... |
@@ -491,7 +493,7 @@ does not say what it is for.
 | `socket_kill.c` | yes | A task blocked in recv(2) or send(2) must die promptly on a fatal signal. Under AOK it could survive kill -9 forever, the same defect... |
 | `sockopt_conventions.c` | yes | Socket options whose ANSWER is the contract, not just their acceptance. |
 | `sockrestart_listeners.c` | — | Guest half of sockrestart_listeners.sh: listeners across the app's suspend/resume socket cycle (fs/sockrestart.c). |
-| `splice_vmsplice.c` | yes | splice(2) and vmsplice(2), and what tee(2) says when it cannot be done. |
+| `splice_vmsplice.c` | yes | splice(2) and vmsplice(2), and that tee(2) is dispatched right. |
 | `stack_guard_gap.c` | yes | stack_guard_gap.c — regression for the stack growing into its neighbours (issue #521). |
 | `stack_rlimit_pushdown.c` | yes | stack_rlimit_pushdown.c -- RLIMIT_STACK lowered by someone else applies now. |
 | `stat.c` | — | fstat64 on stdout, with its access, modification and change times printed in hex. |
@@ -512,6 +514,7 @@ does not say what it is for.
 | `sysv_msg_limits.c` | yes | sysv_msg_limits.c -- what bounds a System V message queue. msg_qbytes bounds the bytes queued, and the same number bounds the messages: an empty... |
 | `taskstats_genl.c` | yes | taskstats_genl.c — self-checking regression lock for generic netlink (NETLINK_GENERIC) and the TASKSTATS family, iotop's only per-pid data source... |
 | `tcp_suspend_reset.c` | — | Guest half of tcp_suspend_reset.sh: what a connected TCP socket tells its owner after an iOS suspension has taken the connection away. |
+| `tee_pipe.c` | yes | tee(2): a pipe's bytes in a second pipe, and still in the first. |
 | `thread.c` | — | One detached thread created and left to print: the smallest pthread_create. |
 | `time64_nsec_padding.c` | yes | A 32-bit guest's 64-bit timespec has a padding word the kernel must ignore. |
 | `time_clocks_ticks.c` | yes | Six things the time syscalls got wrong, several of which silently produced a plausible-looking wrong answer rather than an error. |

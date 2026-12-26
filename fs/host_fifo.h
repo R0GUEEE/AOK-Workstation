@@ -3,6 +3,7 @@
 #include <stdbool.h>
 
 struct fd;
+struct pipe_ahead;
 
 // A named FIFO that is a HOST object (realfs, and fakefs, which opens its
 // FIFOs through realfs): the reader and writer accounting Linux's pipe_poll
@@ -24,5 +25,7 @@ bool host_fifo_tracked(struct fd *fd);
 // what the host said: POLLIN only with bytes waiting, POLLHUP for a reader
 // once a writer has come and gone, POLLERR for a writer with no reader left.
 int host_fifo_poll(struct fd *fd, int host_revents);
+// What tee(2) has looked at in a tracked FIFO (fs/pipe.h), NULL for another.
+struct pipe_ahead *host_fifo_ahead(struct fd *fd);
 
 #endif

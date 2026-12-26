@@ -322,9 +322,6 @@ static syscall_t arm64_syscall_table[470] = {
     // riscv64 3). Measured on an aarch64 guest: tests/manual/splice_vmsplice
     // passed every transfer check -- 10 bytes gathered, "abc"/"def" scattered
     // back out -- and logged three of those lines while doing it.
-    //
-    // tee's ENOSYS is sys_tee's own documented decision (AOK pipes are host
-    // pipes, which cannot be read without consuming), not a missing entry.
     [84] = (syscall_t) syscall_stub_silent, // sync_file_range
     [89] = (syscall_t) sys_acct, // acct
     [104] = (syscall_t) syscall_stub, // kexec_load
