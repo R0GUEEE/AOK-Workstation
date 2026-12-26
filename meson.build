@@ -206,6 +206,10 @@ endif
 # sets, and jit/gen.c are interwoven (gadgets-*/[control,math].S call
 # amd64_jit_* helpers from emu/amd64_interp.c) — for those two the option is
 # a functional gate, not yet a size optimization.
+if get_option('fakefs_raw_names')
+    add_project_arguments('-DISH_FAKEFS_RAW_NAMES=1', language: 'c')
+endif
+
 guest_archs = get_option('guest_archs')
 if guest_archs.length() == 0
     error('guest_archs must enable at least one guest architecture (i386, amd64, arm64, riscv64, ppc64)')

@@ -16,6 +16,11 @@
 #include "fs/fake-path.h"
 #include "fs/sqlutil.h"
 
+#if ISH_FAKEFS_RAW_NAMES
+// The host-name passes below have no caller in this configuration.
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 // The value of the user_version pragma is used to decide what needs migrating.
 
 // versions 4 and 5: rename host files to the escaped on-disk form
@@ -1559,6 +1564,16 @@ static struct migration {
     {
         "drop trigger delete_path"
     },
+#if ISH_FAKEFS_RAW_NAMES
+    // version 4 as ish-arm64 numbers it: its table of inodes to check at mount.
+    // Nothing here writes to it, but that kernel expects it at this version.
+    // The numbering stops here so either kernel can open the root; what this
+    // one needs beyond it is added by migrate_raw_additions, which an older
+    // kernel ignores.
+    {
+        "create table if not exists orphans (inode integer primary key);"
+    },
+#else
     // version 4: escape host file names (see the comment block at the top)
     {
         NULL, migrate_escape_host_names
@@ -1590,7 +1605,31 @@ static struct migration {
         "alter table meta add column next_inode integer;"
         "update meta set next_inode = (select coalesce(max(inode), 0) + 1 from stats);"
     },
+#endif
 };
+
+#if ISH_FAKEFS_RAW_NAMES
+// Versions 9 and 10 without a version number: checked for on every mount.
+static int migrate_raw_additions(struct fakefs_db *fs) {
+    sqlite3 *db = fs->db;
+    int err;
+    sqlite3_stmt *stmt = PREPARE_RET("select "
+            "(select count(*) from sqlite_master where type = 'table' and name = 'xattrs'), "
+            "(select count(*) from pragma_table_info('meta') where name = 'next_inode')");
+    STEP_RET(stmt);
+    int have_xattrs = sqlite3_column_int(stmt, 0);
+    int have_mark = sqlite3_column_int(stmt, 1);
+    FINALIZE_RET(stmt);
+    if (!have_xattrs)
+        EXEC_RET(FAKEFS_XATTRS_SCHEMA);
+    if (!have_mark)
+        EXEC_RET("alter table meta add column next_inode integer;");
+    // An ish-arm64 kernel may have allocated inodes since this was last set.
+    EXEC_RET("update meta set next_inode = max(coalesce(next_inode, 0), "
+             "(select coalesce(max(inode), 0) + 1 from stats));");
+    return 0;
+}
+#endif
 
 int fakefs_migrate(struct fakefs_db *fs, int root_fd) {
     sqlite3 *db = fs->db;
@@ -1602,6 +1641,14 @@ int fakefs_migrate(struct fakefs_db *fs, int root_fd) {
 
     EXEC_RET("begin");
     int versions = sizeof(migrations)/sizeof(migrations[0]);
+#if ISH_FAKEFS_RAW_NAMES
+    // A root whose names have been escaped is not one this build can read.
+    if (version > versions) {
+        printk("fakefs: database version %d has escaped host names; this build keeps them raw\n", version);
+        EXEC_RET("rollback");
+        return _EINVAL;
+    }
+#endif
     while (version < versions) {
         struct migration m = migrations[version];
         if (m.sql != NULL)
@@ -1610,6 +1657,11 @@ int fakefs_migrate(struct fakefs_db *fs, int root_fd) {
             m.migrate(fs, root_fd);
         version++;
     }
+#if ISH_FAKEFS_RAW_NAMES
+    err = migrate_raw_additions(fs);
+    if (err < 0)
+        return err;
+#endif
     // for some reason placeholders aren't allowed in pragmas
     char *pragma_user_version = sqlite3_mprintf("pragma user_version = %d", version);
     EXEC_RET(pragma_user_version);

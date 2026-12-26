@@ -181,6 +181,9 @@ bool fakefs_import(const char *archive_path, const char *fs, struct fakefsify_er
     EXEC("pragma journal_mode=wal")
     EXEC("begin");
     EXEC(schema);
+#if ISH_FAKEFS_RAW_NAMES
+    EXEC("create table orphans (inode integer primary key); pragma user_version=4;");
+#endif
 
     // open the archive
     archive = archive_read_new();
@@ -403,6 +406,9 @@ bool fakefs_init_empty(const char *fs, struct fakefsify_error *err_out) {
     EXEC("pragma journal_mode=wal")
     EXEC("begin");
     EXEC(schema);
+#if ISH_FAKEFS_RAW_NAMES
+    EXEC("create table orphans (inode integer primary key); pragma user_version=4;");
+#endif
 
     insert_stat = PREPARE("insert into stats (stat) values (?)");
     insert_path = PREPARE("insert or replace into paths values (?, ?)");

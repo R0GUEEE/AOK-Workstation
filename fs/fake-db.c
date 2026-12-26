@@ -625,7 +625,12 @@ int fake_db_create_schema(const char *db_path) {
              // root created here never had unescaped names and has no history
              // to alias, so there is nothing for any of them to find. v9 is
              // the xattrs table, made just above.
+#if ISH_FAKEFS_RAW_NAMES
+             "create table orphans (inode integer primary key);"
+             "pragma user_version=4;");
+#else
              "pragma user_version=9;");
+#endif
     EXEC_RET("commit");
     sqlite3_close(db);
     return 0;

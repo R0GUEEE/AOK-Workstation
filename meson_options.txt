@@ -25,6 +25,8 @@ option('log_handler', type: 'string', value: 'dprintf')
 
 option('engine', type: 'combo', choices: ['jit'], value: 'jit')
 option('jit_cpu_family', type: 'string', value: '')
+option('fakefs_raw_names', type: 'boolean', value: false,
+       description: 'Keep guest names unescaped on the host and the fakefs database at the ish-arm64 schema version (OpenMinis, whose app code reads the data directory by guest name)')
 option('guest_archs', type: 'array',
        choices: ['i386', 'amd64', 'arm64', 'riscv64', 'ppc64'],
        value: ['i386', 'amd64', 'arm64', 'riscv64', 'ppc64'],

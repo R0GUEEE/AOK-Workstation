@@ -49,6 +49,31 @@
 
 #define FAKE_PATH_ESCAPE_CHAR '%'
 
+#if ISH_FAKEFS_RAW_NAMES
+// -Dfakefs_raw_names: the host name IS the guest name. For an embedder whose
+// own code opens files in the data directory by guest name, and whose existing
+// roots are stored that way. The price is the collisions described above.
+static inline char *fake_path_to_host(const char *path, char *buf, unsigned long bufsize) {
+    unsigned long i = 0;
+    for (; path[i] != '\0'; i++) {
+        if (i + 1 >= bufsize)
+            return 0;
+        buf[i] = path[i];
+    }
+    if (i >= bufsize)
+        return 0;
+    buf[i] = '\0';
+    return buf;
+}
+static inline void fake_path_from_host(char *path) {
+    (void) path;
+}
+static inline int fake_path_needs_escape(const char *path) {
+    (void) path;
+    return 0;
+}
+#else
+
 // Escape a guest path (or single name) into its host on-disk form. Writes at
 // most bufsize bytes including the NUL terminator. Returns buf, or a null
 // pointer if the escaped form doesn't fit (the caller should fail with
@@ -131,5 +156,6 @@ static inline int fake_path_needs_escape(const char *path) {
     }
     return 0;
 }
+#endif
 
 #endif
