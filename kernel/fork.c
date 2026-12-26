@@ -43,6 +43,7 @@
 // appears in sys_unshare's flag sets and not in the clone path's.
 #define CLONE_NEWTIME_ 0x00000080
 #define CLONE_NEWCGROUP_ 0x02000000
+#define CLONE_INTO_CGROUP_ (1ULL << 33) // Linux: CLONE_INTO_CGROUP
 #define CLONE_NEWUTS_ 0x04000000
 #define CLONE_NEWIPC_ 0x08000000
 #define CLONE_NEWUSER_ 0x10000000
@@ -169,7 +170,7 @@ static void pid_ns_forget_init(struct pid_namespace *ns, pid_t_ pid) {
 }
 
 static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest_addr_t ptid_addr,
-        guest_addr_t tls_addr, guest_addr_t ctid_addr) {
+        guest_addr_t tls_addr, guest_addr_t ctid_addr, struct cgroup *into_cgroup) {
     task->vfork = NULL;
     if (stack != 0) {
         task->cpu.esp = (addr_t) stack;
@@ -185,7 +186,7 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
 
     int err;
     uint64_t cgroup_kills;
-    if ((err = cgroup_fork_begin(task, &cgroup_kills)) < 0)
+    if ((err = cgroup_fork_begin(task, into_cgroup, &cgroup_kills)) < 0)
         return err; // task->mm and the rest are still the parent's, as below
     struct mm *mm = task->mm;
     if (flags & CLONE_VM_) {
@@ -395,7 +396,7 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
     list_add(&task->group->threads, &task->group_links);
     // Its cgroup, as it is now. One killed since the fork began (cgroup.kill)
     // did not see this process to kill it.
-    bool cgroup_killed = cgroup_fork_locked(old_group, new_group, task, cgroup_kills);
+    bool cgroup_killed = cgroup_fork_locked(old_group, new_group, task, cgroup_kills, into_cgroup);
     unlock(&old_group->lock);
     unlock(&pids_lock);
     if (cgroup_killed)
@@ -710,16 +711,16 @@ static void vfork_info_release(struct vfork_info *vfork) {
 }
 
 static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
-        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand);
+        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand, struct cgroup *into_cgroup);
 
 // plain clone(2) has no way to ask for it
 static dword_t sys_clone_common_wrap(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
         guest_addr_t tls, guest_addr_t ctid) {
-    return sys_clone_common_(flags, stack, ptid, tls, ctid, false);
+    return sys_clone_common_(flags, stack, ptid, tls, ctid, false, NULL);
 }
 
 static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
-        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand) {
+        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand, struct cgroup *into_cgroup) {
     STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
     // A namespace this kernel does not have: EINVAL, Linux's own answer for a
     // namespace type it was built without. NOT ENOSYS, although unshare says
@@ -839,7 +840,7 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
         task->parent = current->parent;
         unlock(&pids_lock);
     }
-    int err = copy_task(task, flags, stack, ptid, tls, ctid);
+    int err = copy_task(task, flags, stack, ptid, tls, ctid, into_cgroup);
     if (err < 0) {
         // FIXME: there is a window between task_create_ and task_destroy where
         // some other thread could get a pointer to the task.
@@ -1102,7 +1103,7 @@ struct task *task_fork_for_exec(void) {
     // until its SIGCHLD handler reaps, so with no exit signal the child
     // finished, became a zombie, and the parent slept forever: the shell
     // printed the output of its first external command and then hung.
-    int err = copy_task(task, SIGCHLD_, 0, 0, 0, 0);
+    int err = copy_task(task, SIGCHLD_, 0, 0, 0, 0, NULL);
     if (err < 0) {
         complex_lockt(&pids_lock, 0);
         task_destroy(task, 3);
@@ -1137,6 +1138,39 @@ struct clone_args_ {
     qword_t cgroup;
 };
 
+// Resolve clone3's cgroupfd and check Linux's CLONE_INTO_CGROUP rules: a
+// cgroup2 directory fd visible in the caller's namespace, with write access to
+// cgroup.procs on the common ancestor. The returned cgroup is retained; the
+// caller owns the reference until sys_clone_common_ returns.
+static struct cgroup *clone3_cgroup_fd(fd_t cgroupfd, dword_t flags) {
+    if (flags & (CLONE_THREAD_ | CLONE_PARENT_))
+        return ERR_PTR(_EINVAL);
+    struct fd *f = f_get(cgroupfd);
+    if (f == NULL)
+        return ERR_PTR(_EBADF);
+    struct cgroup *target = cgroup2_fd_cgroup(f); // f_get is borrowed; do not close
+    if (target == NULL)
+        return ERR_PTR(_EINVAL);
+    complex_lockt(&pids_lock, 0);
+    struct cgroup *own = cgroup_of_group(current->group);
+    bool dead = cgroup_is_dead(target);
+    bool visible = current->cgroup_ns == NULL ||
+        cgroup_common_ancestor(target, current->cgroup_ns->root) == current->cgroup_ns->root;
+    unlock(&pids_lock);
+    if (dead || !visible) {
+        cgroup_release(target);
+        cgroup_release(own);
+        return ERR_PTR(_EINVAL);
+    }
+    int err = cgroup2_procs_write_permission(own, target);
+    cgroup_release(own);
+    if (err < 0) {
+        cgroup_release(target);
+        return ERR_PTR(err);
+    }
+    return target;
+}
+
 dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     STRACE("clone3(%#x, %u)", uargs_addr, size);
 
@@ -1166,17 +1200,26 @@ dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     // clobber the parent's; Linux refuses the combination.
     if (clear_sighand && (args.flags & CLONE_SIGHAND_))
         return _EINVAL;
-    if ((args.flags >> 32) != 0 && (args.flags >> 32) != 1)
+    // CLONE_INTO_CGROUP is bit 33, handled below; exclude it from the
+    // high-bits check that covers CLONE_CLEAR_SIGHAND (bit 32).
+    uint64_t high = (args.flags >> 32) & ~(1ULL << (33 - 32));
+    if (high != 0 && high != 1)
         return _ENOSYS;
-    if (args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0)
+    if (args.set_tid != 0 || args.set_tid_size != 0)
         return _ENOSYS;
 
     dword_t flags = (dword_t) args.flags;
+    struct cgroup *into_cgroup = NULL;
+    if (args.cgroup != 0 && (args.flags & CLONE_INTO_CGROUP_)) {
+        into_cgroup = clone3_cgroup_fd(args.cgroup, flags);
+        if (IS_ERR(into_cgroup))
+            return PTR_ERR(into_cgroup);
+    }
     dword_t exit_signal = (dword_t) args.exit_signal;
-    if ((args.exit_signal >> 32) != 0)
+    if ((args.exit_signal >> 32) != 0 || ((flags & CSIGNAL_) != 0 && (flags & CSIGNAL_) != exit_signal)) {
+        cgroup_release(into_cgroup);
         return _EINVAL;
-    if ((flags & CSIGNAL_) != 0 && (flags & CSIGNAL_) != exit_signal)
-        return _EINVAL;
+    }
     flags = (flags & ~CSIGNAL_) | exit_signal;
 
     qword_t child_stack = args.stack;
@@ -1191,7 +1234,10 @@ dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     // start) probes clone3+CLONE_PIDFD support before ever calling it for
     // real, so an unconditional ENOSYS here made every service spawn fail.
     guest_addr_t ptid = (flags & CLONE_PIDFD_) ? (guest_addr_t) args.pidfd : (guest_addr_t) args.parent_tid;
-    return sys_clone_common_(flags, child_stack, ptid, args.tls, args.child_tid, clear_sighand);
+    int err = sys_clone_common_(flags, child_stack, ptid, args.tls, args.child_tid,
+            clear_sighand, into_cgroup);
+    cgroup_release(into_cgroup);
+    return err;
 }
 
 dword_t sys_clone3(addr_t uargs_addr, dword_t size) {

@@ -103,6 +103,9 @@ const char *cgroup_path(const struct cgroup *cg) {
 struct cgroup *cgroup_parent(const struct cgroup *cg) {
     return cg->parent;
 }
+bool cgroup_is_dead(const struct cgroup *cg) {
+    return cg->dead;
+}
 
 static bool cgroup_within(const struct cgroup *cg, const struct cgroup *top) {
     while (cg != NULL && cg != top)
@@ -345,12 +348,12 @@ static void pids_reset_locked(struct cgroup *cg) {
     cg->pids_refused = false;
 }
 
-int cgroup_fork_begin(struct task *task, uint64_t *kills) {
+int cgroup_fork_begin(struct task *task, struct cgroup *into, uint64_t *kills) {
     struct cgroup *home, *full = NULL;
     bool first = false;
     complex_lockt(&pids_lock, 0);
     *kills = kill_seq;
-    home = pids_home(group_cgroup(current->group));
+    home = pids_home(into != NULL ? into : group_cgroup(current->group));
     if (home == NULL || home == task->cgroup_pids) {
         unlock(&pids_lock);
         return 0;
@@ -389,8 +392,9 @@ int cgroup_fork_begin(struct task *task, uint64_t *kills) {
     return _EAGAIN;
 }
 
-bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began) {
-    struct cgroup *cg = group_cgroup(parent);
+bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began,
+        struct cgroup *into) {
+    struct cgroup *cg = into != NULL ? into : group_cgroup(parent);
     if (child != NULL)
         child->cgroup = cgroup_retain(cg);
     task_follow_cgroup_locked(task, cg);

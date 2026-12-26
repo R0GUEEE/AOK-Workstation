@@ -515,6 +515,7 @@ cgroup2_live.c                 run root
 cgroup_freeze_kill.c           run root
 cgroup_memory.c                run root
 cgroup_ns.c                    run root
+cgroup_into_cgroup.c           run root
 cgroup_pids.c                  run root
 overlayfs.c                    run root
 rename_flags.c                 run

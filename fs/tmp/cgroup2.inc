@@ -599,3 +599,61 @@ void cgroup2_ckpt_forget(void) {
     if (cgroup2_root != NULL)
         cgroup2_ckpt_forget_below(cgroup2_root);
 }
+
+// clone3(CLONE_INTO_CGROUP) resolves its cgroupfd here. Only a directory fd
+// on a cgroup2 mount names a cgroup; a retained reference is returned.
+struct cgroup *cgroup2_fd_cgroup(struct fd *fd) {
+    if (fd == NULL || fd->mount == NULL || fd->mount->fs != &cgroup2fs ||
+            fd->type != S_IFDIR || fd->tmpfs.dirent == NULL)
+        return NULL;
+    struct cgroup *cg = cgroup2_dir_cgroup(fd->tmpfs.dirent);
+    return cg != NULL ? cgroup_retain(cg) : NULL;
+}
+
+// Linux's cgroup_procs_write_permission, shared by cgroup.procs writes and
+// clone3's CLONE_INTO_CGROUP.
+int cgroup2_procs_write_permission(struct cgroup *from, struct cgroup *to) {
+    struct cgroup *common = cgroup_common_ancestor(from, to);
+    struct cgroup *view = current != NULL && current->cgroup_ns != NULL ?
+        current->cgroup_ns->root : NULL;
+    if (view != NULL && cgroup_common_ancestor(common, view) != view)
+        return _EACCES;
+    struct tmp_dirent *d = cgroup2_root_get();
+    if (d == NULL)
+        return _ENOMEM;
+    if (view != NULL) {
+        const char *vbase = cgroup_path(view);
+        char comp[MAX_NAME + 1] = {};
+        int verr = 0;
+        while (path_next_component(&vbase, comp, &verr)) {
+            lock(&d->lock, 0);
+            struct tmp_dirent *next = tmpfs_dir_lookup(d, comp);
+            unlock(&d->lock);
+            tmp_dirent_release(d);
+            if (IS_ERR(next)) return _EACCES;
+            d = next;
+        }
+    }
+    if (d == NULL)
+        return _ENOMEM;
+    const char *base = cgroup_path(view != NULL ? view : cgroup_root);
+    const char *rel = cgroup_path(common) + strlen(base);
+    char *copy = strdup(rel);
+    if (copy == NULL) { tmp_dirent_release(d); return _ENOMEM; }
+    char *save = NULL, *comp;
+    for (comp = strtok_r(copy, "/", &save); comp != NULL; comp = strtok_r(NULL, "/", &save)) {
+        struct tmp_dirent *next = tmpfs_dir_lookup(d, comp);
+        if (IS_ERR(next)) { tmp_dirent_release(d); free(copy); return _EACCES; }
+        tmp_dirent_release(d);
+        d = next;
+    }
+    free(copy);
+    lock(&d->lock, 0);
+    struct tmp_dirent *procs = tmpfs_dir_lookup(d, "cgroup.procs");
+    unlock(&d->lock);
+    if (IS_ERR(procs)) { tmp_dirent_release(d); return _EACCES; }
+    struct statbuf stat = procs->inode->stat;
+    tmp_dirent_release(procs);
+    tmp_dirent_release(d);
+    return access_check(&stat, AC_W);
+}

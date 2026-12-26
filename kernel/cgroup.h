@@ -31,6 +31,7 @@ int cgroup_remove(struct cgroup *cg);
 // "/a/b", fixed for the cgroup's life; "/" for the root.
 const char *cgroup_path(const struct cgroup *cg);
 struct cgroup *cgroup_parent(const struct cgroup *cg);
+bool cgroup_is_dead(const struct cgroup *cg);
 
 // ---- interface files ----
 struct cgroup_file;
@@ -68,8 +69,8 @@ void cgroup2_file_changed(struct cgroup *cg, const char *file);
 // with EAGAIN, and *kills is where the kills had got to. Then, under pids_lock,
 // the child joins its parent's cgroup: true if that was killed meanwhile, so the
 // child is to be too.
-int cgroup_fork_begin(struct task *task, uint64_t *kills);
-bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began);
+int cgroup_fork_begin(struct task *task, struct cgroup *into, uint64_t *kills);
+bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began, struct cgroup *into);
 // A new task, as it is listed.
 void cgroup_task_born(struct task *task);
 // And as its pid is given up, however it ended: pids_lock held.
@@ -103,6 +104,13 @@ void cgroup_mem_check(void);
 uint64_t cgroup_swap_room(struct task *task);
 // This process is about to let go of its address space.
 void cgroup_mem_exit(struct task *task);
+
+// fs/tmp/cgroup2.inc: the cgroup a cgroup2 directory fd names, retained (NULL
+// when `fd` is not a cgroup2 directory), and Linux's delegation check for
+// moving a process/thread between `from` and `to`.
+struct fd;
+struct cgroup *cgroup2_fd_cgroup(struct fd *fd);
+int cgroup2_procs_write_permission(struct cgroup *from, struct cgroup *to);
 
 // ---- checkpoint ----
 // A cgroup's settings and counts, as the image holds them. Which processes are
