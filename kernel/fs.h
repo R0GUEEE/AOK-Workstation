@@ -543,6 +543,9 @@ extern struct list mounts;
 // change themselves, so call them WITHOUT the lock held. See fs/mount.c.
 int mount_attach(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags);
 int mount_detach(const char *point);
+// A mount that is in no table and goes with its last reference, which the
+// caller has. NULL if the filesystem would not mount. See fs/hostfs.c.
+struct mount *mount_make_unlisted(const struct fs_ops *fs, const char *source, const char *point, int flags);
 // mount_detach of `point` and, lazily, of everything mounted below it; EBUSY
 // without touching anything while `point` itself is in use. For the app's
 // root rename and delete. See fs/mount.c.
@@ -772,6 +775,7 @@ extern const struct fs_ops aokfs;
 // a symlink from anywhere in the guest reaches the same program.
 const char *aokfs_native_program_name(struct fd *fd);
 extern const struct fs_ops fakefs;
+extern const struct fs_ops hostfs;
 extern const struct fs_ops devptsfs;
 extern const struct fs_ops tmpfs;
 uint64_t tmpfs_next_inode(uint64_t least);

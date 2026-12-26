@@ -6,6 +6,8 @@
 #include "kernel/landlock.h"
 #include "kernel/fs.h"
 #include "kernel/calls.h"   // MS_READONLY_ and the other mount flags
+#define ISH_INTERNAL
+#include "fs/fake.h"
 #include "fs/fd.h"
 #include "fs/inode.h"
 #include "fs/path.h"
@@ -534,7 +536,15 @@ struct mount *find_mount_and_trim_path_seen(char *path, int *mount_flags, int *s
         *mount_flags = 0;
     if (seen_bind != NULL)
         *seen_bind = NULL;
-    struct mount *mount = mount_find(path);
+    struct mount *mount;
+    if (hostfs_route(path, &mount)) {
+        if (mount != NULL && seen_id != NULL)
+            *seen_id = mount_id(mount);
+        if (seen_root != NULL)
+            *seen_root = path[0] == '\0';
+        return mount;
+    }
+    mount = mount_find(path);
     if (mount == NULL)
         return NULL;
     if (mount_flags != NULL)

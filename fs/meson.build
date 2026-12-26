@@ -14,6 +14,7 @@ fs_src = files(
     'net_route.c',
     'real.c',
     'fake.c',
+    'hostfs.c',
     'mmap_cache.c',
 
     'proc.c',

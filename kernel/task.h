@@ -967,6 +967,9 @@ struct posix_timer {
 // struct thread_group is way too long to type comfortably
 struct cgroup;
 struct tgroup {
+    // The embedding app's, opaque here: which of its per-context directories
+    // this process sees (fs/hostfs.c). Inherited by fork.
+    uint64_t fs_context;
     struct list threads; // locked by pids_lock
     struct task *leader; // immutable
     struct rusage_ rusage;

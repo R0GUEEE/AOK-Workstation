@@ -137,7 +137,7 @@ static bool host_path_for_guest(const char *path, char *host, size_t size,
         return false;
     bool fake = mount->fs == &fakefs;
     bool ok = false;
-    if (fake || mount->fs == &realfs) {
+    if (fake || mount->fs == &realfs || mount->fs == &hostfs) {
         char rel[MAX_PATH + 1];
         if (!fake)
             ok = snprintf(rel, sizeof(rel), "%s", norm) < (int) sizeof(rel);

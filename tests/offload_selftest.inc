@@ -1,6 +1,8 @@
 // Handlers for the command-line build only (-DISH_OFFLOAD_SELFTEST), to
 // exercise kernel/native_offload.c without the app.
 #include "kernel/native_offload.h"
+#define ISH_INTERNAL
+#include "fs/fake.h"
 
 static int offload_test_echo(int argc, char **argv, int UNUSED(in), int out, int err) {
     for (int i = 1; i < argc; i++)
@@ -47,7 +49,56 @@ static int offload_test_wait(int UNUSED(argc), char **UNUSED(argv), int UNUSED(i
     return offload_test_stop ? 0 : 99;
 }
 
+// Puts the calling shell in fs_context argv[1], as the app stamps one.
+static int hostfs_test_context(int argc, char **argv, int UNUSED(in), int UNUSED(out), int UNUSED(err)) {
+    if (argc < 2 || current->parent == NULL)
+        return 1;
+    current->parent->group->fs_context = strtoull(argv[1], NULL, 10);
+    return 0;
+}
+
+// ISH_TEST_ROUTE=/guest/dir=/host/base: context N sees /host/base/N there.
+static char hostfs_test_guest[MAX_PATH], hostfs_test_base[MAX_PATH];
+static bool hostfs_test_hook(const char *path, uint64_t context, char *out, size_t size) {
+    size_t len = strlen(hostfs_test_guest);
+    if (strncmp(path, hostfs_test_guest, len) != 0 || (path[len] != '/' && path[len] != '\0'))
+        return false;
+    snprintf(out, size, "%s/%llu%s", hostfs_test_base, (unsigned long long) context, path + len);
+    return true;
+}
+
+static void hostfs_test_events(const struct fakefs_change_event *batch, int count) {
+    for (int i = 0; i < count; i++)
+        fprintf(stderr, "event %d ctx=%llu %s\n", batch[i].op,
+                (unsigned long long) batch[i].fs_context, batch[i].linux_path);
+}
+
+static int hostfs_test_bind(int argc, char **argv, int UNUSED(in), int out, int UNUSED(err)) {
+    // hostbind GUEST HOST [ro] | hostbind -u GUEST, guest paths without the
+    // leading slash so that they arrive untranslated
+    char guest[MAX_PATH];
+    int res;
+    if (argc == 3 && strcmp(argv[1], "-u") == 0) {
+        snprintf(guest, sizeof(guest), "/%s", argv[2]);
+        res = fakefs_bind_unmount(guest);
+    } else {
+        char host[MAX_PATH];
+        snprintf(guest, sizeof(guest), "/%s", argv[1]);
+        snprintf(host, sizeof(host), "/%s", argv[2]);
+        res = fakefs_bind_mount(guest, host, argc > 3);
+    }
+    dprintf(out, "bind: %d\n", res);
+    return res < 0;
+}
+
 static void offload_selftest_register(void) {
+    native_offload_add_handler("minis-context", hostfs_test_context);
+    native_offload_add_handler("minis-bind", hostfs_test_bind);
+    if (getenv("ISH_TEST_EVENTS") != NULL)
+        fakefs_install_change_consumer(hostfs_test_events);
+    const char *route = getenv("ISH_TEST_ROUTE");
+    if (route != NULL && sscanf(route, "%1000[^=]=%1000s", hostfs_test_guest, hostfs_test_base) == 2)
+        fakefs_set_path_translate_hook(hostfs_test_hook);
     native_offload_add_handler("minis-echo", offload_test_echo);
     native_offload_add_handler("minis-cat", offload_test_cat);
     native_offload_add_handler("minis-copy", offload_test_copy);

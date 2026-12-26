@@ -459,6 +459,37 @@ dev_t_ mount_dev(struct mount *mount) {
     return mount->fake_dev;
 }
 
+static dev_t_ mount_new_fake_dev(void) {
+    static _Atomic unsigned next_fake_dev_minor = FAKE_DEV_MINOR_DYNAMIC;
+    return dev_make(0, next_fake_dev_minor++);
+}
+
+struct mount *mount_make_unlisted(const struct fs_ops *fs, const char *source, const char *point, int flags) {
+    struct mount *mount = calloc(1, sizeof(*mount));
+    if (mount == NULL)
+        return NULL;
+    mount->root_fd = -1;
+    mount->point = strdup(point);
+    mount->point_len = strlen(point);
+    mount->source = strdup(source);
+    mount->info = strdup("");
+    mount->flags = flags;
+    mount->fs = fs;
+    mount->refcount = 1;
+    mount->fake_dev = mount_new_fake_dev();
+    if (mount->point == NULL || mount->source == NULL || mount->info == NULL || fs->mount(mount) < 0) {
+        free((void *) mount->point);
+        free((void *) mount->source);
+        free((void *) mount->info);
+        free(mount);
+        return NULL;
+    }
+    mount->id = mount_new_id();
+    // As an unmounted one still in use: mount_release's last call destroys it.
+    mount->lazy_umount = true;
+    return mount;
+}
+
 int do_mount(const struct fs_ops *fs, const char *source, const char *point, const char *info, int flags) {
     // calloc, not malloc: every field below is assigned by hand, and a field
     // added to struct mount later that nobody remembers to add HERE is
@@ -490,8 +521,7 @@ int do_mount(const struct fs_ops *fs, const char *source, const char *point, con
     // Unique anonymous device per mount (Linux 0:xx); minors below
     // FAKE_DEV_MINOR_DYNAMIC are reserved for the static pseudo-mounts
     // (adhoc pipes/sockets, memfd).
-    static _Atomic unsigned next_fake_dev_minor = FAKE_DEV_MINOR_DYNAMIC;
-    new_mount->fake_dev = dev_make(0, next_fake_dev_minor++);
+    new_mount->fake_dev = mount_new_fake_dev();
     if (fs->mount) {
         int err = fs->mount(new_mount);
         if (err < 0) {
