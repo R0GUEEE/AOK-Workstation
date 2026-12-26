@@ -408,6 +408,11 @@ static void signal_wake_task(struct task *task, struct sighand *sighand, int sig
         wake_waiting_task(task, &interruption);
         return;
     }
+    // Nor one in a netfs call. Only for a signal that ends it: a stat or an
+    // open the guest would not see restarted is not cut short for a handler.
+    uint64_t netfs_call = 0;
+    if (signal_action(sighand, sig) == SIGNAL_KILL && !signal_stops_for_tracer(task, sig))
+        netfs_call = atomic_load(&task->netfs_call);
 
     if (wake_poke_dropped_for(task))
         return;   // as if every poke below had been swallowed
@@ -481,6 +486,7 @@ static void signal_wake_task(struct task *task, struct sighand *sighand, int sig
     // dance so at most one thread is ever mid-wake for a given sighand.
     memset(&sighand->lock.owner, 0, sizeof(sighand->lock.owner));
     pthread_mutex_unlock(&sighand->lock.m);
+    netfs_cancel_call(netfs_call);
     lock(&sighand->wake_lock, 0);
     wake_waiting_task(task, &interruption);
     unlock(&sighand->wake_lock);

@@ -1305,6 +1305,8 @@ static int proc_kmsg_poll(struct proc_entry *UNUSED(entry), off_t off) {
     return kmsg_stream_poll((unsigned long) off);
 }
 
+extern struct proc_children proc_fs_children; // fs/netfs.c
+
 // in alphabetical order
 struct proc_dir_entry proc_root_entries[] = {
     {"cgroups", .show = proc_show_cgroups},
@@ -1314,6 +1316,7 @@ struct proc_dir_entry proc_root_entries[] = {
     {"devices", .show = proc_show_devices},
     {"diskstats", .show = proc_show_diskstats},
     {"filesystems", .show = proc_show_filesystems},
+    {"fs", S_IFDIR, .children = &proc_fs_children},
     {"interrupts", .show = proc_show_interrupts},
     {"ish", S_IFDIR, .children = &proc_ish_children},
     {"kmsg", S_IFREG | 0400, .pread = proc_kmsg_pread, .poll = proc_kmsg_poll},

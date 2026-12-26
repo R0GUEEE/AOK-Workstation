@@ -72,6 +72,7 @@ struct sigaction_riscv64_marshaled {
 static_assert(sizeof(struct sigaction_riscv64_marshaled) == 24, "riscv64 sigaction layout mismatch");
 
 #include "kernel/native_offload.h"
+#include "fs/netfs.h"
 #include "kernel/signal/frame_layouts.inc"
 static int sigaction_from_user(struct task *task, guest_addr_t user_addr, struct sigaction_ *action) {
     // arm64 shares the amd64 marshaling: aarch64's struct sigaction is the

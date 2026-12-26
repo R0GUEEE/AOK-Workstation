@@ -128,7 +128,10 @@ static int policy_test(int argc, char **argv, int UNUSED(in), int out, int UNUSE
     return 0;
 }
 
+#include "tests/netfs_selftest.inc"
+
 static void offload_selftest_register(void) {
+    native_offload_add_handler("minis-net", nettest_main);
     native_offload_add_handler("minis-policy", policy_test);
     ish_set_fork_guard(policy_test_guard);
     ish_set_timer_tick_hook(policy_test_tick);

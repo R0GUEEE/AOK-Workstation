@@ -15,6 +15,7 @@ fs_src = files(
     'real.c',
     'fake.c',
     'hostfs.c',
+    'netfs.c',
     'mmap_cache.c',
 
     'proc.c',

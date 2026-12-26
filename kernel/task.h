@@ -129,6 +129,8 @@ struct task {
     struct native_exec_pending *native_exec;
     // Its forks of late, and when the last was (kernel/host_policy.c).
     double fork_recent;
+    // The netfs host call it is in, or 0 (fs/netfs.c). Its own thread writes it.
+    _Atomic uint64_t netfs_call;
     uint64_t fork_last_ns;
     // The last syscall made, for a host-side monitor. ish-arm64's name.
     unsigned syscall_restart_num;
