@@ -192,7 +192,7 @@ static void gp_dso_init(void) {
     gp_dso_n = GP_DSO_FIRST;
 }
 
-// Parse one /proc/<pid>/maps line, as maps_print_region (fs/proc/pid.c) prints it.
+// Parse one /proc/<pid>/maps line, as maps_print_head (fs/proc/pid.c) prints it.
 // Only executable, file-backed regions are kept -- those are the ones a guest
 // PC can land in and be worth a name.
 static bool gp_parse_maps_line(const char *line, size_t len,

@@ -211,12 +211,15 @@ struct tty_driver {
     static struct tty *name##_ttys[size]; \
     struct tty_driver name = {.ops = driver_ops, .major = _major, .ttys = name##_ttys, .limit = size}
 
+struct tty_hangup_targets;
 struct tty_driver_ops {
     int (*init)(struct tty *tty);
     int (*open)(struct tty *tty);
     int (*write)(struct tty *tty, const void *buf, size_t len, bool blocking);
     int (*ioctl)(struct tty *tty, int cmd, void *arg);
-    void (*cleanup)(struct tty *tty);
+    // The last reference has gone; ttys_lock and tty->lock are held. A signal
+    // this owes somebody goes in *hup, sent once those are dropped.
+    void (*cleanup)(struct tty *tty, struct tty_hangup_targets *hup);
     // There is room in the input buffer again, after a NON-BLOCKING tty_input
     // from this driver had to stop short of the end of what it was given.
     // Linux's unthrottle, for a driver whose input side cannot wait: the iOS
@@ -243,6 +246,13 @@ extern struct tty *(*cli_session_tty_open)(void);
 
 struct tty {
     unsigned refcount;
+    // A pty's master ends when its last descriptor closes, whoever is writing
+    // to it from the other side: a writer has no reference, which would put
+    // that off, but keeps the memory (tty_pin_peer). `gone` once the last
+    // reference went; freed when nothing is pinning it. Both under lock.
+    unsigned pins;
+    bool gone;
+    bool cr_sent;       // a short write ended inside a newline's "\r\n"
     struct tty_driver *driver;
     bool hung_up;
     // Bumped by every hangup. A descriptor records this at open and is hung up
@@ -296,8 +306,10 @@ struct tty {
     struct list fds;
     // only locks fds, to keep the lock order
     lock_t fds_lock;
+    atomic_uint open_fds;   // how many `fds` has
 
-    // this never nests with itself, except in pty_is_half_closed_master
+    // Never nests with itself, but for a slave's and then its master's
+    // (tty_pin_peer).
     lock_t lock;
 
     union {
@@ -316,6 +328,8 @@ struct tty {
 
 // if blocking, may return _EINTR, otherwise, may return _EAGAIN
 ssize_t tty_input(struct tty *tty, const char *input, size_t len, bool blocking);
+// Called with tty->lock held, which it drops and takes again to signal: the
+// foreground group is told of every change.
 void tty_set_winsize(struct tty *tty, struct winsize_ winsize);
 // Put a terminal back to the state a freshly created one is in. A checkpoint
 // restore does this before re-launching a native program.
@@ -330,6 +344,11 @@ struct tty_hangup_targets {
     bool exit_cont;     // a leader's exit (do_exit sends): SIGCONT after its SIGHUP
 };
 struct tty_hangup_targets tty_hangup(struct tty *tty);
+// Its two halves, for an exit: every descriptor open now is dead (under
+// pids_lock), and whoever is waiting on one hears of it (under no other lock).
+// Both with tty->lock held.
+void tty_mark_hung_up(struct tty *tty);
+void tty_wake_hung_up(struct tty *tty);
 // SIGHUP (then SIGCONT, as Linux does) to the targets tty_hangup or TIOCNOTTY
 // named: the session leader of a terminal that has gone away, or the
 // foreground group of one its leader let go of. Call with no tty lock held.
@@ -341,7 +360,11 @@ struct tty *tty_get(struct tty_driver *driver, int type, int num);
 struct tty *tty_alloc(struct tty_driver *driver, int type, int num);
 int tty_open(struct tty *tty, struct fd *fd);
 extern lock_t ttys_lock;
-void tty_release(struct tty *tty); // must be called with ttys_lock
+// must be called with ttys_lock. Who has to hear that the terminal has gone,
+// for tty_hangup_notify once ttys_lock is dropped: a signal takes pids_lock,
+// and an exiting process takes ttys_lock with that held. Only the last of a
+// pty's master names anybody.
+struct tty_hangup_targets tty_release(struct tty *tty);
 
 // Take a reference to an already-registered tty, found by device id, without
 // creating one and without the caller needing to already hold a reference.
@@ -358,7 +381,7 @@ void tty_release(struct tty *tty); // must be called with ttys_lock
 // pointer safely -- that is the point: it keeps a recycled device number from
 // silently handing back some *other* terminal's tty.
 struct tty *tty_lookup_ref(int type, int num, struct tty *expected);
-// Drop a reference taken by tty_lookup_ref. Takes ttys_lock itself, so unlike
+// Drop a reference (NULL for none). Takes ttys_lock itself, so unlike
 // tty_release it must be called WITHOUT it.
 void tty_put(struct tty *tty);
 

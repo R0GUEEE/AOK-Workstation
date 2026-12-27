@@ -10,14 +10,11 @@
 // and the two callers' "outside the root" handling never triggers), or a
 // negative errno on failure to resolve the root's own path.
 static int fs_try_rebase_path(struct fs_info *fs, char *path) {
-    lock(&fs->lock, 0);
-    struct fd *root = fs->root;
     char root_path[MAX_PATH + 1];
-    int root_err = root != NULL ? generic_getpath(root, root_path) : 0;
-    unlock(&fs->lock);
+    int root_err = fs_root_path(fs, root_path);
     if (root_err < 0)
         return root_err;
-    if (root == NULL || strcmp(root_path, "/") == 0)
+    if (strcmp(root_path, "/") == 0)
         return 1; // un-chrooted: nothing to rebase, path is already correct
 
     size_t root_len = strlen(root_path);
@@ -173,9 +170,12 @@ static struct fd *open_dir(const char *path) {
 
 void fs_chdir(struct fs_info *fs, struct fd *fd) {
     lock(&fs->lock, 0);
-    fd_close(fs->pwd);
+    struct fd *old = fs->pwd;
     fs->pwd = fd;
     unlock(&fs->lock);
+    // Not under it: the close can emit an inotify event, whose path is found
+    // from the root in this same fs_info, and drops a mount.
+    fd_close(old);
 }
 
 static dword_t sys_chdir_common(guest_addr_t path_addr) {
@@ -245,9 +245,10 @@ static dword_t sys_chroot_common(guest_addr_t path_addr) {
     if (IS_ERR(dir))
         return PTR_ERR(dir);
     lock(&current->fs->lock, 0);
-    fd_close(current->fs->root);
+    struct fd *old = current->fs->root;
     current->fs->root = dir;
     unlock(&current->fs->lock);
+    fd_close(old);  // not under it, as in fs_chdir
     return 0;
 }
 // open_dir, for kernel code that sets a task's root or cwd itself

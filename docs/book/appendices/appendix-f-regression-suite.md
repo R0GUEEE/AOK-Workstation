@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-781 C programs in `tests/manual/`, of which **720 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+785 C programs in `tests/manual/`, of which **724 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -262,6 +262,7 @@ does not say what it is for.
 | `kmsg_stream.c` | yes | The kernel log, as the two files every syslog daemon opens. |
 | `landlock_calls.c` | yes | landlock_calls.c -- Landlock: a program giving up rights to files, TCP ports, abstract sockets and signals for itself and what it starts. Every... |
 | `linux_5_14_calls.c` | yes | The small things Linux gained between 5.11 and 5.14 and AOK then lacked: madvise's MADV_POPULATE_READ and _WRITE, PTRACE_GET_RSEQ_CONFIGURATION,... |
+| `lock_inversions.c` | yes | Calls that took two of the kernel's locks in opposite orders, run at once. |
 | `looper.c` | — | An empty loop of 100 million iterations: the JIT's cost per instruction on a tight loop. |
 | `lseek_errno_window.c` | yes | A 64-bit result whose low word looks like -errno is still a result. |
 | `madvise_dontfork.c` | yes | madvise(MADV_DONTFORK): the memory is not in a forked child at all, and MADV_DOFORK puts that back. AOK-Workstation took the advice and gave the... |
@@ -348,7 +349,7 @@ does not say what it is for.
 | `opath_proc_nameless.c` | yes | opath_proc_nameless.c -- O_PATH through /proc/self/fd/N on what has no name to reopen by: a pipe, a socket, an eventfd, a directory removed while... |
 | `opath_symlink_change.c` | yes | Changing a symlink through a descriptor that holds it (O_PATH \| O_NOFOLLOW): by its /proc/self/fd link, and with AT_EMPTY_PATH. |
 | `opath_symlink_pidfd_wait.c` | yes | O_PATH symlink fds + waitid(P_PIDFD): the systemd >= 260 boot layer after statx_mnt_id_timerfd. |
-| `open_flag_bits.c` | yes | open(2) with bits that are no flag. Linux drops them in open and openat, and openat2 refuses them. |
+| `open_flag_bits.c` | yes | open(2) with bits that are no flag, or no permission. Linux drops them in open and openat, and openat2 refuses them. |
 | `open_tmpfile.c` | yes | O_TMPFILE: a file with no name, on the filesystem holding a directory, that linkat may give one later. It was refused (EOPNOTSUPP) on every AOK... |
 | `openat2_resolve.c` | yes | openat2's RESOLVE_* constraints. |
 | `orphan_pgrp_wait.c` | yes | Two things about who can be waited for, and who resumes a stopped job. |
@@ -399,6 +400,7 @@ does not say what it is for.
 | `proc_read_writeonly.c` | yes | proc_read_writeonly.c -- reading binfmt_misc's write-only `register` is EINVAL, not an app abort |
 | `proc_readdir_tgid.c` | yes | proc_readdir_tgid -- /proc lists processes, not threads. |
 | `proc_stat_monotonic.c` | yes | proc_stat_monotonic -- /proc/stat's CPU counters must never go backward, and must add up to the time that passed. |
+| `proc_status_signals.c` | yes | /proc/PID/status read while that process takes signals. |
 | `proc_sys_keys.c` | yes | The /proc/sys keys a kernel acts on, and the files of /proc/<pid> that say how a process is limited and charged. |
 | `proc_uptime_clock.c` | yes | proc_uptime_clock -- /proc/uptime runs on a monotonic clock with sub-second resolution, and agrees with btime and sysinfo(2). |
 | `process_conformance.c` | yes | process_conformance.c — self-checking regression lock for process/thread lifecycle Linux-conformance fixes found by the differential harness... |
@@ -423,7 +425,9 @@ does not say what it is for.
 | `ptrace_thread_follow.c` | yes | ptrace_thread_follow: a tracer using PTRACE_O_TRACECLONE + wait4(__WALL) must be able to follow a CLONE_THREAD worker of its tracee. This is the... |
 | `ptrace_tracee_exit.c` | yes | ptrace_tracee_exit: a traced task's exit goes to its tracer first. |
 | `ptrace_trap_siginfo.c` | yes | The siginfo a SIGTRAP carries, and it is architecture-dependent. |
+| `pts_node_gone.c` | yes | A terminal's node in /dev/pts, asked about as the terminal goes. |
 | `pty_line_discipline.c` | yes | Covers a set of related pty/tty line-discipline gaps (the first three from issue #423 Tier 3): 1. ECHOKE vs plain ECHOK on VKILL -- and the fact... |
+| `pty_peer_locks.c` | yes | The two ends of a pseudo-terminal used at once, and a master closed under a program that is using the other end. |
 | `pwritev2_flags.c` | yes | pwritev2(2) honours its flags. |
 | `quotactl_calls.c` | yes | quotactl_calls.c -- quotactl and quotactl_fd on filesystems that keep no quotas, which is every one in AOK: what Linux checks, in its order,... |
 | `random_seed.c` | yes | random_seed.c — self-checking regression lock for the /dev/{u,}random seeding ioctls and the /proc/sys/kernel/random pool files. |

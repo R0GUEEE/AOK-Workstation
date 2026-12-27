@@ -94,6 +94,20 @@ Two literacy notes, because the numbers are easy to misread:
 Chapter 17's fakefs mutex was at 78% duty with a single thread, which is why
 concurrent metadata work measured *slower*.
 
+### Which locks are taken in both orders
+
+`ISH_LOCKORDER=FILE` writes down every pair of locks where one was taken while
+the other was held, with the stack, and `tools/lock-order.py FILE...` prints
+the circles in all the files together. A circle is a deadlock some threads can
+have between them, whether or not they ever did, so a run that passes finds it
+as well as one that hangs. The whole regression suite under it, in December
+2026, found about ten: a `ps` against a process taking a signal, a closing
+terminal against an exit, `semctl` against `fork`.
+
+Not every circle is a bug. A lock is known by its name, so two terminals or two
+address spaces count as one, and an exit's last look at memory nobody else has
+counts like any other. Read the stacks.
+
 ## 36.4 Watching memory without a debugger
 
 Some questions are only answerable by catching the write: *who stored this

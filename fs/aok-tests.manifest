@@ -527,6 +527,8 @@ random_seed.c                  run
 getrusage_group.c              run
 proc_pid_stat_cputime.c        run
 pty_line_discipline.c          run
+pty_peer_locks.c               run
+pts_node_gone.c                run
 proc_pid_io.c                  run
 taskstats_genl.c               run
 acct_records.c                 run root
@@ -578,6 +580,8 @@ proc_read_snapshot.c           run
 proc_read_writeonly.c          run root
 proc_sys_keys.c                run root
 proc_listing.c                 run
+proc_status_signals.c          run
+lock_inversions.c              run
 proc_pid_exit_race.c           run
 sock_conn_error.c              run
 sock_getfd_errno.c             run

@@ -106,10 +106,10 @@ static bool mount_scope_admits(const struct mount *mount) {
     if (current == NULL || current->fs == NULL)
         return false;
     // The task's root, which fs->lock guards -- and which this task may be
-    // holding already: fs_chdir closes the old cwd under it, the close emits
-    // an inotify event, and resolving that event's path arrives here. A plain
-    // lock() then waited on itself for ever (a desktop session hung in its
-    // first mkdir). The lock records who took it last, so a failed trylock
+    // holding already: fs_chdir used to close the old cwd under it, the close
+    // emits an inotify event, and resolving that event's path arrives here. A
+    // plain lock() then waited on itself for ever (a desktop session hung in
+    // its first mkdir). The lock records who took it last, so a failed trylock
     // whose owner is this thread is that case, and the root is read as the
     // holder is entitled to; anyone else's hold is waited for.
     struct fs_info *fs = current->fs;

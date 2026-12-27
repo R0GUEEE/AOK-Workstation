@@ -1437,7 +1437,7 @@ static int ios_tty_write(struct tty *tty, const void *buf, size_t len, bool bloc
     return [terminal sendOutput:buf length:(int) len];
 }
 
-static void ios_tty_cleanup(struct tty *tty) {
+static void ios_tty_cleanup(struct tty *tty, struct tty_hangup_targets *hup) {
     Terminal *terminal = CFBridgingRelease(tty->data);
     tty->data = NULL;
     terminal.tty = NULL;

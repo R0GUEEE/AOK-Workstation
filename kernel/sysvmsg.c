@@ -393,6 +393,30 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
 
+    // Guest memory is never touched with msg_lock held (as in semctl).
+    uid_t_ new_uid = 0; uid_t_ new_gid = 0; mode_t_ new_mode = 0; qword_t new_qbytes = 0;
+    if (cmd_base == IPC_SET_) {
+        // Only perms and qbytes are settable; read the ABI-appropriate
+        // layout and apply the fields we track.
+        if (task_is_64bit(current)) {
+            struct msqid64_ds_64_ info;
+            if (user_read(buf, &info, sizeof(info)))
+                return _EFAULT;
+            new_uid = info.msg_perm.uid;
+            new_gid = info.msg_perm.gid;
+            new_mode = (mode_t_) info.msg_perm.mode;
+            new_qbytes = info.msg_qbytes;
+        } else {
+            struct msqid64_ds_i386_ info;
+            if (user_read(buf, &info, sizeof(info)))
+                return _EFAULT;
+            new_uid = info.msg_perm.uid;
+            new_gid = info.msg_perm.gid;
+            new_mode = (mode_t_) info.msg_perm.mode;
+            new_qbytes = info.msg_qbytes;
+        }
+    }
+
     struct msg_queue *queue;
     lock(&ns->msg_lock, 0);
     if (cmd_base == IPC_INFO_ || cmd_base == MSG_INFO_) {
@@ -445,47 +469,23 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
             unlock(&ns->msg_lock);
             return _EPERM;
         }
-        // Only perms and qbytes are settable; read the ABI-appropriate
-        // layout and apply the fields we track.
-        uid_t_ uid; uid_t_ gid; mode_t_ mode; qword_t qbytes;
-        if (task_is_64bit(current)) {
-            struct msqid64_ds_64_ info;
-            if (user_read(buf, &info, sizeof(info))) {
-                unlock(&ns->msg_lock);
-                return _EFAULT;
-            }
-            uid = info.msg_perm.uid;
-            gid = info.msg_perm.gid;
-            mode = (mode_t_) info.msg_perm.mode;
-            qbytes = info.msg_qbytes;
-        } else {
-            struct msqid64_ds_i386_ info;
-            if (user_read(buf, &info, sizeof(info))) {
-                unlock(&ns->msg_lock);
-                return _EFAULT;
-            }
-            uid = info.msg_perm.uid;
-            gid = info.msg_perm.gid;
-            mode = (mode_t_) info.msg_perm.mode;
-            qbytes = info.msg_qbytes;
-        }
         // The caller's user namespace's ids; one with no mapping is EINVAL.
-        uid = current_make_kuid(uid);
-        gid = current_make_kgid(gid);
+        uid_t_ uid = current_make_kuid(new_uid);
+        uid_t_ gid = current_make_kgid(new_gid);
         if (uid == USER_NS_INVALID_ID || gid == USER_NS_INVALID_ID) {
             unlock(&ns->msg_lock);
             return _EINVAL;
         }
         // Past the system's default takes CAP_SYS_RESOURCE (msgctl_down);
         // nothing is changed by a call that is refused.
-        if (qbytes > MSGMNB_ && !current_capable(CAP_SYS_RESOURCE_)) {
+        if (new_qbytes > MSGMNB_ && !current_capable(CAP_SYS_RESOURCE_)) {
             unlock(&ns->msg_lock);
             return _EPERM;
         }
         queue->uid = uid;
         queue->gid = gid;
-        queue->mode = mode & 0777;
-        queue->qbytes = (size_t) qbytes;
+        queue->mode = new_mode & 0777;
+        queue->qbytes = (size_t) new_qbytes;
         queue->ctime = msg_now();
         notify(&queue->snd_cond); // capacity may have grown
         unlock(&ns->msg_lock);
@@ -499,7 +499,8 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
             unlock(&ns->msg_lock);
             return _EACCES;
         }
-        int err = 0;
+        const int id = by_place ? queue->id : 0;
+        int err;
         if (task_is_64bit(current)) {
             struct msqid64_ds_64_ info = {
                 .msg_perm = {
@@ -519,8 +520,8 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
                 .msg_lspid = current_pid_shown(queue->lspid),
                 .msg_lrpid = current_pid_shown(queue->lrpid),
             };
-            if (user_write(buf, &info, sizeof(info)))
-                err = _EFAULT;
+            unlock(&ns->msg_lock);
+            err = user_write(buf, &info, sizeof(info));
         } else {
             struct msqid64_ds_i386_ info = {
                 .msg_perm = {
@@ -540,13 +541,10 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
                 .msg_lspid = current_pid_shown(queue->lspid),
                 .msg_lrpid = current_pid_shown(queue->lrpid),
             };
-            if (user_write(buf, &info, sizeof(info)))
-                err = _EFAULT;
+            unlock(&ns->msg_lock);
+            err = user_write(buf, &info, sizeof(info));
         }
-        if (err == 0 && by_place)
-            err = queue->id;
-        unlock(&ns->msg_lock);
-        return err;
+        return err ? _EFAULT : id;
     }
 
     unlock(&ns->msg_lock);

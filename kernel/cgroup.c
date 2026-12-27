@@ -138,10 +138,9 @@ struct cgroup *cgroup_common_ancestor(struct cgroup *a, struct cgroup *b) {
 }
 
 bool cgroup_is_dead(struct cgroup *cg) {
-    complex_lockt(&pids_lock, 0);
-    bool dead = cg->dead;
-    unlock(&pids_lock);
-    return dead;
+    // Asked with a mount's or a directory's lock held, which pids_lock goes
+    // before. It is set once, and may be the moment after this looks.
+    return __atomic_load_n(&cg->dead, __ATOMIC_ACQUIRE);
 }
 
 // ---------------------------------------------------------------- namespaces
@@ -646,7 +645,7 @@ int cgroup_remove(struct cgroup *cg) {
     if (cg->parent == NULL || populated || cg->joining != 0 || !list_empty(&cg->children)) {
         err = _EBUSY;
     } else if (!cg->dead) {
-        cg->dead = true;
+        __atomic_store_n(&cg->dead, true, __ATOMIC_RELEASE);
         list_remove(&cg->siblings);
         if (cg->freeze)
             atomic_fetch_sub(&cgroup_freezes, 1);

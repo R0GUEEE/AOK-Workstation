@@ -285,11 +285,15 @@ static bool is_signal_pending(lock_t *lock) {
         ~__atomic_load_n(&current->native_held, __ATOMIC_ACQUIRE);
     if (((pending | shand_pending) & ~blocked) == 0)
         return false;
-    if (lock != &current->sighand->lock)
-        lock(&current->sighand->lock, 0);
+    // Looked at again under the lock, if it is free. Not waited for: the caller
+    // is about to sleep on `lock`, whatever that is, and a thread taking a
+    // signal has this one while it writes the handler's frame -- which can need
+    // the address space, and through a page fault nearly anything. The answer
+    // without it is the one a moment earlier or later.
+    bool held = lock != &current->sighand->lock && trylock(&current->sighand->lock) == 0;
     bool has_pending = !!((current->pending | task_group_pending(current)) &
             ~task_wake_blocked(current));
-    if (lock != &current->sighand->lock)
+    if (held)
         unlock(&current->sighand->lock);
     return has_pending;
 }

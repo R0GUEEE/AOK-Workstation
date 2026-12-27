@@ -923,6 +923,8 @@ struct task {
     // thread_cpu_clock_get. Under thread_cpu_clock_lock, with the flag.
     struct thread_cpu_clock *cpu_clock;
     bool cpu_clock_ended;
+    // A reaped leader's: its process's terminal, still to be let go of.
+    struct tty *dead_tty;
 };
 
 // The deadline of a relative timeout, kept across a freeze (kernel/time.c).
@@ -991,7 +993,10 @@ pid_t_ task_setsid(struct task *task);
 // Put a restored process back in the session and process group the image gives
 // it -- see kernel/group.c. Only kernel/checkpoint.c has any business here.
 void tgroup_restore_ids(struct task *task, pid_t_ sid, pid_t_ pgid);
-void task_leave_session(struct task *task);
+// The terminal it had, for tty_put once pids_lock and every other lock is
+// dropped: a last reference wakes whoever polls the other end, and a poll has
+// its own lock and may want pids_lock (a pidfd's does).
+struct tty *task_leave_session(struct task *task);
 // True when no member of this process group has a parent elsewhere in the same
 // session -- so nothing outside it could continue it after a stop. Requires
 // pids_lock.

@@ -212,7 +212,7 @@ void real_tty_reset_term() {
     }
 }
 
-static void real_tty_cleanup(struct tty *tty) {
+static void real_tty_cleanup(struct tty *tty, struct tty_hangup_targets *UNUSED(hup)) {
     if (tty->num != REAL_TTY_NUM)
         return;
     real_tty_reset_term();

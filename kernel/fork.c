@@ -1558,6 +1558,22 @@ static int kcmp_ptr(const void *a, const void *b) {
     return a < b ? 1 : 2;
 }
 
+static struct fd *kcmp_file(struct task *task, fd_t f) {
+    struct fdtable *files = NULL;
+    if (task_lock_unless_exiting(task)) {
+        if (task->files != NULL)
+            files = fdtable_retain(task->files);
+        unlock(&task->general_lock);
+    }
+    if (files == NULL)
+        return NULL;
+    lock(&files->lock, 0);
+    struct fd *fd = fdtable_get(files, f);
+    unlock(&files->lock);
+    fdtable_release(files);
+    return fd;
+}
+
 dword_t sys_kcmp(pid_t_ pid1, pid_t_ pid2, dword_t type, dword_t idx1, dword_t idx2) {
     STRACE("kcmp(%d, %d, %d, %d, %d)", pid1, pid2, type, idx1, idx2);
     complex_lockt(&pids_lock, 0);
@@ -1578,21 +1594,22 @@ dword_t sys_kcmp(pid_t_ pid1, pid_t_ pid2, dword_t type, dword_t idx1, dword_t i
     int res;
     switch (type) {
         case KCMP_FILE_: {
-            // Same struct fd == same open file description. Sequential
-            // lock/lookup/unlock per table (no nested table locks, so two
-            // concurrent kcmps can't AB-BA); the pointers are only compared,
-            // never dereferenced, and both tasks are pinned by pids_lock.
-            lock(&t1->files->lock, 0);
-            struct fd *f1 = fdtable_get(t1->files, (fd_t) idx1);
-            unlock(&t1->files->lock);
-            lock(&t2->files->lock, 0);
-            struct fd *f2 = fdtable_get(t2->files, (fd_t) idx2);
-            unlock(&t2->files->lock);
+            // Same struct fd == same open file description; the pointers are
+            // only compared, never dereferenced. Without pids_lock, which a
+            // table's lock is not to be waited for under, and with the tables
+            // held: one that is exiting has none any more, or is closing it.
+            task_ref_cnt_mod(t1, 1);
+            task_ref_cnt_mod(t2, 1);
+            unlock(&pids_lock);
+            struct fd *f1 = kcmp_file(t1, (fd_t) idx1);
+            struct fd *f2 = kcmp_file(t2, (fd_t) idx2);
+            task_ref_cnt_mod(t1, -1);
+            task_ref_cnt_mod(t2, -1);
             if (f1 == NULL || f2 == NULL)
                 res = _EBADF;
             else
                 res = kcmp_ptr(f1, f2);
-            break;
+            return res;
         }
         case KCMP_VM_: res = kcmp_ptr(t1->mem, t2->mem); break;
         case KCMP_FILES_: res = kcmp_ptr(t1->files, t2->files); break;

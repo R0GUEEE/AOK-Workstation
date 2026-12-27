@@ -7,6 +7,8 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
 #include "cgroup_common.h"
 
 static int pipe_fds[2];
@@ -45,6 +47,65 @@ static void work_sleep(void) {
     int r = nanosleep(&t, NULL);
     shared[1] = (unsigned long) (now_ms() - began);
     _exit(r == 0 ? 0 : 1);
+}
+
+// Three waits with a timeout of 600 ms, each in a thread: how long each took.
+// The futex wait is relative and FUTEX_WAIT, which is what glibc and musl make of
+// a timed lock on some paths. Linux ends the other two with EINTR, which a C
+// library's sigtimedwait may hide; AOK makes the call again.
+#ifdef SYS_futex_time64
+static const long long wait_600ms[2] = {0, 600000000};
+#define NR_FUTEX SYS_futex_time64
+#define NR_SIGTIMEDWAIT SYS_rt_sigtimedwait_time64
+#else
+static const struct timespec wait_600ms = {0, 600000000};
+#define NR_FUTEX SYS_futex
+#define NR_SIGTIMEDWAIT SYS_rt_sigtimedwait
+#endif
+
+static unsigned long wait_took(long r, int timed_out, int or, long began) {
+    return r == -1 && (errno == timed_out || errno == or) ? (unsigned long) (now_ms() - began) : 1;
+}
+
+static void *wait_futex(void *slot) {
+    int word = 0;
+    long began = now_ms();
+    long r = syscall(NR_FUTEX, &word, 0 /* FUTEX_WAIT */, 0, &wait_600ms, NULL, 0);
+    *(volatile unsigned long *) slot = wait_took(r, ETIMEDOUT, ETIMEDOUT, began);
+    return NULL;
+}
+
+static void *wait_signal(void *slot) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    long began = now_ms();
+    long r = syscall(NR_SIGTIMEDWAIT, &set, NULL, &wait_600ms, 8);
+    *(volatile unsigned long *) slot = wait_took(r, EAGAIN, EINTR, began);
+    return NULL;
+}
+
+static void *wait_socket(void *slot) {
+    int s[2];
+    struct timeval t = {0, 600000};
+    char c;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0 ||
+            setsockopt(s[0], SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t)) != 0)
+        return NULL;
+    long began = now_ms();
+    long r = recv(s[0], &c, 1, 0);
+    *(volatile unsigned long *) slot = wait_took(r, EAGAIN, EINTR, began);
+    return NULL;
+}
+
+static void work_timed(void) {
+    void *(*wait[])(void *) = {wait_futex, wait_signal, wait_socket};
+    pthread_t thread[3];
+    for (int i = 0; i < 3; i++)
+        pthread_create(&thread[i], NULL, wait[i], (void *) &shared[4 + i]);
+    for (int i = 0; i < 3; i++)
+        pthread_join(thread[i], NULL);
+    _exit(0);
 }
 
 static void work_read(void) {
@@ -255,6 +316,18 @@ static void test_freeze(void) {
     freeze("f", 0);
     int status = gone(pid, 5000);
     check(status == 0 && shared[1] >= 595, "nanosleep is not cut short (%#x, %lu ms of 600)", status, shared[1]);
+    // And a timeout is the time it was asked for, frozen or not: one that ran out
+    // meanwhile has ended when the cgroup goes on. Each began again on AOK.
+    pid = child_in("f", work_timed);
+    sleep_ms(200);
+    freeze("f", 1);
+    sleep_ms(700);
+    freeze("f", 0);
+    status = gone(pid, 5000);
+    for (int i = 0; i < 3; i++)
+        check(status == 0 && shared[4 + i] >= (i == 0 ? 595 : 150) && shared[4 + i] < 1350,
+              "a timed %s counts the time it was frozen (%#x, %lu ms)",
+              i == 0 ? "futex wait" : i == 1 ? "sigtimedwait" : "recv", status, shared[4 + i]);
     pid = child_in("f", work_read);
     sleep_ms(50);
     freeze("f", 1);

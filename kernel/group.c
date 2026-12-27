@@ -116,25 +116,22 @@ pid_t_ sys_getpgrp(void) {
 }
 
 // Must lock pids_lock and task->group->lock.
-void task_leave_session(struct task *task) {
+struct tty *task_leave_session(struct task *task) {
     struct tgroup *group = task->group;
+    struct tty *tty = group->tty;
     struct pid *sid_pid = pid_get_global(group->sid);
     bool last_session_group = sid_pid == NULL || list_size(&sid_pid->session) <= 1;
     list_remove_safe(&group->session);
     // (The last of a session whose leader is long reaped: the number was
     // kept for the session, and now names nothing.)
     pid_ns_unnumber_if_empty((dword_t) group->sid);
-    if (group->tty) {
-        lock(&ttys_lock, 0);
-        if (last_session_group) {
-            lock(&group->tty->lock, 0);
-            group->tty->session = 0;
-            unlock(&group->tty->lock);
-        }
-        tty_release(group->tty);
-        group->tty = NULL;
-        unlock(&ttys_lock);
+    group->tty = NULL;
+    if (tty != NULL && last_session_group) {
+        lock(&tty->lock, 0);
+        tty->session = 0;
+        unlock(&tty->lock);
     }
+    return tty;
 }
 
 // POSIX: a process group is orphaned when no member has a parent that is in a
@@ -194,7 +191,7 @@ pid_t_ task_setsid(struct task *task) {
         return _EPERM;
     }
 
-    task_leave_session(task);
+    struct tty *tty = task_leave_session(task);
     // The leader's pid, matching new_sid, NOT pid_get(task->pid).
     //
     // group->sid and group->pgid are both set to new_sid, which comes from
@@ -222,6 +219,7 @@ pid_t_ task_setsid(struct task *task) {
 
     unlock(&group->lock);
     unlock(&pids_lock);
+    tty_put(tty);
     return new_sid;
 }
 

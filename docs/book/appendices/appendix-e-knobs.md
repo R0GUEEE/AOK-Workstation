@@ -92,6 +92,7 @@ by the app; several have app-side equivalents under `/proc/ish/defaults`
 | `ISH_JIT_XCACHE` | `jit/jit/fork_xcache.inc` |
 | `ISH_KQ_TEST_FAIL` | `kernel/native_kqueue.c` |
 | `ISH_LAZY_TRACE` | `emu/memory/lazy.inc` |
+| `ISH_LOCKORDER` | `util/lockstats.c` |
 | `ISH_LOCKSTATS` | `main.c`, `util/lockstats.c` |
 | `ISH_MEM_CLASS_CHECK` | `fs/proc/root.c` |
 | `ISH_MEM_NO_PAGE_PACKING` | `emu/memory/packing.inc` |

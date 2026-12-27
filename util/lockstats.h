@@ -39,6 +39,14 @@
 //   ISH_LOCKSTATS=1          lock_t (inodes_lock, pids_lock, ...) and wrlock_t
 //   ISH_FAKEFS_LOCKSTATS=1   the fakefs metadata mutex
 // Both feed one registry and one dump.
+//
+//   ISH_LOCKORDER=<file>     which locks are taken while which others are held
+//
+// writes each pair to the file the first time it is seen, with the stack.
+// tools/lock-order.py reads any number of those files and names the locks that
+// are taken in both orders: two threads that do it at the same time each wait
+// for the other for ever. One run is enough to see an order, and the deadlock
+// itself never has to happen. It turns the other two on.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,6 +57,7 @@ struct lock_site;
 extern bool lockstats_on;         // ISH_LOCKSTATS: lock_t + wrlock_t hooks
 extern bool fakefs_lockstats_on;  // ISH_FAKEFS_LOCKSTATS: the fakefs mutex
 extern int lockstats_fd;
+extern int lockorder_fd;          // ISH_LOCKORDER's file, or -1
 
 void lockstats_init(void);
 struct lock_site *lockstats_site(const char *group, const char *name);
@@ -77,14 +86,18 @@ struct lockstats_frame {
 };
 extern _Thread_local struct lockstats_frame lockstats_stack[LOCKSTATS_DEPTH];
 extern _Thread_local unsigned lockstats_depth;
+extern _Thread_local unsigned lockstats_unwind_depth;  // sigunwind_start's
 
 // Under the lock: three stores, no atomics, no clock beyond the one read.
 void lockstats_note_deep(void);
+void lockorder_note(struct lock_site *site, const void *obj);
 static inline void lockstats_held(struct lock_site *site, const void *obj, uint64_t t0) {
     if (lockstats_depth >= LOCKSTATS_DEPTH) {
         lockstats_note_deep();  // deeper than we track; drop rather than corrupt
         return;
     }
+    if (lockorder_fd >= 0 && lockstats_depth > 0)
+        lockorder_note(site, obj);
     struct lockstats_frame *f = &lockstats_stack[lockstats_depth++];
     uint64_t t1 = lockstats_now();
     f->site = site;

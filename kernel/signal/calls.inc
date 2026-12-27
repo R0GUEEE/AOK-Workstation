@@ -352,23 +352,14 @@ static void altstack_to_i386_user(struct task *task, struct stack_t_ *user_stack
     user_stack->size = (dword_t) task->altstack_size;
 }
 
-static int altstack_to_user(struct task *task, guest_addr_t user_addr) {
-    dword_t flags = current_altstack_flags(task);
+static int altstack_to_user(guest_addr_t user_addr, guest_addr_t stack, guest_addr_t size, dword_t flags) {
     // arm64 stack_t == amd64 stack_t (generic 64-bit layout).
-    if (guest_abi_is_64bit(task->abi)) {
-        struct amd64_stack_t_marshaled user_stack = {
-            .stack = task->altstack,
-            .flags = flags,
-            .size = task->altstack_size,
-        };
+    if (guest_abi_is_64bit(current->abi)) {
+        struct amd64_stack_t_marshaled user_stack = {.stack = stack, .flags = flags, .size = size};
         if (user_put(user_addr, user_stack))
             return _EFAULT;
     } else {
-        struct stack_t_ user_stack = {
-            .stack = task->altstack,
-            .flags = flags,
-            .size = (dword_t) task->altstack_size,
-        };
+        struct stack_t_ user_stack = {.stack = (addr_t) stack, .flags = flags, .size = (dword_t) size};
         if (user_put(user_addr, user_stack))
             return _EFAULT;
     }
@@ -396,48 +387,38 @@ static int altstack_from_user(struct task *task, guest_addr_t user_addr, guest_a
 
 dword_t sys_sigaltstack(guest_addr_t ss_addr, guest_addr_t old_ss_addr) {
     STRACE("sigaltstack(%#llx, %#llx)", (unsigned long long) ss_addr, (unsigned long long) old_ss_addr);
-    struct sighand *sighand = current->sighand;
-    lock(&sighand->lock, 0);
-    if (old_ss_addr != 0) {
-        if (altstack_to_user(current, old_ss_addr)) {
-            unlock(&sighand->lock);
-            return _EFAULT;
-        }
-    }
+    // In Linux's order: the new one read first, the old one written last, and
+    // the old one is written only if the new was taken. All of it is this
+    // thread's own, so it needs no lock (sighand->lock was held over the reads
+    // and writes of guest memory).
+    guest_addr_t stack = 0, size = 0;
+    dword_t flags = 0;
     if (ss_addr != 0) {
-        if (is_on_altstack(current_user_sp(current), current)) {
-            unlock(&sighand->lock);
-            return _EPERM;
-        }
-        guest_addr_t stack;
-        guest_addr_t size;
-        dword_t flags;
         int err = altstack_from_user(current, ss_addr, &stack, &size, &flags);
-        if (err < 0) {
-            unlock(&sighand->lock);
+        if (err < 0)
             return err;
-        }
+    }
+    const guest_addr_t old_stack = current->altstack, old_size = current->altstack_size;
+    dword_t old_flags = current_altstack_flags(current);
+    if (ss_addr != 0) {
+        if (is_on_altstack(current_user_sp(current), current))
+            return _EPERM;
         // Only SS_DISABLE and SS_ONSTACK are defined; anything else is a
         // caller that got the struct wrong, and Linux says so rather than
         // installing a stack from a request it did not understand.
-        if (flags & ~(dword_t) (SS_DISABLE_ | SS_ONSTACK_)) {
-            unlock(&sighand->lock);
+        if (flags & ~(dword_t) (SS_DISABLE_ | SS_ONSTACK_))
             return _EINVAL;
-        }
         if (flags & SS_DISABLE_) {
             current->altstack = 0;
             current->altstack_size = 0;
         } else {
-            if (size < MINSIGSTKSZ_) {
-                unlock(&sighand->lock);
+            if (size < MINSIGSTKSZ_)
                 return _ENOMEM;
-            }
             current->altstack = stack;
             current->altstack_size = size;
         }
     }
-    unlock(&sighand->lock);
-    return 0;
+    return old_ss_addr != 0 ? altstack_to_user(old_ss_addr, old_stack, old_size, old_flags) : 0;
 }
 
 dword_t sys_sigaltstack_guest(guest_addr_t ss_addr, guest_addr_t old_ss_addr) {

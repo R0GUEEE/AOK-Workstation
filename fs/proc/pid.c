@@ -1002,6 +1002,24 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     // reader taking them the other way round froze the whole guest the
     // moment a process exited while its status was being read.
     seccomp_filters = seccomp_filter_count(task->seccomp_filter);
+    // SigIgn and SigCgt, built from the dispositions the way Linux's
+    // collect_sigign_sigcatch does, and ShdPnd: what is pending on the process
+    // rather than on one thread, which is where kill() leaves a signal every
+    // thread blocks. Here as well, and not below with group->lock held: a
+    // process taking a stop signal has its sighand->lock and wants that.
+    sigset_t_ ignored = 0, caught = 0, shared_pending = 0;
+    if (task->sighand != NULL) {
+        lock(&task->sighand->lock, 0);
+        for (int sig = 1; sig < NUM_SIGS; sig++) {
+            guest_addr_t handler = task->sighand->action[sig].handler;
+            if (handler == SIG_IGN_)
+                ignored |= (sigset_t_) 1 << (sig - 1);
+            else if (handler != SIG_DFL_)
+                caught |= (sigset_t_) 1 << (sig - 1);
+        }
+        shared_pending = task->sighand->pending;
+        unlock(&task->sighand->lock);
+    }
     unlock(&pids_lock);
 
     struct mm *mm = proc_task_mm_retain(task);
@@ -1092,22 +1110,6 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     // SigIgn and SigCgt were hardcoded zero before, which told every reader the
     // process ignored nothing and caught nothing -- the two fields a debugger
     // or a supervisor reads to find out which signals will actually reach it.
-    // Built from the dispositions, the way Linux's collect_sigign_sigcatch
-    // does. ShdPnd was zero too: what is pending on the process rather than on
-    // one thread, which is where kill() leaves a signal every thread blocks.
-    sigset_t_ ignored = 0, caught = 0, shared_pending = 0;
-    if (task->sighand != NULL) {
-        lock(&task->sighand->lock, 0);
-        for (int sig = 1; sig < NUM_SIGS; sig++) {
-            guest_addr_t handler = task->sighand->action[sig].handler;
-            if (handler == SIG_IGN_)
-                ignored |= (sigset_t_) 1 << (sig - 1);
-            else if (handler != SIG_DFL_)
-                caught |= (sigset_t_) 1 << (sig - 1);
-        }
-        shared_pending = task->sighand->pending;
-        unlock(&task->sighand->lock);
-    }
     proc_printf(buf, "SigPnd:\t%016llx\n", (unsigned long long)pending);
     proc_printf(buf, "ShdPnd:\t%016llx\n", (unsigned long long) shared_pending);
     proc_printf(buf, "SigBlk:\t%016llx\n", (unsigned long long)blocked);
@@ -1264,14 +1266,15 @@ static unsigned collect_pending_reservations(struct mem *mem, struct mem_lazy_ma
     return pending_n;
 }
 
-static void maps_print_reservation(struct proc_data *buf, const struct mem_lazy_map *l);
+struct maps_heads;
+static void maps_head_reservation(struct maps_heads *heads, struct proc_data *buf, const struct mem_lazy_map *l);
 
 // Emit any lazy reservation starting before `limit`, keeping proc_maps_dump's
 // output in address order.
-static void emit_pending_maps(struct proc_data *buf, struct mem_lazy_map *pending,
+static void emit_pending_maps(struct maps_heads *heads, struct proc_data *buf, struct mem_lazy_map *pending,
                               unsigned pending_n, unsigned *pending_i, page_t limit) {
     while (*pending_i < pending_n && pending[*pending_i].start < limit) {
-        maps_print_reservation(buf, &pending[(*pending_i)++]);
+        maps_head_reservation(heads, buf, &pending[(*pending_i)++]);
     }
 }
 
@@ -1357,56 +1360,105 @@ static void maps_mark_deleted(struct fd *fd, char *path, bool unreachable, struc
         strcat(path, " (deleted)");
 }
 
-// What maps and smaps say a region is of: a name (MAX_PATH long, empty for
-// plain memory), and the device and inode number of its file.
-struct maps_object {
+// The first line of every region of a maps or smaps. Not written while the
+// address space is locked: a file's path and number are asked of its
+// filesystem, which has locks of its own, and those are waited for with a page
+// fault or a signal's frame waiting for this. So what the lock is needed for is
+// noted here, with where in the text the line goes, and maps_heads_write puts
+// them in when it has been let go.
+struct maps_head {
+    size_t at;
+    page_t start, end;
+    unsigned flags;
+    unsigned long offset;
+    // A name that is not a file's (static or the kernel's own), or the file.
+    char name[32];
+    struct fd *fd;
     dev_t_ dev;
     uint64_t ino;
 };
+struct maps_heads {
+    struct maps_head *heads;
+    size_t count, capacity;
+};
 
-static struct maps_object maps_region_object(const struct pt_entry *start_pt, char *path, struct maps_mark *mark) {
+static struct maps_head *maps_head_new(struct maps_heads *heads, struct proc_data *buf,
+                                       page_t start, page_t end, unsigned flags) {
+    if (heads->count == heads->capacity) {
+        size_t capacity = heads->capacity == 0 ? 64 : heads->capacity * 2;
+        struct maps_head *grown = realloc(heads->heads, capacity * sizeof(*grown));
+        if (grown == NULL)
+            return NULL;
+        heads->heads = grown;
+        heads->capacity = capacity;
+    }
+    struct maps_head *head = &heads->heads[heads->count++];
+    *head = (struct maps_head) {.at = buf->size, .start = start, .end = end, .flags = flags};
+    return head;
+}
+
+static void maps_head_region(struct maps_heads *heads, struct proc_data *buf,
+                             page_t start, page_t end, const struct pt_entry *start_pt) {
+    struct maps_head *head = maps_head_new(heads, buf, start, end, start_pt->flags);
+    if (head == NULL)
+        return;
     const struct data *data = start_pt->data;
+    head->offset = maps_region_offset(start_pt);
     // Shared memory with no file of the guest's is a file of the kernel's own
     // tmpfs on Linux, where a memfd's is (kernel/memfd.c has its device).
-    const struct maps_object internal = {.dev = dev_make(0, FAKE_DEV_MINOR_MEMFD)};
-    struct maps_object object = {0};
-    path[0] = '\0';
     if (start_pt->flags & P_GROWSDOWN) {
-        strcpy(path, "[stack]");
+        strcpy(head->name, "[stack]");
     } else if (data->name != NULL) {
-        snprintf(path, MAX_PATH, "%s", data->name);
+        snprintf(head->name, sizeof(head->name), "%s", data->name);
     } else if (data->shared_key != 0) {
         // The segment's id is its inode number, as on Linux.
-        snprintf(path, MAX_PATH, "/SYSV%08x (deleted)", data->shm_key);
-        object = internal;
-        object.ino = (uint64_t) data->shm_id;
+        snprintf(head->name, sizeof(head->name), "/SYSV%08x (deleted)", data->shm_key);
+        head->dev = dev_make(0, FAKE_DEV_MINOR_MEMFD);
+        head->ino = (uint64_t) data->shm_id;
     } else if ((start_pt->flags & (P_ANONYMOUS | P_SHARED)) == (P_ANONYMOUS | P_SHARED)) {
         // Of /dev/zero too. No number: AOK keeps none for it, and a large one
         // is several struct datas under one region.
-        strcpy(path, "/dev/zero (deleted)");
-        object = internal;
+        strcpy(head->name, "/dev/zero (deleted)");
+        head->dev = dev_make(0, FAKE_DEV_MINOR_MEMFD);
     } else if (data->fd != NULL) {
-        bool unreachable;
-        generic_getpath_shown(data->fd, path, &unreachable);
-        maps_mark_deleted(data->fd, path, unreachable, mark);
-        object = (struct maps_object) {.dev = mark->dev, .ino = mark->ino};
+        head->fd = fd_retain(data->fd);
     }
-    return object;
+}
+
+// A reservation's line: shared memory is named, as maps_head_region names it.
+static void maps_head_reservation(struct maps_heads *heads, struct proc_data *buf, const struct mem_lazy_map *l) {
+    struct maps_head *head = maps_head_new(heads, buf, l->start, l->end, l->flags);
+    if (head != NULL && (l->flags & P_SHARED)) {
+        strcpy(head->name, "/dev/zero (deleted)");
+        head->dev = dev_make(0, FAKE_DEV_MINOR_MEMFD);
+    }
 }
 
 // One region's line, as Linux's show_vma_header_prefix writes it: the name, if
 // there is one, starts at the column where a kernel of the reader's word size
 // puts it.
-static void maps_print_region(struct proc_data *buf, page_t start, page_t end, unsigned flags,
-                              unsigned long offset, struct maps_object object, const char *path) {
+static void maps_print_head(struct proc_data *buf, const struct maps_head *head, struct maps_mark *mark) {
+    char path[MAX_PATH];
+    dev_t_ dev = head->dev;
+    uint64_t ino = head->ino;
+    if (head->fd != NULL) {
+        bool unreachable;
+        path[0] = '\0';
+        generic_getpath_shown(head->fd, path, &unreachable);
+        maps_mark_deleted(head->fd, path, unreachable, mark);
+        dev = mark->dev;
+        ino = mark->ino;
+    } else {
+        strcpy(path, head->name);
+    }
     char line[160];
     int len = snprintf(line, sizeof(line), "%08llx-%08llx %c%c%c%c %08lx %02x:%02x %"PRIu64" ",
-            (unsigned long long) (start << PAGE_BITS), (unsigned long long) (end << PAGE_BITS),
-            flags & P_READ ? 'r' : '-',
-            flags & P_WRITE ? 'w' : '-',
-            flags & P_EXEC ? 'x' : '-',
-            flags & P_SHARED ? 's' : 'p',
-            offset, (unsigned) dev_major(object.dev), (unsigned) dev_minor(object.dev), object.ino);
+            (unsigned long long) (head->start << PAGE_BITS), (unsigned long long) (head->end << PAGE_BITS),
+            head->flags & P_READ ? 'r' : '-',
+            head->flags & P_WRITE ? 'w' : '-',
+            head->flags & P_EXEC ? 'x' : '-',
+            head->flags & P_SHARED ? 's' : 'p',
+            head->offset, (unsigned) dev_major(dev), (unsigned) dev_minor(dev), ino);
     if (path[0] == '\0') {
         proc_printf(buf, "%s\n", line);
         return;
@@ -1415,11 +1467,33 @@ static void maps_print_region(struct proc_data *buf, page_t start, page_t end, u
     proc_printf(buf, "%s%*s %s\n", line, len < column ? column - len : 0, "", path);
 }
 
-// A reservation's line: shared memory is named, as maps_region_object names it.
-static void maps_print_reservation(struct proc_data *buf, const struct mem_lazy_map *l) {
-    bool shared = (l->flags & P_SHARED) != 0;
-    struct maps_object object = {.dev = shared ? dev_make(0, FAKE_DEV_MINOR_MEMFD) : 0};
-    maps_print_region(buf, l->start, l->end, l->flags, 0, object, shared ? "/dev/zero (deleted)" : "");
+// Called without the address space's lock. `from` is where in `buf` the text
+// the heads belong to begins.
+static void maps_heads_write(struct maps_heads *heads, struct proc_data *buf, size_t from) {
+    // What was written, taken out to be put back between the lines.
+    size_t size = buf->size - from;
+    char *text = size != 0 ? malloc(size) : NULL;
+    if (text != NULL)
+        memcpy(text, buf->data + from, size);
+    if (text != NULL || size == 0) {
+        buf->size = from;
+        struct maps_mark mark = {0};
+        size_t done = 0;
+        for (size_t i = 0; i < heads->count; i++) {
+            size_t at = heads->heads[i].at - from;
+            if (at > done)
+                proc_buf_append(buf, text + done, at - done);
+            done = at;
+            maps_print_head(buf, &heads->heads[i], &mark);
+        }
+        if (size > done)
+            proc_buf_append(buf, text + done, size - done);
+    }
+    free(text);
+    for (size_t i = 0; i < heads->count; i++)
+        if (heads->heads[i].fd != NULL)
+            fd_close(heads->heads[i].fd);
+    free(heads->heads);
 }
 
 static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, struct proc_data *buf);
@@ -1441,7 +1515,8 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
     struct mem_lazy_map pending[MEM_LAZY_MAX];
     unsigned pending_n = collect_pending_reservations(mem, pending);
     unsigned pending_i = 0;
-    struct maps_mark mark = {0};
+    struct maps_heads heads = {0};
+    const size_t from = buf->size;
 
     page_t page = 0;
     while (page < mem->page_limit) {
@@ -1485,15 +1560,12 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
         }
         page_t end = page;
 
-        emit_pending_maps(buf, pending, pending_n, &pending_i, start);
-
-        // output info
-        char path[MAX_PATH];
-        struct maps_object object = maps_region_object(start_pt, path, &mark);
-        maps_print_region(buf, start, end, start_pt->flags, maps_region_offset(start_pt), object, path);
+        emit_pending_maps(&heads, buf, pending, pending_n, &pending_i, start);
+        maps_head_region(&heads, buf, start, end, start_pt);
     }
-    emit_pending_maps(buf, pending, pending_n, &pending_i, mem->page_limit);
+    emit_pending_maps(&heads, buf, pending, pending_n, &pending_i, mem->page_limit);
     mem_read_unlock_quiesce_aware(mem);
+    maps_heads_write(&heads, buf, from);
     mm_release(mm);
 }
 
@@ -1577,7 +1649,7 @@ static uint64_t smaps_run_sharers(struct mem *mem, const struct smaps_run *run) 
 
 static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t start, page_t end,
                                struct pt_entry *start_pt, const struct smaps_run *runs,
-                               size_t nruns, struct maps_object object, const char *path, bool print_header,
+                               size_t nruns, struct maps_heads *heads, bool print_header,
                                struct smaps_totals *totals) {
     uint64_t region_pages = (uint64_t)(end - start);
     uint64_t size_kb = region_pages * (PAGE_SIZE / 1024);
@@ -1631,7 +1703,7 @@ static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t sta
     uint64_t locked_kb = start_pt->locked ? pss_kb : 0;
 
     if (print_header) {
-        maps_print_region(buf, start, end, start_pt->flags, maps_region_offset(start_pt), object, path);
+        maps_head_region(heads, buf, start, end, start_pt);
         proc_printf(buf, "Size:           %8"PRIu64" kB\n", size_kb);
         proc_printf(buf, "KernelPageSize: %8u kB\n", PAGE_SIZE / 1024);
         proc_printf(buf, "MMUPageSize:    %8u kB\n", PAGE_SIZE / 1024);
@@ -1681,13 +1753,13 @@ static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t sta
 // 128M mmap was in maps and missing here, and once splits stopped materialising
 // the rest of a reservation, a JVM heap with one committed page was three
 // regions in maps and one here.
-static void proc_smaps_reservation(struct proc_data *buf, struct mem *mem, const struct mem_lazy_map *l,
+static void proc_smaps_reservation(struct maps_heads *heads, struct proc_data *buf, struct mem *mem, const struct mem_lazy_map *l,
                                    bool print_header) {
     if (!print_header)
         return;
     uint64_t size_kb = (uint64_t) (l->end - l->start) * (PAGE_SIZE / 1024);
     bool shared = (l->flags & P_SHARED) != 0;
-    maps_print_reservation(buf, l);
+    maps_head_reservation(heads, buf, l);
     proc_printf(buf, "Size:           %8"PRIu64" kB\n", size_kb);
     proc_printf(buf, "KernelPageSize: %8u kB\n", PAGE_SIZE / 1024);
     proc_printf(buf, "MMUPageSize:    %8u kB\n", PAGE_SIZE / 1024);
@@ -1735,7 +1807,8 @@ static void proc_smaps_walk(struct proc_entry *entry, struct task *task, struct 
     struct mem_lazy_map pending[MEM_LAZY_MAX];
     unsigned pending_n = collect_pending_reservations(mem, pending);
     unsigned pending_i = 0;
-    struct maps_mark mark = {0};
+    struct maps_heads heads = {0};
+    const size_t from = buf->size;
     page_t page = 0;
     while (page < mem->page_limit) {
         while (page < mem->page_limit && mem_pt(mem, page) == NULL) {
@@ -1806,17 +1879,14 @@ static void proc_smaps_walk(struct proc_entry *entry, struct task *task, struct 
             if (!any_region)
                 rollup_start = pending[pending_i].start;
             any_region = true;
-            proc_smaps_reservation(buf, mem, &pending[pending_i], !rollup);
+            proc_smaps_reservation(&heads, buf, mem, &pending[pending_i], !rollup);
         }
         if (!any_region)
             rollup_start = start;
         rollup_end = end;
         any_region = true;
 
-        char path[MAX_PATH];
-        struct maps_object object = maps_region_object(start_pt, path, &mark);
-
-        proc_smaps_region(buf, mem, start, end, start_pt, runs, nruns, object, path, !rollup,
+        proc_smaps_region(buf, mem, start, end, start_pt, runs, nruns, &heads, !rollup,
                           &totals);
     }
     for (; pending_i < pending_n; pending_i++) {
@@ -1824,10 +1894,11 @@ static void proc_smaps_walk(struct proc_entry *entry, struct task *task, struct 
             rollup_start = pending[pending_i].start;
         any_region = true;
         rollup_end = pending[pending_i].end;
-        proc_smaps_reservation(buf, mem, &pending[pending_i], !rollup);
+        proc_smaps_reservation(&heads, buf, mem, &pending[pending_i], !rollup);
     }
     mem_read_unlock_quiesce_aware(mem);
     free(runs);
+    maps_heads_write(&heads, buf, from);
 
     if (rollup && any_region) {
         proc_printf(buf, "%08llx-%08llx ---p 00000000 00:00 0                          [rollup]\n",

@@ -117,8 +117,9 @@ extern __thread bool should_mark_wait_interrupted;
 #define sigunwind_start() \
     ({ \
         int __sigunwind_result; \
-        /* volatile: read back on the siglongjmp branch, so it must survive */ \
-        volatile unsigned __sigunwind_frames = lockstats_depth; \
+        /* Read back on the siglongjmp branch, long after this block's own \
+           variables are gone, so not one of them. */ \
+        lockstats_unwind_depth = lockstats_depth; \
         if (sigsetjmp(unwind_buf, 0)) { \
             should_unwind = false; \
             /* A siglongjmp abandons every lockstats frame opened since the \
@@ -127,7 +128,7 @@ extern __thread bool should_mark_wait_interrupted;
                sample is dropped. It also made pids_lock report a 285% duty \
                cycle on an exclusive mutex: abandoned frames from many \
                threads overlapped in the totals. */ \
-            lockstats_depth = __sigunwind_frames; \
+            lockstats_depth = lockstats_unwind_depth; \
             __sigunwind_result = 1; \
         } else { \
             should_unwind = true; \

@@ -128,7 +128,7 @@ static long as(uid_t uid, gid_t extra, deed fn, const char *path) {
 }
 
 static long open_as(const char *path, int flags) {
-    int fd = open(path, flags);
+    int fd = open(path, flags, 0644);
     if (fd < 0)
         return -errno;
     close(fd);

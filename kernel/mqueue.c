@@ -615,7 +615,7 @@ fd_t sys_mq_open_guest(guest_addr_t name_addr, dword_t oflag, mode_t_ mode, gues
     if (err < 0)
         return err;
     // Creating takes the umask, as a file does.
-    mode &= ~current->fs->umask;
+    mode &= 07777 & ~current->fs->umask;
 
     struct ipc_namespace *ns = ipc_ns_current();
     lock(&ns->mq_lock, 0);

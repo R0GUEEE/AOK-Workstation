@@ -1,5 +1,5 @@
-// open(2) with bits that are no flag. Linux drops them in open and openat, and
-// openat2 refuses them.
+// open(2) with bits that are no flag, or no permission. Linux drops them in
+// open and openat, and openat2 refuses them.
 //
 // AOK kept them, and one was its own mark for an open that has been checked
 // already: with 1 << 30 any user opened any file, whatever its mode. Written
@@ -54,5 +54,28 @@ int main(int argc, char **argv) {
         test_check(0, "seteuid back: %s", strerror(errno));
     unlink(secret);
     unlink(plain);
+
+    // The mode's type bits are nobody's to give either: the file is a file.
+    static const unsigned types[] = {0010000, 0020000, 0040000, 0060000, 0120000, 0140000, 0xffff0000u};
+    umask(022);
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        errno = 0;
+        int fd = (int) syscall(SYS_openat, AT_FDCWD, plain, O_WRONLY | O_CREAT | O_EXCL, types[i] | 0666);
+        test_check(fd >= 0, "mode %#o: create: %s", types[i], strerror(errno));
+        struct stat st = {0};
+        lstat(plain, &st);
+        test_check(st.st_mode == (S_IFREG | 0644), "mode %#o: made a %#o", types[i], (unsigned) st.st_mode);
+        close(fd);
+        unlink(plain);
+        uint64_t with[3] = {O_WRONLY | O_CREAT | O_EXCL, types[i] | 0666, 0};
+        errno = 0;
+        test_check(syscall(437, AT_FDCWD, plain, with, sizeof(with)) < 0 && errno == EINVAL, "mode %#o: openat2: %s",
+                types[i], strerror(errno));
+        unlink(plain);
+    }
+    uint64_t idle[3] = {O_RDONLY, 0600, 0};
+    errno = 0;
+    test_check(syscall(437, AT_FDCWD, "/", idle, sizeof(idle)) < 0 && errno == EINVAL, "openat2: a mode and nothing made: %s",
+            strerror(errno));
     return finish_suite("open_flag_bits");
 }

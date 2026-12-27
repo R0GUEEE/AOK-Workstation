@@ -417,6 +417,26 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
 
+    // Guest memory is never touched with sem_lock held: fork has the address
+    // space when it wants that, to copy what is attached to it.
+    uid_t_ new_uid = 0; uid_t_ new_gid = 0; mode_t_ new_mode = 0;
+    if (cmd_base == IPC_SET_) {
+        // Only the permission fields matter; all three ABI layouts start
+        // with the perm struct, so read just that. (Before the set is looked
+        // for, as Linux does.)
+        if (task_is_64bit(current)) {
+            struct ipc_perm_amd64_ perm;
+            if (user_read(arg, &perm, sizeof(perm)))
+                return _EFAULT;
+            new_uid = perm.uid; new_gid = perm.gid; new_mode = (mode_t_) perm.mode;
+        } else {
+            struct ipc_perm_i386_ perm;
+            if (user_read(arg, &perm, sizeof(perm)))
+                return _EFAULT;
+            new_uid = perm.uid; new_gid = perm.gid; new_mode = (mode_t_) perm.mode;
+        }
+    }
+
     struct sem_set *set;
     lock(&ns->sem_lock, 0);
     if (cmd_base == IPC_INFO_ || cmd_base == SEM_INFO_) {
@@ -538,9 +558,15 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
                 return _EFAULT;
             return 0;
         }
-        if (user_read(arg, vals, nsems * sizeof(word_t))) {
-            unlock(&ns->sem_lock);
+        unlock(&ns->sem_lock);
+        if (user_read(arg, vals, nsems * sizeof(word_t)))
             return _EFAULT;
+        // It may have been removed meanwhile (an id is not used again soon).
+        lock(&ns->sem_lock, 0);
+        set = sem_find_by_id(ns, semid);
+        if (set == NULL || set->nsems != nsems) {
+            unlock(&ns->sem_lock);
+            return _EIDRM;
         }
         for (unsigned i = 0; i < nsems; i++) {
             if (vals[i] > SEMVMX_) {
@@ -560,41 +586,24 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
     }
 
     case IPC_SET_: {
-        // Only the permission fields matter; all three ABI layouts start
-        // with the perm struct, so read just that.
-        uid_t_ uid; uid_t_ gid; mode_t_ mode;
-        if (task_is_64bit(current)) {
-            struct ipc_perm_amd64_ perm;
-            if (user_read(arg, &perm, sizeof(perm))) {
-                unlock(&ns->sem_lock);
-                return _EFAULT;
-            }
-            uid = perm.uid; gid = perm.gid; mode = (mode_t_) perm.mode;
-        } else {
-            struct ipc_perm_i386_ perm;
-            if (user_read(arg, &perm, sizeof(perm))) {
-                unlock(&ns->sem_lock);
-                return _EFAULT;
-            }
-            uid = perm.uid; gid = perm.gid; mode = (mode_t_) perm.mode;
-        }
         // The caller's user namespace's ids; one with no mapping is EINVAL.
-        uid = current_make_kuid(uid);
-        gid = current_make_kgid(gid);
+        uid_t_ uid = current_make_kuid(new_uid);
+        uid_t_ gid = current_make_kgid(new_gid);
         if (uid == USER_NS_INVALID_ID || gid == USER_NS_INVALID_ID) {
             unlock(&ns->sem_lock);
             return _EINVAL;
         }
         set->uid = uid;
         set->gid = gid;
-        set->mode = mode & 0777;
+        set->mode = new_mode & 0777;
         set->ctime = sem_now();
         unlock(&ns->sem_lock);
         return 0;
     }
 
     case IPC_STAT_: case SEM_STAT_: case SEM_STAT_ANY_: {
-        int err = 0;
+        const int id = by_place ? set->id : 0;
+        int err;
         if (current->abi == GUEST_ABI_AMD64) {
             struct semid64_ds_amd64_ info = {
                 .sem_perm = {
@@ -607,8 +616,8 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
                 .sem_ctime = set->ctime,
                 .sem_nsems = set->nsems,
             };
-            if (user_write(arg, &info, sizeof(info)))
-                err = _EFAULT;
+            unlock(&ns->sem_lock);
+            err = user_write(arg, &info, sizeof(info));
         } else if (task_is_64bit(current)) {
             struct semid64_ds_generic_ info = {
                 .sem_perm = {
@@ -621,8 +630,8 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
                 .sem_ctime = set->ctime,
                 .sem_nsems = set->nsems,
             };
-            if (user_write(arg, &info, sizeof(info)))
-                err = _EFAULT;
+            unlock(&ns->sem_lock);
+            err = user_write(arg, &info, sizeof(info));
         } else {
             struct semid64_ds_i386_ info = {
                 .sem_perm = {
@@ -635,13 +644,10 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
                 .sem_ctime = (dword_t) set->ctime,
                 .sem_nsems = set->nsems,
             };
-            if (user_write(arg, &info, sizeof(info)))
-                err = _EFAULT;
+            unlock(&ns->sem_lock);
+            err = user_write(arg, &info, sizeof(info));
         }
-        if (err == 0 && by_place)
-            err = set->id;
-        unlock(&ns->sem_lock);
-        return err;
+        return err ? _EFAULT : id;
     }
     }
 

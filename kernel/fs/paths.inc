@@ -336,6 +336,10 @@ static fd_t sys_openat_norm(fd_t at_f, guest_addr_t path_addr, dword_t flags, mo
     if (at == NULL)
         return _EBADF;
     struct fd *fd;
+    // Only permissions: the type bits went along until December 2026, and an
+    // open with no mode argument, which passes whatever is in the register,
+    // could make a symlink, a FIFO or a device.
+    mode &= 07777;
     if (flags & (O_CREAT_ | O_TMPFILE_))
         apply_umask(&mode);
     TASK_MAY_BLOCK {
@@ -471,6 +475,9 @@ fd_t sys_openat2_guest(fd_t at_f, guest_addr_t path_addr, guest_addr_t how_addr,
     // openat2 is strict where openat drops: O_PATH with any flag it does not
     // keep is EINVAL.
     if ((flags & O_PATH_) && (flags & ~O_PATH_FLAGS_))
+        return _EINVAL;
+    // So with the mode: more than permissions, or any with nothing to create.
+    if (how.mode & ~(qword_t) ((flags & (O_CREAT_ | (O_TMPFILE_ & ~O_DIRECTORY_))) ? 07777 : 0))
         return _EINVAL;
 
     return sys_openat_norm(at_f, path_addr, flags, (mode_t_) how.mode, extra_norm);

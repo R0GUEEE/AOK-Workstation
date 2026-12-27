@@ -504,7 +504,11 @@ static void signalfd_wakeup_task(struct task *task, int sig) {
 static bool signalfd_has_pending(sigset_t_ mask) {
     bool found = false;
     struct sigqueue *sigqueue;
-    lock(&current->sighand->lock, 0);
+    // A poll asks with its own lock held, and must not wait for this one, held
+    // while a handler's frame is written: that can wait for the address space,
+    // and whoever has it for the poll. The sets say what the queues hold.
+    if (trylock(&current->sighand->lock) != 0)
+        return ((__atomic_load_n(&current->pending, __ATOMIC_ACQUIRE) | task_group_pending(current)) & mask) != 0;
     list_for_each_entry(&current->queue, sigqueue, queue) {
         if (sigset_has(mask, sigqueue->info.sig)) {
             found = true;

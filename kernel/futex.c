@@ -384,9 +384,12 @@ static bool futex_wait_has_pending_signal(void) {
     // pending and unblocked. Real deliveries also set wait.interrupted via
     // wake_waiting_task, which the wait loop checks separately.
     __atomic_exchange_n(&current->wait_interrupted, false, __ATOMIC_ACQ_REL);
-    lock(&current->sighand->lock, 0);
-    bool pending = !!((current->pending | task_group_pending(current)) & ~task_wake_blocked(current));
-    unlock(&current->sighand->lock);
+    // Not waited for, with futex_lock held (is_signal_pending, util/sync.c).
+    bool held = trylock(&current->sighand->lock) == 0;
+    bool pending = !!((__atomic_load_n(&current->pending, __ATOMIC_ACQUIRE) | task_group_pending(current)) &
+            ~task_wake_blocked(current));
+    if (held)
+        unlock(&current->sighand->lock);
     return pending;
 }
 

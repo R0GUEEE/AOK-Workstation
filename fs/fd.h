@@ -494,6 +494,11 @@ struct fd {
         } kmsg;
         struct {
             int num;
+            // What its terminal's node was when it was opened: a handle on it
+            // outlives the terminal, whose number may be another's by then.
+            const struct tty *tty; // compared, never followed
+            mode_t_ perms;
+            uid_t_ uid, gid;
         } devpts;
         struct {
             struct tmp_dirent *dirent;

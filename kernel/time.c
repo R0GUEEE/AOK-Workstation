@@ -2126,12 +2126,6 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
         thread_cpu_clock_put(cpu_clock);
         return _EAGAIN;
     }
-    if (user_put(timer_addr, timer_id)) {
-        unlock(&group->lock);
-        thread_cpu_clock_put(cpu_clock);
-        return _EFAULT;
-    }
-
     struct posix_timer *timer = &group->posix_timers[timer_id];
     timer->timer_id = timer_id;
     // The documented default carries the timer id as sival_int.
@@ -2171,6 +2165,12 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
         timer->thread_pid = current_pid_global(sigev.tid);
     }
     unlock(&group->lock);
+    // Not written with the process's lock held, which a thread that has the
+    // address space may be waiting for. Nothing has armed it yet.
+    if (user_put(timer_addr, timer_id)) {
+        sys_timer_delete(timer_id);
+        return _EFAULT;
+    }
     return 0;
 }
 

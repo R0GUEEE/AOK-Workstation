@@ -1,3 +1,6 @@
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -10,8 +13,9 @@
 bool lockstats_on = false;
 bool fakefs_lockstats_on = false;
 int lockstats_fd = 2;
+int lockorder_fd = -1;
 
-#define MAX_SITES 192
+#define MAX_SITES 1024
 // Waits shorter than this are indistinguishable from the uncontended acquire
 // itself (two clock reads plus an uncontended pthread_mutex_lock).
 #define CONTENDED_NS 1000
@@ -46,11 +50,20 @@ static _Atomic uint64_t window_last;
 
 _Thread_local struct lockstats_frame lockstats_stack[LOCKSTATS_DEPTH];
 _Thread_local unsigned lockstats_depth;
+_Thread_local unsigned lockstats_unwind_depth;
 static _Thread_local bool counted_thread;
 
 void lockstats_init(void) {
     lockstats_on = getenv("ISH_LOCKSTATS") != NULL;
     fakefs_lockstats_on = getenv("ISH_FAKEFS_LOCKSTATS") != NULL;
+    const char *order = getenv("ISH_LOCKORDER");
+    if (order != NULL && lockorder_fd < 0) {
+        lockorder_fd = open(order, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (lockorder_fd < 0)
+            perror(order);
+    }
+    if (lockorder_fd >= 0)
+        lockstats_on = fakefs_lockstats_on = true;
 }
 
 struct lock_site *lockstats_site(const char *group, const char *name) {
@@ -77,6 +90,65 @@ struct lock_site *lockstats_site(const char *group, const char *name) {
     }
     pthread_mutex_unlock(&site_lock);
     return site;
+}
+
+// A lock's class, for its order: the name it was given, or for one with none
+// the variable it is, or failing that where it was taken.
+static void lockorder_class(const struct lock_site *site, const void *obj, char *out, size_t size) {
+    Dl_info info;
+    if (strcmp(site->group, "lock") == 0 || strncmp(site->group, "rwlock-", 7) == 0) {
+        if (dladdr(obj, &info) != 0 && info.dli_sname != NULL &&
+                (const char *) obj - (const char *) info.dli_saddr < 4096)
+            snprintf(out, size, "%s", info.dli_sname);
+        else
+            snprintf(out, size, "?%s", site->name);
+        return;
+    }
+    // A read of a lock waits for a writer who waits for another reader.
+    snprintf(out, size, "%s", site->group);
+    size_t len = strlen(out);
+    if (len > 3 && (strcmp(out + len - 3, "-rd") == 0 || strcmp(out + len - 3, "-wr") == 0))
+        out[len - 3] = '\0';
+}
+
+// Pairs already written: the two sites, and the lock itself where the site does
+// not say which it is. A full or crowded table only means a pair written twice.
+#define LOCKORDER_SLOTS 65536
+static _Atomic uint64_t lockorder_seen[LOCKORDER_SLOTS];
+
+void lockorder_note(struct lock_site *site, const void *obj) {
+    // A trylock does not wait, so it is no part of a circle as what is taken.
+    if (strncmp(site->name, "trylock", 7) == 0)
+        return;
+    for (unsigned i = 0; i < lockstats_depth; i++) {
+        struct lockstats_frame *held = &lockstats_stack[i];
+        uint64_t key = ((uintptr_t) held->site * 0x9e3779b97f4a7c15ull) ^
+            ((uintptr_t) site * 0xc2b2ae3d27d4eb4full) ^ (uint64_t) (held->obj == obj);
+        if (strcmp(site->group, "lock") == 0)
+            key ^= (uintptr_t) obj * 0x165667b19e3779f9ull;
+        if (strcmp(held->site->group, "lock") == 0)
+            key ^= (uintptr_t) held->obj * 0x27d4eb2f165667c5ull;
+        _Atomic uint64_t *slot = &lockorder_seen[(key >> 40) % LOCKORDER_SLOTS];
+        if (atomic_exchange_explicit(slot, key, memory_order_relaxed) == key)
+            continue;
+
+        char from[64], to[64], line[4096];
+        lockorder_class(held->site, held->obj, from, sizeof(from));
+        lockorder_class(site, obj, to, sizeof(to));
+        int n = snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%s\t", from, to,
+                         held->site->name, site->name, held->obj == obj ? "same" : "-");
+        void *frames[24];
+        int depth = backtrace(frames, 24);
+        for (int j = 1; j < depth && n < (int) sizeof(line) - 100; j++) {
+            Dl_info info;
+            bool named = dladdr(frames[j], &info) != 0 && info.dli_sname != NULL;
+            n += snprintf(line + n, sizeof(line) - (size_t) n, "%s%s", j > 1 ? "<" : "",
+                          named ? info.dli_sname : "?");
+        }
+        line[n++] = '\n';
+        ssize_t wrote = write(lockorder_fd, line, (size_t) n);
+        (void) wrote;
+    }
 }
 
 static void note_max(_Atomic uint64_t *slot, uint64_t value) {

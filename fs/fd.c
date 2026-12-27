@@ -199,18 +199,18 @@ static int fdtable_close(struct fdtable *table, fd_t f);
 // exit, any /proc/<pid> lookup) then queues behind A for ever.
 //
 // refcount is already atomic, so the lock was never what made the decrement
-// safe. Take it only for the teardown, which by definition runs when no other
-// reference -- and therefore no other lock holder -- is left.
+// safe. The teardown, which by definition runs when no other reference -- and
+// therefore no other lock holder -- is left, needs none either.
 void fdtable_release(struct fdtable *table) {
     if (atomic_fetch_sub(&table->refcount, 1) != 1)
         return;
-    lock(&table->lock, 0);
+    // Nobody else has it, so there is nothing to lock it against, and what a
+    // close waits for or locks is best not waited for with a lock held.
     for (fd_t f = 0; (unsigned) f < table->size; f++) {
         fdtable_close(table, f);
     }
     free(table->files);
     free(table->cloexec);
-    unlock(&table->lock);
     free(table);
 }
 
@@ -323,6 +323,7 @@ struct fd *f_get_retain(fd_t f) {
     return fd;
 }
 
+// On an error `fd` is the caller's to close, once the table is unlocked.
 static fd_t f_install_start(struct fd *fd, fd_t start) {
     assert(start >= 0);
     struct fdtable *table = current->files;
@@ -343,8 +344,6 @@ static fd_t f_install_start(struct fd *fd, fd_t start) {
     if (f >= 0) {
         table->files[f] = fd;
         bit_clear(f, table->cloexec);
-    } else {
-        fd_close(fd);
     }
     return f;
 }
@@ -359,6 +358,8 @@ fd_t f_install(struct fd *fd, int flags) {
             fd_setflags(fd, O_NONBLOCK_);
     }
     unlock(&current->files->lock);
+    if (f < 0)
+        fd_close(fd);
     return f;
 }
 
@@ -400,9 +401,6 @@ static int fdtable_finish_close(struct fd *fd, struct fdtable *owner) {
     return fd_close(fd);
 }
 
-// Detach and close in one step, for the two callers where no other thread can
-// be sharing this table -- fdtable_release runs when the last reference is
-// gone, and fdtable_do_cloexec runs on execve, after the other threads have
 // Put `fd` at an exact descriptor number, growing the table if it is short.
 //
 // f_install cannot do this -- it picks the lowest free number, which is the
@@ -436,7 +434,8 @@ int fdtable_install_at(struct fdtable *table, fd_t f, struct fd *fd, bool cloexe
     return 0;
 }
 
-// already been reaped. Anywhere else, use fdtable_detach and close outside
+// Detach and close in one step, for fdtable_release, when no other thread can
+// be sharing this table. Anywhere else, use fdtable_detach and close outside
 // the lock; see the note above.
 static int fdtable_close(struct fdtable *table, fd_t f) {
     struct fd *fd = fdtable_detach(table, f);
@@ -463,12 +462,18 @@ dword_t sys_close(fd_t f) {
 }
 
 void fdtable_do_cloexec(struct fdtable *table) {
-    lock(&table->lock, 0);
-    for (fd_t f = 0; (unsigned) f < table->size; f++)
-        if (bit_test(f, table->cloexec)) {
-            fdtable_close(table, f);
-        }
-    unlock(&table->lock);
+    for (fd_t f = 0; ; f++) {
+        lock(&table->lock, 0);
+        while ((unsigned) f < table->size && !bit_test(f, table->cloexec))
+            f++;
+        bool done = (unsigned) f >= table->size;
+        struct fd *fd = done ? NULL : fdtable_detach(table, f);
+        unlock(&table->lock);
+        if (done)
+            break;
+        if (fd != NULL)
+            fdtable_finish_close(fd, table);
+    }
 }
 
 #define F_DUPFD_ 0
@@ -707,8 +712,9 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
                 ret = _EINVAL;
                 break;
             }
-            fd->refcount++;
             new_f = f_install_start(fd, arg);
+            if (new_f >= 0)
+                fd->refcount++;
             ret = new_f;
             break;
 
@@ -718,10 +724,11 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
                 ret = _EINVAL;
                 break;
             }
-            fd->refcount++;
             new_f = f_install_start(fd, arg);
-            if (new_f >= 0)
+            if (new_f >= 0) {
+                fd->refcount++;
                 bit_set(new_f, table->cloexec);
+            }
             ret = new_f;
             break;
 

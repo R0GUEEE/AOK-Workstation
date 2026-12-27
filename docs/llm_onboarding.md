@@ -180,6 +180,11 @@ Full treatment, including the seven "rules for not fooling yourself":
   cycle over 100% on an *exclusive* mutex means the tool is wrong; on a
   *shared* lock it means healthy concurrency. A lock saturated by one thread
   cannot be fixed by adding parallelism.
+- **Finding deadlocks before they happen:** `ISH_LOCKORDER=FILE` records which
+  lock is taken under which; `tools/lock-order.py FILE...` prints the circles.
+  Run a suite under it after changing what is called with a lock held. Rules
+  it was cleaned up to: no guest memory and no `fd_close` under a lock, signals
+  and terminal wakeups after `pids_lock`, a process's lock before a terminal's.
 - **Hardware watchpoints with no debugger, on arm64:** `ISH_PTHREAD_WATCH` —
   `thread_set_state(ARM_DEBUG_STATE64)` from inside the process, no
   entitlement needed, works on other threads while they run. Always run a
@@ -331,6 +336,7 @@ useful ones while working in this tree:
 |---|---|
 | `meson configure -Dlog=strace` (or `verbose`, `instr`) | Logging channels; `ISH_LOG` is the same thing for the app build, set in `app/iSH.xcconfig` |
 | `ISH_LOCKSTATS`, `ISH_FAKEFS_LOCKSTATS` | Lock contention/duty-cycle instrumentation |
+| `ISH_LOCKORDER=FILE` | Which lock is taken under which, for `tools/lock-order.py` |
 | `ISH_PTHREAD_WATCH`, `ISH_PTHREAD_WATCH_SELFTEST` | Hardware watchpoints with no debugger (arm64 host) |
 | `ISH_HLE`, `ISH_HLE_STATS` | High-level emulation of hot libc routines (arm64/riscv64 guests only) and its call-count stats |
 | `ISH_MULTICORE` | Multi-core guest scheduling |

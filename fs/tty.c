@@ -60,6 +60,9 @@ struct tty *tty_alloc(struct tty_driver *driver, int type, int num) {
         return NULL;
 
     tty->refcount = 0;
+    tty->pins = 0;
+    tty->gone = false;
+    tty->cr_sent = false;
     tty->driver = driver;
     tty->type = type;
     tty->num = num;
@@ -72,6 +75,7 @@ struct tty *tty_alloc(struct tty_driver *driver, int type, int num) {
     tty->session = 0;
     tty->fg_group = 0;
     list_init(&tty->fds);
+    atomic_init(&tty->open_fds, 0);
 
     tty_init_termios(tty, type);
     tty->winsize = (struct winsize_) {.row = 24, .col = 80};
@@ -135,11 +139,10 @@ static bool tty_fd_hung_up(struct fd *fd) {
     return fd->tty != NULL && fd->tty_hangup_gen != fd->tty->hangup_gen;
 }
 
+// Without a lock, for what holds the other end's: the wakeup below goes from
+// fds_lock to the poll locks to the tty's.
 static bool tty_has_open_fds(struct tty *tty) {
-    lock(&tty->fds_lock, 0);
-    bool has_open_fds = !list_empty(&tty->fds);
-    unlock(&tty->fds_lock);
-    return has_open_fds;
+    return atomic_load(&tty->open_fds) != 0;
 }
 
 static bool pty_slave_closed_by_users(struct tty *tty) {
@@ -157,25 +160,55 @@ static void tty_poll_wakeup(struct tty *tty, int events) {
     lock(&tty->lock, 0);
 }
 
-static void tty_poll_wakeup_unlocked(struct tty *tty, int events) {
-    struct fd *fd;
-    lock(&tty->fds_lock, 0);
-    list_for_each_entry(&tty->fds, fd, tty_other_fds) {
-        poll_wakeup(fd, events);
-    }
-    unlock(&tty->fds_lock);
+static void tty_free(struct tty *tty) {
+    cond_destroy(&tty->produced);
+    cond_destroy(&tty->consumed);
+    cond_destroy(&tty->flow_resumed);
+    free(tty);
 }
 
-void tty_release(struct tty *tty) {
+// The two ends of a pty are locked slave first (tty_pin_peer), so what works on
+// both from the master's side lets go of the master to take the slave.
+
+// For tty_write, with the slave's lock held: the master, kept from being freed
+// until tty_unpin, but not from closing.
+static struct tty *tty_pin_peer(struct tty *slave) {
+    struct tty *master = slave->pty.other;
+    if (master != NULL) {
+        lock(&master->lock, 0);
+        master->pins++;
+        unlock(&master->lock);
+    }
+    return master;
+}
+static void tty_unpin(struct tty *tty) {
+    lock(&tty->lock, 0);
+    bool last = --tty->pins == 0 && tty->gone;
+    unlock(&tty->lock);
+    if (last)
+        tty_free(tty);
+}
+
+struct tty_hangup_targets tty_release(struct tty *tty) {
+    struct tty_hangup_targets hup = {0};
     lock(&tty->lock, 0);
     if (--tty->refcount == 0) {
         struct tty_driver *driver = tty->driver;
-        if (driver->ops->cleanup)
-            driver->ops->cleanup(tty);
-        driver->ttys[tty->num] = NULL;
+        // Not under tty->lock: a master's takes the slave's. ttys_lock keeps
+        // the tty from being found meanwhile.
         unlock(&tty->lock);
-        cond_destroy(&tty->produced);
-        free(tty);
+        if (driver->ops->cleanup)
+            driver->ops->cleanup(tty, &hup);
+        driver->ttys[tty->num] = NULL;
+        // Nobody can pin it any more (the slave no longer names it). Whoever
+        // has is told, and the last of them frees it.
+        lock(&tty->lock, 0);
+        tty->gone = true;
+        notify(&tty->consumed);
+        bool last = tty->pins == 0;
+        unlock(&tty->lock);
+        if (last)
+            tty_free(tty);
     } else {
         // bit of a hack
         struct tty *master = NULL;
@@ -190,6 +223,7 @@ void tty_release(struct tty *tty) {
             unlock(&master->lock);
         }
     }
+    return hup;
 }
 
 // must call with group->lock and tty->lock
@@ -231,8 +265,9 @@ void tty_put(struct tty *tty) {
     if (tty == NULL)
         return;
     lock(&ttys_lock, 0);
-    tty_release(tty);
+    struct tty_hangup_targets hup = tty_release(tty);
     unlock(&ttys_lock);
+    tty_hangup_notify(hup);
 }
 
 // by default, /dev/console is /dev/tty1
@@ -269,12 +304,13 @@ int tty_open(struct tty *tty, struct fd *fd) {
     // the app did not help, because the same hangup happens again every boot.
     lock(&tty->fds_lock, 0);
     list_add(&tty->fds, &fd->tty_other_fds);
+    atomic_fetch_add(&tty->open_fds, 1);
     unlock(&tty->fds_lock);
     lock(&tty->lock, 0);
     fd->tty_hangup_gen = tty->hangup_gen;
     unlock(&tty->lock);
 
-    if (!(fd->flags & O_NOCTTY_) && tty->driver != &pty_master) {
+    if (!(fd->flags & (O_NOCTTY_ | O_PATH_)) && tty->driver != &pty_master) {
         // Make this our controlling terminal if:
         // - the terminal doesn't already have a session
         // - we're a session leader
@@ -341,9 +377,7 @@ static int tty_device_open(int major, int minor, struct fd *fd) {
     if (tty->driver->ops->open) {
         int err = tty->driver->ops->open(tty);
         if (err < 0) {
-            lock(&ttys_lock, 0);
-            tty_release(tty);
-            unlock(&ttys_lock);
+            tty_put(tty);
             return err;
         }
     }
@@ -354,8 +388,12 @@ static int tty_device_open(int major, int minor, struct fd *fd) {
 static int tty_close(struct fd *fd) {
     if (fd->tty != NULL) {
         struct tty *wake_master = NULL;
+        // From here on, so that the master is not freed between being read
+        // and being woken.
+        lock(&ttys_lock, 0);
         lock(&fd->tty->fds_lock, 0);
         list_remove_safe(&fd->tty_other_fds);
+        atomic_fetch_sub(&fd->tty->open_fds, 1);
         if (fd->tty->driver == &pty_slave &&
                 fd->tty->ever_opened &&
                 list_empty(&fd->tty->fds) &&
@@ -373,9 +411,9 @@ static int tty_close(struct fd *fd) {
             notify(&wake_master->produced);
             unlock(&wake_master->lock);
         }
-        lock(&ttys_lock, 0);
-        tty_release(fd->tty);
+        struct tty_hangup_targets hup = tty_release(fd->tty);
         unlock(&ttys_lock);
+        tty_hangup_notify(hup);
     }
     return 0;
 }
@@ -430,22 +468,28 @@ static int tty_push_char(struct tty *tty, char ch, bool flag, int blocking) {
             return _EAGAIN;
         if (wait_for_blocked(&tty->consumed, &tty->lock, NULL))
             return _EINTR;
+        if (tty->gone)
+            return _EIO;
     }
     tty->buf[tty->bufsize] = ch;
     tty->buf_flag[tty->bufsize++] = flag;
     return 0;
 }
 
+// Without tty->lock, as tty_write has it: this wakes whoever polls the other
+// end, and a poll of both ends has its own lock and wants this one.
 static void tty_echo(struct tty *tty, const char *data, size_t size) {
+    unlock(&tty->lock);
     tty->driver->ops->write(tty, data, size, false);
+    lock(&tty->lock, 0);
 }
 
 // Canonical-mode echo is emitted in tiny fragments (each typed char, "\b \b"
 // erases, "\r\n", "^" prefixes), and each tty_echo is a full driver write --
 // for PTYs, a round-trip per keystroke. Batch the fragments into a caller-owned
 // stack buffer and flush in as few writes as possible. Callers must flush
-// before waking a reader (so an echoed "\r\n" reaches the terminal before the
-// reader runs) and at the end of the input batch.
+// before giving a reader its line (so an echoed "\r\n" reaches the terminal
+// before what the reader says to it) and at the end of the input batch.
 static void tty_echo_flush(struct tty *tty, char *buf, size_t *len) {
     if (*len > 0) {
         tty_echo(tty, buf, *len);
@@ -484,12 +528,6 @@ static bool tty_trace_signal_enabled(void) {
     if (current == NULL)
         return false;
     return tty_trace_comm(current->comm);
-}
-
-static bool tty_trace_timed_raw_enabled(struct tty *tty) {
-    if (current == NULL || tty == NULL)
-        return false;
-    return !(tty->termios.lflags & ICANON_) && tty->termios.cc[VTIME_] > 0;
 }
 
 static void tty_stop_output_locked(struct tty *tty) {
@@ -580,6 +618,10 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t size, bool blocking
     sigset_t_ queue = 0; // to prevent having to lock tty->lock and pids_lock at the same time
 
     lock(&tty->lock, 0);
+    if (tty->gone) {
+        unlock(&tty->lock);
+        return _EIO;
+    }
     dword_t lflags = tty->termios.lflags;
     dword_t iflags = tty->termios.iflags;
     unsigned char *cc = tty->termios.cc;
@@ -681,7 +723,8 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t size, bool blocking
                 }
                 for (int i = 0; i < count; i++) {
                     // don't delete past a flag
-                    if (tty->buf_flag[tty->bufsize - 1])
+                    // (or past what a reader took while this echoed)
+                    if (tty->bufsize == 0 || tty->buf_flag[tty->bufsize - 1])
                         break;
                     tty->bufsize--;
                     if (echo && erase_visually) {
@@ -691,6 +734,12 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t size, bool blocking
                     }
                 }
                 echo = false;
+            } else if ((ch == cc[VEOF_] || ch == '\n' || ch == cc[VEOL_]) &&
+                    !blocking && tty->bufsize >= sizeof(tty->buf)) {
+                // Refused, and not echoed: it will be offered again.
+                err = _EAGAIN;
+                done_size--;
+                break;
             } else if (ch == cc[VEOF_]) {
                 ch = '\0';
                 goto canon_wake;
@@ -699,13 +748,13 @@ ssize_t tty_input(struct tty *tty, const char *input, size_t size, bool blocking
                 if (echo)
                     tty_echo_buffered(tty, echo_buf, sizeof(echo_buf), &echo_len, "\r\n", 2);
 canon_wake:
+                tty_echo_flush(tty, echo_buf, &echo_len);
                 err = tty_push_char(tty, ch, /*flag*/true, blocking);
                 if (err < 0) {
                     done_size--;
                     break;
                 }
                 echo = false;
-                tty_echo_flush(tty, echo_buf, &echo_len);
                 tty_input_wakeup(tty);
             } else {
                 if (!tty_send_input_signal(tty, ch, &queue)) {
@@ -749,6 +798,8 @@ no_special:
                 if (!blocking)
                     break;
                 err = wait_for_blocked(&tty->consumed, &tty->lock, NULL);
+                if (err == 0 && tty->gone)
+                    err = _EIO;
                 if (err < 0)
                     break;
             }
@@ -843,6 +894,7 @@ static bool pty_is_half_closed_master(struct tty *tty) {
     return slave->hung_up || pty_slave_closed_by_users(slave);
 }
 
+// Not with a tty's lock held: opening a terminal takes that with group->lock.
 static bool tty_is_current(struct tty *tty) {
     lock(&current->group->lock, 0);
     bool is_current = current->group->tty == tty;
@@ -970,17 +1022,6 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
     } else {
         dword_t min = tty->termios.cc[VMIN_];
         dword_t time = tty->termios.cc[VTIME_];
-        if (tty_trace_timed_raw_enabled(tty)) {
-            printk("INFO: top tty_read enter pid=%d tty=%d:%d bufsize=%zu req=%zu min=%u time=%u flags=%#x\n",
-                   current->pid,
-                   tty->driver != NULL ? tty->driver->major : -1,
-                   tty->num,
-                   tty->bufsize,
-                   bufsize,
-                   min,
-                   time,
-                   fd->flags);
-        }
 
         struct timespec timeout;
         // time is in tenths of a second
@@ -1021,17 +1062,6 @@ static ssize_t tty_read(struct fd *fd, void *buf, size_t bufsize) {
                 goto error;
             // there should be no timeout for the first character read
             err = wait_for_blocked(&tty->produced, &tty->lock, tty->bufsize == 0 ? NULL : timeout_ptr);
-            if (tty_trace_timed_raw_enabled(tty)) {
-                printk("INFO: top tty_read wait pid=%d tty=%d:%d bufsize=%zu min=%u time=%u err=%d first=%d\n",
-                       current->pid,
-                       tty->driver != NULL ? tty->driver->major : -1,
-                       tty->num,
-                       tty->bufsize,
-                       min,
-                       time,
-                       err,
-                       tty->bufsize == 0);
-            }
             if (err == _ETIMEDOUT)
                 break;
             if (err == _EINTR)
@@ -1067,6 +1097,20 @@ out:
 error:
     unlock(&tty->lock);
     return err;
+}
+
+// What OPOST makes of one character: up to two in `out`. `cr_sent` when the
+// carriage return of this newline went with the last write.
+static size_t tty_post_char(char *out, char ch, dword_t oflags, bool cr_sent) {
+    size_t n = 0;
+    if (ch == '\r' && oflags & ONLRET_)
+        return 0;
+    else if (ch == '\r' && oflags & OCRNL_)
+        ch = '\n';
+    else if (ch == '\n' && oflags & ONLCR_ && !cr_sent)
+        out[n++] = '\r';
+    out[n++] = ch;
+    return n;
 }
 
 static ssize_t tty_write(struct fd *fd, const void *buf, size_t bufsize) {
@@ -1110,6 +1154,11 @@ static ssize_t tty_write(struct fd *fd, const void *buf, size_t bufsize) {
     }
 
     dword_t oflags = tty->termios.oflags;
+    bool cr_sent = tty->cr_sent;
+    tty->cr_sent = false;
+    // The master may close while this writes to it: nothing here has a
+    // reference to it, and one would keep it from closing.
+    struct tty *pinned = tty->driver == &pty_slave ? tty_pin_peer(tty) : NULL;
     // we have to unlock it now to avoid lock ordering problems with ptys
     // the code below is safe because it only accesses tty->driver which is immutable
     // I reviewed real driver and ios driver and they're safe
@@ -1130,29 +1179,54 @@ static ssize_t tty_write(struct fd *fd, const void *buf, size_t bufsize) {
             out = stackbuf;
         } else {
             postbuf = malloc(bufsize * 2);
-            if (postbuf == NULL)
+            if (postbuf == NULL) {
+                if (pinned != NULL)
+                    tty_unpin(pinned);
                 return _ENOMEM;
+            }
             out = postbuf;
         }
         postbufsize = 0;
         const char *cbuf = buf;
-        for (size_t i = 0; i < bufsize; i++) {
-            char ch = cbuf[i];
-            if (ch == '\r' && oflags & ONLRET_)
-                continue;
-            else if (ch == '\r' && oflags & OCRNL_)
-                ch = '\n';
-            else if (ch == '\n' && oflags & ONLCR_)
-                out[postbufsize++] = '\r';
-            out[postbufsize++] = ch;
-        }
+        for (size_t i = 0; i < bufsize; i++)
+            postbufsize += tty_post_char(out + postbufsize, cbuf[i], oflags, i == 0 && cr_sent);
         outbuf = out;
     }
     err = tty->driver->ops->write(tty, outbuf, postbufsize, blocking);
+    if (pinned != NULL)
+        tty_unpin(pinned);
     if (postbuf)
         free(postbuf);
     if (err < 0)
         return err;
+    // The other end of a pty takes what it has room for, and the caller is
+    // told how much of ITS bytes that was: this said all of them, and what a
+    // non-blocking writer had left over was lost.
+    if ((tty->driver == &pty_master || tty->driver == &pty_slave) && (size_t) err < postbufsize) {
+        size_t taken = 0, sent = 0;
+        bool half = false;
+        if (!(oflags & OPOST_)) {
+            taken = err;
+        } else {
+            const char *cbuf = buf;
+            for (; taken < bufsize; taken++) {
+                char out[2];
+                size_t n = tty_post_char(out, cbuf[taken], oflags, taken == 0 && cr_sent);
+                if (sent + n > (size_t) err) {
+                    // Room for a newline's carriage return and not for it.
+                    half = sent < (size_t) err;
+                    break;
+                }
+                sent += n;
+            }
+        }
+        if (half || (taken == 0 && cr_sent)) {
+            lock(&tty->lock, 0);
+            tty->cr_sent = true;
+            unlock(&tty->lock);
+        }
+        return taken > 0 ? (ssize_t) taken : blocking ? _EINTR : _EAGAIN;
+    }
     return bufsize;
 }
 
@@ -1185,18 +1259,6 @@ static int tty_poll(struct fd *fd) {
     }
     if (tty->driver == &pty_master && tty->packet_flags != 0)
         types |= POLL_PRI;
-    if (tty_trace_timed_raw_enabled(tty)) {
-        printk("INFO: top tty_poll pid=%d tty=%d:%d lflags=%#x vmin=%u vtime=%u bufsize=%zu hung=%d types=%#x\n",
-               current->pid,
-               tty->driver != NULL ? tty->driver->major : -1,
-               tty->num,
-               tty->termios.lflags,
-               tty->termios.cc[VMIN_],
-               tty->termios.cc[VTIME_],
-               tty->bufsize,
-               tty->hung_up,
-               types);
-    }
     unlock(&tty->lock);
     return types;
 }
@@ -1269,19 +1331,11 @@ static int tiocspgrp(struct tty *tty, pid_t_ pgid) {
     }
 
     // Every member of a process group shares its session, so one member
-    // settles it. Our own group's sid is already in hand and its lock is
-    // released, so don't retake it.
+    // settles it. pids_lock is what a sid changes under, so it is enough to
+    // read one with; the member's own lock goes before a terminal's.
     struct tgroup *tgroup;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
-        pid_t_ member_sid;
-        if (tgroup == current->group) {
-            member_sid = sid;
-        } else {
-            lock(&tgroup->lock, 0);
-            member_sid = tgroup->sid;
-            unlock(&tgroup->lock);
-        }
-        if (member_sid != tty->session)
+        if (tgroup->sid != tty->session)
             err = _EPERM;
         break;
     }
@@ -1298,9 +1352,34 @@ out:
     return err;
 }
 
-static int tiocsctty(struct tty *tty, int force) {
+// The slave, through either end, as Linux's real_tty has it.
+// Every process group of the terminal's session but `self` lets go of it, and
+// so does the terminal's count of them. Called with pids_lock, which keeps the
+// session as it is, and WITHOUT tty->lock: a process's lock goes before a
+// terminal's (a fork holds the one and waits for the other).
+static void tty_take_from_session(struct tty *tty, pid_t_ session, struct tgroup *self) {
+    struct pid *pid = pid_get_global(session);
+    if (pid == NULL)
+        return;
+    struct tgroup *tgroup;
+    list_for_each_entry(&pid->session, tgroup, session) {
+        if (tgroup == self)
+            continue;
+        lock(&tgroup->lock, 0);
+        if (tgroup->tty == tty) {
+            tgroup->tty = NULL;
+            lock(&tty->lock, 0);
+            tty->refcount--;
+            unlock(&tty->lock);
+        }
+        unlock(&tgroup->lock);
+    }
+}
+
+static int tiocsctty(struct tty *in_tty, int force) {
     int err = 0;
-    unlock(&tty->lock);
+    struct tty *tty = get_slave_side_tty(in_tty);
+    unlock(&in_tty->lock);
     complex_lockt(&pids_lock, 0);
     lock(&current->group->lock, 0);
     lock(&tty->lock, 0);
@@ -1319,16 +1398,10 @@ static int tiocsctty(struct tty *tty, int force) {
     if (tty->session) {
         if (force == 1 && current_capable(CAP_SYS_ADMIN_)) {
             // steal it
-            struct pid *pid = pid_get_global(tty->session);
-            struct tgroup *tgroup;
-            list_for_each_entry(&pid->session, tgroup, session) {
-                lock(&tgroup->lock, 0);
-                if (tgroup->tty == tty) {
-                    tgroup->tty = NULL;
-                    tty->refcount--;
-                }
-                unlock(&tgroup->lock);
-            }
+            pid_t_ session = tty->session;
+            unlock(&tty->lock);
+            tty_take_from_session(tty, session, current->group);
+            lock(&tty->lock, 0);
         } else {
             err = _EPERM;
             goto out;
@@ -1337,6 +1410,10 @@ static int tiocsctty(struct tty *tty, int force) {
 
     tty_set_controlling_locked(current->group, tty);
 out:
+    if (tty != in_tty) {
+        unlock(&tty->lock);
+        lock(&in_tty->lock, 0);
+    }
     unlock(&current->group->lock);
     unlock(&pids_lock);
     return err;
@@ -1380,28 +1457,15 @@ static int tiocnotty(struct tty *tty, struct tty_hangup_targets *hup) {
         hup->fg_group = tty->fg_group;
         hup->session = 0;
 
-        struct pid *pid = pid_get_global(tty->session);
-        if (pid != NULL) {
-            struct tgroup *tgroup;
-            list_for_each_entry(&pid->session, tgroup, session) {
-                // our own group->lock is already held
-                bool self = tgroup == current->group;
-                if (!self)
-                    lock(&tgroup->lock, 0);
-                if (tgroup->tty == tty) {
-                    tgroup->tty = NULL;
-                    tty->refcount--;
-                }
-                if (!self)
-                    unlock(&tgroup->lock);
-            }
-        }
+        pid_t_ session = tty->session;
+        unlock(&tty->lock);
+        tty_take_from_session(tty, session, current->group);
+        lock(&tty->lock, 0);
         tty->session = 0;
         tty->fg_group = 0;
     }
 
-    // The loop above covers us when we are the leader; a non-leader is not
-    // reached by it and drops its own reference here. Refcount is adjusted
+    // Our own reference, leader or not. Refcount is adjusted
     // directly rather than through tty_release() -- that wants ttys_lock,
     // and the caller's own descriptor is holding this terminal up regardless.
     if (current->group->tty == tty) {
@@ -1426,39 +1490,38 @@ out:
 static int tiocgsid(struct tty *tty, pid_t_ *out) {
     int err = 0;
     struct tty *slave = get_slave_side_tty(tty);
-    if (slave != tty)
-        lock(&slave->lock, 0);
+    unlock(&tty->lock);
+    bool refused = tty == slave && !tty_is_current(slave);
+    lock(&slave->lock, 0);
 
-    if (tty == slave && (!tty_is_current(slave) || slave->session == 0)) {
+    if (refused || (tty == slave && slave->session == 0)) {
         err = _ENOTTY;
-        goto out_unlock;
+    } else {
+        *out = current_pid_shown(slave->session);
+        STRACE("tty session = %d\n", slave->session);
     }
-    *out = current_pid_shown(slave->session);
-    STRACE("tty session = %d\n", slave->session);
 
-out_unlock:
-    if (slave != tty)
-        unlock(&slave->lock);
+    unlock(&slave->lock);
+    lock(&tty->lock, 0);
     return err;
 }
 
 static int tiocgpgrp(struct tty *tty, pid_t_ *fg_group) {
     int err = 0;
     struct tty *slave = get_slave_side_tty(tty);
-    if (slave != tty) {
-        lock(&slave->lock,0);
-    }
+    unlock(&tty->lock);
+    bool refused = tty == slave && !tty_is_current(slave);
+    lock(&slave->lock, 0);
 
-    if (tty == slave && (!tty_is_current(slave) || slave->fg_group == 0)) {
+    if (refused || (tty == slave && slave->fg_group == 0)) {
         err = _ENOTTY;
-        goto error_no_ctrl_tty;
+    } else {
+        *fg_group = current_pid_shown(slave->fg_group);
+        STRACE("tty group = %d\n", slave->fg_group);
     }
-    *fg_group = current_pid_shown(slave->fg_group);
-    STRACE("tty group = %d\n", slave->fg_group);
 
-error_no_ctrl_tty:
-    if (slave != tty)
-        unlock(&slave->lock);
+    unlock(&slave->lock);
+    lock(&tty->lock, 0);
     return err;
 }
 
@@ -1485,6 +1548,7 @@ static int tty_mode_ioctl(struct tty *in_tty, int cmd, void *arg) {
     struct tty *tty = in_tty;
     if (in_tty->driver == &pty_master) {
         tty = in_tty->pty.other;
+        unlock(&in_tty->lock);
         lock(&tty->lock, 0);
     }
 
@@ -1563,8 +1627,10 @@ static int tty_mode_ioctl(struct tty *in_tty, int cmd, void *arg) {
             break;
     }
 
-    if (in_tty->driver == &pty_master)
+    if (in_tty->driver == &pty_master) {
         unlock(&tty->lock);
+        lock(&in_tty->lock, 0);
+    }
     return err;
 }
 
@@ -1761,22 +1827,14 @@ void tty_set_winsize(struct tty *tty, struct winsize_ winsize) {
             tty->winsize.ypixel == winsize.ypixel)
         return;
     tty->winsize = winsize;
-    if (tty->fg_group == 0)
+    pid_t_ fg_group = tty->fg_group;
+    if (fg_group == 0)
         return;
-    if (trylock(&pids_lock) != 0)
-        return;
-    struct pid *pid = pid_get_global(tty->fg_group);
-    if (pid != NULL) {
-        struct tgroup *tgroup;
-        list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
-            // To the process, as Linux's kill_pgrp sends it: a thread that
-            // can take it is told, whether or not the leader has exited or
-            // blocks SIGWINCH.
-            if (tgroup->leader != NULL)
-                send_signal_to_process_pids_locked(tgroup->leader, SIGWINCH_, SIGINFO_NIL);
-        }
-    }
-    unlock(&pids_lock);
+    // Signals take pids_lock, which goes before a tty's. This used to try for
+    // it instead, and nobody heard of the new size when it was busy.
+    unlock(&tty->lock);
+    send_group_signal(fg_group, SIGWINCH_, SIGINFO_NIL);
+    lock(&tty->lock, 0);
 }
 
 struct tty_hangup_targets tty_hangup(struct tty *tty) {
@@ -1793,9 +1851,19 @@ struct tty_hangup_targets tty_hangup(struct tty *tty) {
         .fg_group = 0,
         .session = tty->session,
     };
+    tty_mark_hung_up(tty);
+    tty_wake_hung_up(tty);
+    // (Nobody hangs up a pty's slave while it has a master.)
+    return targets;
+}
+
+void tty_mark_hung_up(struct tty *tty) {
     tty->hung_up = true;
     // Everything open right now is hung up; anything opened after this is not.
     tty->hangup_gen++;
+}
+
+void tty_wake_hung_up(struct tty *tty) {
     tty_poll_wakeup(tty, POLL_READ | POLL_WRITE | POLL_ERR | POLL_HUP);
     // Wake blocking readers/writers, not just pollers: a thread asleep in
     // tty_read/tty_write's wait_for() must be notified or it will never observe
@@ -1807,12 +1875,6 @@ struct tty_hangup_targets tty_hangup(struct tty *tty) {
     // ...including a writer parked on flow control, which nothing else will
     // ever wake now: the ^Q that would have released it can no longer arrive.
     notify(&tty->flow_resumed);
-    if (tty->driver == &pty_slave && tty->pty.other != NULL) {
-        tty_poll_wakeup_unlocked(tty->pty.other, POLL_READ | POLL_HUP);
-        notify(&tty->pty.other->produced);
-        notify(&tty->pty.other->consumed);
-    }
-    return targets;
 }
 
 // A terminal going away is how a shell learns its session is over -- an ssh

@@ -339,7 +339,8 @@ struct exit_notes {
     struct exit_signal_note *signals;
     size_t nsignals, cap;
     // Tasks already out of the pid table, linked through ptrace_siblings,
-    // which task_unlink_locked has just emptied.
+    // which task_unlink_locked has just emptied. Each process's leader still
+    // has the reference to its terminal that task_leave_session gave up.
     struct list dead;
 };
 
@@ -397,6 +398,9 @@ static bool exit_notes_settle(struct exit_notes *notes, struct task *self) {
     struct task *dead, *tmp;
     list_for_each_entry_safe(&notes->dead, dead, tmp, ptrace_siblings) {
         list_remove(&dead->ptrace_siblings);
+        struct tty *tty = dead->dead_tty;
+        dead->dead_tty = NULL;
+        tty_put(tty);
         if (dead == self) {
             released_self = true;
             continue;
@@ -429,7 +433,7 @@ static struct siginfo_ exit_signal_info(struct task *task, dword_t status,
 // pid's lists. The struct itself goes on `notes`.
 static void release_process_locked(struct task *leader, struct exit_notes *notes) {
     lock(&leader->group->lock, 0);
-    task_leave_session(leader);
+    leader->dead_tty = task_leave_session(leader);
     list_remove(&leader->group->pgroup);
     // (A group whose leader was reaped before its last member: the number
     // was kept for the group, and now names nothing.)
@@ -742,7 +746,15 @@ static void pdeath_notes_send(struct pdeath_notes *pd, struct siginfo_ info) {
 // parent's SIGCHLD beside it, the target goes back to the caller, which sends
 // it once the lock is released. Linux sends no SIGCONT on this path (it passes
 // on_exit=1, which suppresses it), so neither do we.
-static void exit_hangup_session_tty(struct task *leader, struct tty_hangup_targets *hup) {
+// Nor is the terminal let go of, or whoever is waiting on it woken:
+// session_tty_let_go, at the same place.
+struct exit_session_tty {
+    struct tty *tty;
+    int refs;
+    bool hung_up;
+};
+static void exit_hangup_session_tty(struct task *leader, struct tty_hangup_targets *hup,
+        struct exit_session_tty *left) {
     struct tgroup *group = leader->group;
     lock(&group->lock, 0);
     struct tty *tty = group->tty;
@@ -766,7 +778,6 @@ static void exit_hangup_session_tty(struct task *leader, struct tty_hangup_targe
         unlock(&session_group->lock);
     }
 
-    lock(&ttys_lock, 0);
     lock(&tty->lock, 0);
     hup->fg_group = tty->fg_group;
     hup->session = 0;
@@ -779,12 +790,26 @@ static void exit_hangup_session_tty(struct task *leader, struct tty_hangup_targe
     tty->fg_group = 0;
     // Only a real terminal is hung up as a device. Doing it to a pty is what
     // made this dangerous enough to need the guard that bricked it.
-    if (tty->type != TTY_PSEUDO_MASTER_MAJOR && tty->type != TTY_PSEUDO_SLAVE_MAJOR)
-        (void) tty_hangup(tty);
+    // Its descriptors are dead from here, before anybody else can take it.
+    left->hung_up = tty->type != TTY_PSEUDO_MASTER_MAJOR && tty->type != TTY_PSEUDO_SLAVE_MAJOR;
+    if (left->hung_up)
+        tty_mark_hung_up(tty);
     unlock(&tty->lock);
-    while (tty_release_count-- > 0)
-        tty_release(tty);
-    unlock(&ttys_lock);
+    left->tty = tty;
+    left->refs = tty_release_count;
+}
+
+// Called without pids_lock, or any other.
+static void session_tty_let_go(struct exit_session_tty *left) {
+    if (left->tty == NULL)
+        return;
+    if (left->hung_up && left->refs > 0) {
+        lock(&left->tty->lock, 0);
+        tty_wake_hung_up(left->tty);
+        unlock(&left->tty->lock);
+    }
+    while (left->refs-- > 0)
+        tty_put(left->tty);
 }
 
 // Linux's forget_original_parent: every child of the exiting `task` goes to
@@ -1116,6 +1141,7 @@ noreturn void do_exit(struct task *task, int status) {
     // Filled in when this task's exit takes a controlling terminal away from
     // its session; the SIGHUP goes out below, once pids_lock is released.
     struct tty_hangup_targets tty_hup = { .fg_group = 0, .session = 0 };
+    struct exit_session_tty tty_left = { .tty = NULL };
     struct sighand *old_sighand = NULL;
     bool destroy_unlinked_task = false;
     // Everyone this exit has to tell, and every task it releases -- this one
@@ -1266,7 +1292,7 @@ noreturn void do_exit(struct task *task, int status) {
         // instead of turning on BSD accounting. Also collected here and sent
         // below, and for the same two reasons.
         taskstats_pending = netlink_taskstats_exit_collect(leader, &group_rusage, status);
-        exit_hangup_session_tty(leader, &tty_hup);
+        exit_hangup_session_tty(leader, &tty_hup, &tty_left);
         // With no exit_group to name one, a process's exit code is the code of
         // its last thread to exit -- Linux's synchronize_group_exit since 6.0.
         // A leader that left early with a code of its own used to be what wait
@@ -1375,6 +1401,7 @@ noreturn void do_exit(struct task *task, int status) {
         free(sigqueue);
     }
 
+    session_tty_let_go(&tty_left);
     if (tty_hup.fg_group != 0) {
         send_group_signal(tty_hup.fg_group, SIGHUP_, SIGINFO_NIL);
         if (tty_hup.exit_cont)

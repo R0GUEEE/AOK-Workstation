@@ -115,12 +115,15 @@ static bool realfs_guest_signal_pending(void) {
     // pipe, whatever its mask. The read restarts after the stop.
     if (checkpoint_freeze_pending() || task_trap_stop_pending(current))
         return true;
-    lock(&current->sighand->lock, 0);
-    sigset_t_ pending = (current->pending | task_group_pending(current)) &
+    // Not waited for (is_signal_pending, util/sync.c): the caller has a lock of
+    // the file's.
+    bool held = trylock(&current->sighand->lock) == 0;
+    sigset_t_ pending = (__atomic_load_n(&current->pending, __ATOMIC_ACQUIRE) | task_group_pending(current)) &
             ~task_wake_blocked(current);
     if (native_delivery_deferred())
         pending &= ~__atomic_load_n(&current->native_restart, __ATOMIC_ACQUIRE);
-    unlock(&current->sighand->lock);
+    if (held)
+        unlock(&current->sighand->lock);
     return !!pending;
 }
 

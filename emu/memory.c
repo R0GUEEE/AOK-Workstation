@@ -2269,19 +2269,15 @@ void *mem_ptr_may_fault(struct mem *mem, guest_addr_t addr, int type, bool *may_
             // Breaking a copy-on-write page is a minor fault, and after a fork
             // it is most of the process's fault count.
             task_count_minflt();
-            bool locked_general_lock = false;
-            // Some callers, including do_exit() via clear_tid, already hold
-            // general_lock. Re-locking it here self-deadlocks while trying to
-            // resolve the final COW write into user memory.
-            if (current != NULL && !pthread_equal(current->general_lock.owner, pthread_self())) {
-                lock(&current->general_lock, 0);  // prevent elf_exec from doing mm_release while we are in flight
-                locked_general_lock = true;
-            }
+            // current->general_lock was taken round this, against an exec that
+            // could not happen: only `current` replaces its own mm, and it is
+            // here. It cost a lock on every page a fork left to be copied, and
+            // it was a deadlock with whoever has that lock and wants one held
+            // here -- a signal frame is written under sighand->lock, and a
+            // debugger reads this memory under its target's general_lock.
             read_to_write_lock(&mem->lock);
             entry = mem_pt(mem, page);
             if (entry == NULL) {
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 return NULL;
             }
@@ -2289,14 +2285,10 @@ void *mem_ptr_may_fault(struct mem *mem, guest_addr_t addr, int type, bool *may_
             // mprotect, a fork, a sibling's break of this very page.
             way = mem_write_way(entry, type);
             if (way == MEM_WRITE_REFUSED) {
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 return NULL;
             }
             if (way == MEM_WRITE_IN_PLACE || way == MEM_WRITE_FORCED_IN_PLACE) {
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 goto done_write_fault;
             }
@@ -2318,15 +2310,11 @@ void *mem_ptr_may_fault(struct mem *mem, guest_addr_t addr, int type, bool *may_
             // an emulator bug.
             if (atomic_load_explicit(&entry->swap_state, memory_order_acquire) != PT_RESIDENT &&
                     swap_fault_page_locked(mem, page) < 0) {
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 return NULL;
             }
             entry = mem_pt(mem, page);
             if (entry == NULL) {
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 return NULL;
             }
@@ -2336,13 +2324,9 @@ void *mem_ptr_may_fault(struct mem *mem, guest_addr_t addr, int type, bool *may_
                 // The COW break did not happen, so there is no private page to
                 // hand back, and returning the still-shared one would let the
                 // guest's write land in the parent's (or a sibling's) memory.
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_to_read_lock(&mem->lock);
                 return NULL;
             }
-            if (locked_general_lock)
-                unlock(&current->general_lock);
             write_to_read_lock(&mem->lock);
             
         }
@@ -2464,11 +2448,6 @@ void *mem_ptr_fault(struct mem *mem, guest_addr_t addr, int type) {
             // Breaking a copy-on-write page is a minor fault, and after a fork
             // it is most of the process's fault count.
             task_count_minflt();
-            bool locked_general_lock = false;
-            if (current != NULL && !pthread_equal(current->general_lock.owner, pthread_self())) {
-                lock(&current->general_lock, 0);
-                locked_general_lock = true;
-            }
             // Same group break as mem_ptr's path above.
             int break_err = mem_break_cow_group(mem, page, way == MEM_WRITE_FORCED);
             if (break_err < 0) {
@@ -2478,14 +2457,10 @@ void *mem_ptr_fault(struct mem *mem, guest_addr_t addr, int type) {
                 // valid, its contents could not be had.
                 if (break_err == _EIO)
                     task_note_swap_io_fault();
-                if (locked_general_lock)
-                    unlock(&current->general_lock);
                 write_unlock(&mem->lock);
                 return NULL;
             }
             entry = mem_pt(mem, page);
-            if (locked_general_lock)
-                unlock(&current->general_lock);
         }
     }
 
