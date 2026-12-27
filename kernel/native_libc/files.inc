@@ -42,6 +42,7 @@ static const struct nlibc_flagmap nlibc_open_flags[] = {
     { O_APPEND,    0x400 },    { O_NONBLOCK,  0x800 },
     { O_DIRECTORY, 0x4000 },   { O_NOFOLLOW,  0x8000 },
     { O_CLOEXEC,   0x80000 },  { O_SYNC,      0x101000 },
+    { O_ASYNC,     0x2000 },
 };
 
 static dword_t nlibc_open_flags_to_guest(int flags) {

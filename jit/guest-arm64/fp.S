@@ -8,11 +8,9 @@
 // vector register, so `str q30` after the op stores the architecturally
 // correct full 128-bit result without explicit masking.
 //
-// Single (S) and double (D) precision are fully implemented; half (H) is
-// supported for FCVT precision-conversion only (the baseline storage/
-// interchange form, not FEAT_FP16 arithmetic). The fixed-point conversion
-// forms still reject at decode (gen_step_arm64) with the usual clean
-// INT_UNDEFINED.
+// Single (S) and double (D) precision are fully implemented; of half (H)
+// only FCVT, the baseline precision conversion, is here: its arithmetic
+// (FEAT_FP16) is in simd_half.S.
 //
 // FCSEL/FCCMP reuse the cond_* gadget family (dpextra.S): gen emits
 // [cond_<cc>][consumer], with the condition result handed over in w10.
@@ -150,7 +148,8 @@ fcmp_gadget fcmp_d, d30, d31, #0.0
 // csel consumer happens to parse its fields into other registers, which
 // is why the dpextra CSEL checks all passed. Parameter parsing in any
 // w10-consuming gadget must avoid x10.
-.gadget fcsel
+.macro fcsel_gadget name, reg
+.gadget \name
     ldr x8, [_ip]
     add _ip, _ip, #8
     and x9, x8, #0x1f
@@ -159,11 +158,13 @@ fcmp_gadget fcmp_d, d30, d31, #0.0
     cbnz w10, 1f
     mov x13, x11              // condition false: take rm
 1:  vslot x12, x13
-    ldr q30, [x12]            // whole slot: FCSEL Sd only zeroes upper, and
-                              // the source slot's upper bits are already zero
+    ldr \reg, [x12]           // not the whole slot: the rest of Vd becomes zero
     vslot x12, x9
     str q30, [x12]
     gret
+.endm
+fcsel_gadget fcsel_s, s30
+fcsel_gadget fcsel_d, d30
 
 // ---- FCCMP (consumer): cond true -> flags from the compare, else nzcv ----
 // Code stream: [cond gadget][gadget][rn | rm<<8 | is_d<<16 | nzcv<<17 | e<<21]
@@ -297,8 +298,8 @@ fcvti_gadget fcvtau_dx, fcvtau, x16, d30
 // gadget applies the register-form conversion plus one fmul. Bit-exact
 // vs the architected single-step operation: scaling by a power of two
 // only shifts the exponent, never the significand, so the rounding
-// decision is identical — and an fmul overflow to infinity saturates
-// FCVTZ* exactly like the direct out-of-range result (NaN -> 0 likewise).
+// decision is identical. A number for FCVTZ* that the scaling could take to
+// infinity is brought down first (fixed_limit): it saturates all the same.
 // The scalar fmul zeroes the upper vector lanes just like the convert,
 // matching the architected Vd write.
 // Code stream: [gadget][rd | rn<<8][scale constant bits]
@@ -333,7 +334,7 @@ cvtf_fix_gadget ucvtf_fix_xs, ucvtf, s30, x16, s31, w11
 cvtf_fix_gadget ucvtf_fix_wd, ucvtf, d30, w16, d31, x11
 cvtf_fix_gadget ucvtf_fix_xd, ucvtf, d30, x16, d31, x11
 
-.macro fcvti_fix_gadget name, op, gpreg, fpreg, sclreg, sclgpr
+.macro fcvti_fix_gadget name, op, gpreg, fpreg, sclreg, sclgpr, bits, limit
 .gadget \name
     ldr x8, [_ip]
     ldr x11, [_ip, #8]
@@ -342,6 +343,7 @@ cvtf_fix_gadget ucvtf_fix_xd, ucvtf, d30, x16, d31, x11
     ubfx x10, x8, #8, #5
     vslot x12, x10
     ldr q30, [x12]
+    fixed_limit \bits, \fpreg, \limit
     fmov \sclreg, \sclgpr
     fmul \fpreg, \fpreg, \sclreg
     \op \gpreg, \fpreg
@@ -353,14 +355,14 @@ cvtf_fix_gadget ucvtf_fix_xd, ucvtf, d30, x16, d31, x11
 1:  gret
 .endm
 
-fcvti_fix_gadget fcvtzs_fix_sw, fcvtzs, w16, s30, s31, w11
-fcvti_fix_gadget fcvtzs_fix_sx, fcvtzs, x16, s30, s31, w11
-fcvti_fix_gadget fcvtzs_fix_dw, fcvtzs, w16, d30, d31, x11
-fcvti_fix_gadget fcvtzs_fix_dx, fcvtzs, x16, d30, d31, x11
-fcvti_fix_gadget fcvtzu_fix_sw, fcvtzu, w16, s30, s31, w11
-fcvti_fix_gadget fcvtzu_fix_sx, fcvtzu, x16, s30, s31, w11
-fcvti_fix_gadget fcvtzu_fix_dw, fcvtzu, w16, d30, d31, x11
-fcvti_fix_gadget fcvtzu_fix_dx, fcvtzu, x16, d30, d31, x11
+fcvti_fix_gadget fcvtzs_fix_sw, fcvtzs, w16, s30, s31, w11, 32, s28
+fcvti_fix_gadget fcvtzs_fix_sx, fcvtzs, x16, s30, s31, w11, 32, s28
+fcvti_fix_gadget fcvtzs_fix_dw, fcvtzs, w16, d30, d31, x11, 64, d28
+fcvti_fix_gadget fcvtzs_fix_dx, fcvtzs, x16, d30, d31, x11, 64, d28
+fcvti_fix_gadget fcvtzu_fix_sw, fcvtzu, w16, s30, s31, w11, 32, s28
+fcvti_fix_gadget fcvtzu_fix_sx, fcvtzu, x16, s30, s31, w11, 32, s28
+fcvti_fix_gadget fcvtzu_fix_dw, fcvtzu, w16, d30, d31, x11, 64, d28
+fcvti_fix_gadget fcvtzu_fix_dx, fcvtzu, x16, d30, d31, x11, 64, d28
 
 // ---- FP 3-source: FMADD/FMSUB/FNMADD/FNMSUB ------------------------------
 // Code stream: [gadget][rd | rn<<8 | rm<<16 | ra<<24]

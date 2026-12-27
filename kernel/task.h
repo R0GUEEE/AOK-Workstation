@@ -1441,6 +1441,15 @@ void task_bank_cpu_time(struct task *task);
 // between calls. Returns 0 and a malloc'd
 // get_cpu_count()-sized array, or _ENOMEM.
 int get_emulated_per_cpu_usage(struct cpu_usage **cpus_usage);
+// What both of those say has been used, in ns, for a session that is saved, and
+// for it to go on from there when it is restored; all zeroes for a new machine.
+#define GUEST_CPU_SLOTS_MAX 64
+struct guest_cpu_usage_saved {
+    uint64_t user, system;
+    uint64_t slot_user[GUEST_CPU_SLOTS_MAX], slot_system[GUEST_CPU_SLOTS_MAX];
+};
+void guest_cpu_usage_save(struct guest_cpu_usage_saved *out);
+void guest_cpu_usage_resume(const struct guest_cpu_usage_saved *saved);
 
 #define MAX_PID (1 << 15) // oughta be enough
 
@@ -1536,6 +1545,7 @@ noreturn void reboot_pid_ns(struct pid_namespace *ns);
 #define CAP_SETFCAP_     31
 #define CAP_MAC_OVERRIDE_ 32
 #define CAP_SYSLOG_      34
+#define CAP_CHECKPOINT_RESTORE_ 40
 #define CAP_WAKE_ALARM_  35
 
 // The equivalent of Linux's capable(): true if the caller holds `cap` in its

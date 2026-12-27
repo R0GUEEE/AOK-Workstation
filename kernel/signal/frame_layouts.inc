@@ -9,6 +9,10 @@ struct amd64_siginfo_ {
     int_t __pad0;
     union {
         struct {
+            sqword_t band;
+            int_t fd;
+        } poll;
+        struct {
             pid_t_ pid;
             uid_t_ uid;
         } kill;

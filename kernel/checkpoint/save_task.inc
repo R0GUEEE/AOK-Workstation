@@ -634,6 +634,13 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
             .id = s->id,
             .landlock = (s->fd->landlock_no_truncate ? CKPT_LANDLOCK_NO_TRUNCATE : 0) |
                 (s->fd->landlock_no_ioctl ? CKPT_LANDLOCK_NO_IOCTL : 0),
+            .owner = s->fd->owner,
+            .owner_uid = s->fd->async.owner_uid,
+            .owner_euid = s->fd->async.owner_euid,
+            .async_fd = s->fd->async.fd,
+            .async_sig = (uint32_t) s->fd->async.sig,
+            .async_flags = (s->fd->async.on ? CKPT_ASYNC_ON : 0) |
+                (s->fd->async.owner_tid ? CKPT_ASYNC_TID : 0),
             .pipe_inode = s->kind == CKPT_FD_PIPE ? s->fd->stat.inode :
                           s->kind == CKPT_FD_DELETED ? s->backing : 0,
             .pipe_write_end = s->kind == CKPT_FD_PIPE &&
@@ -1069,6 +1076,8 @@ static int ckpt_save_locked(const char *host_path, unsigned flags) {
     // restore counts as time spent stopped is measured from here.
     struct guest_clock_reading clocks;
     guest_clock_read(&clocks);
+    struct guest_cpu_usage_saved cpu_usage;
+    guest_cpu_usage_save(&cpu_usage);
 
     // A mount another was mounted over is not in an image either: a restore
     // makes the mounts it knows of in an order of its own, and the one
@@ -1237,6 +1246,7 @@ static int ckpt_save_locked(const char *host_path, unsigned flags) {
         .clock_raw_ns = clocks.raw_ns,
         .clock_realtime_ns = clocks.realtime_ns,
         .clock_boot_time = clocks.boot_time,
+        .cpu_usage = cpu_usage,
     };
     memcpy(h.magic, CKPT_MAGIC, sizeof(h.magic));
     // The UTS namespace. init's, which is the one every AOK task is in unless

@@ -105,6 +105,7 @@ void mnt_ns_release(struct mnt_namespace *ns) {
             break;
         }
     }
+    fanotify_mntns_gone_locked(ns);
     // Deepest first, which is the list's order; and from the top each time,
     // since taking one mount out can take others with it.
     bool again = true;

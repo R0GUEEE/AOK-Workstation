@@ -145,6 +145,33 @@ static struct mount **mnt_ns_listed_locked(const struct mnt_namespace *ns, size_
     return listed;
 }
 
+struct mount_placed *mnt_ns_placed_locked(const struct mnt_namespace *ns, size_t *count) {
+    size_t n;
+    struct mount **listed = mnt_ns_listed_locked(ns, &n);
+    struct mount_placed *placed = malloc((n + 1) * sizeof(*placed));
+    for (size_t i = 0; listed != NULL && placed != NULL && i < n; i++) {
+        const char *point = mount_listed_point(listed[i]);
+        int parent = proc_mountinfo_parent_id(listed[i]);
+        // The parent's point is the start of it, but for a root's.
+        size_t on = 0;
+        for (size_t j = 0; j < n; j++) {
+            if (mount_id(listed[j]) == parent)
+                on = strlen(mount_listed_point(listed[j]));
+        }
+        uint64_t hash = 0xcbf29ce484222325u ^ (unsigned) parent;
+        for (const char *c = strlen(point) >= on ? point + on : point; *c != '\0'; c++)
+            hash = (hash ^ (unsigned char) *c) * 0x100000001b3u;
+        placed[i] = (struct mount_placed) {.id = mount_id(listed[i]), .place = hash};
+    }
+    if (listed == NULL) {
+        free(placed);
+        placed = NULL;
+    }
+    free(listed);
+    *count = n;
+    return placed;
+}
+
 static struct mount *mount_by_unique_id(struct mount **listed, size_t n, qword_t id) {
     for (size_t i = 0; i < n; i++)
         if (MOUNT_ID_UNIQUE_BASE + (qword_t) mount_id(listed[i]) == id)

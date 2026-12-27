@@ -249,6 +249,7 @@ vshrn_family vsqrshrun, srshl, sqxtun
     dup v29.4s, w9
     cbz x13, 1f
 .if \mul_first
+    fixed_limit 32, v30.4s, v28.4s
     fmul v30.4s, v30.4s, v29.4s
     \cvtop v30.4s, v30.4s
 .else
@@ -258,6 +259,7 @@ vshrn_family vsqrshrun, srshl, sqxtun
     b \name\()_st
 1:
 .if \mul_first
+    fixed_limit 32, v30.2s, v28.2s
     fmul v30.2s, v30.2s, v29.2s
     \cvtop v30.2s, v30.2s
 .else
@@ -268,6 +270,7 @@ vshrn_family vsqrshrun, srshl, sqxtun
 \name\()_d:
     dup v29.2d, x9
 .if \mul_first
+    fixed_limit 64, v30.2d, v28.2d
     fmul v30.2d, v30.2d, v29.2d
     \cvtop v30.2d, v30.2d
 .else
@@ -312,6 +315,7 @@ vcvt_fixed vfcvtzu_fix, fcvtzu, 1
     ldr s30, [x14]
     fmov s29, w9
 .if \mul_first
+    fixed_limit 32, s30, s28
     fmul s30, s30, s29
     \cvtop s30, s30
 .else
@@ -323,6 +327,7 @@ vcvt_fixed vfcvtzu_fix, fcvtzu, 1
     ldr d30, [x14]
     fmov d29, x9
 .if \mul_first
+    fixed_limit 64, d30, d28
     fmul d30, d30, d29
     \cvtop d30, d30
 .else

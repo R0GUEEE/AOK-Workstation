@@ -1397,6 +1397,15 @@ static struct maps_head *maps_head_new(struct maps_heads *heads, struct proc_dat
     return head;
 }
 
+// The guest's file a region is of, NULL for memory that has another name or none.
+static struct fd *maps_region_file(const struct pt_entry *start_pt) {
+    const struct data *data = start_pt->data;
+    if ((start_pt->flags & P_GROWSDOWN) || data->name != NULL || data->shared_key != 0 ||
+            (start_pt->flags & (P_ANONYMOUS | P_SHARED)) == (P_ANONYMOUS | P_SHARED))
+        return NULL;
+    return data->fd;
+}
+
 static void maps_head_region(struct maps_heads *heads, struct proc_data *buf,
                              page_t start, page_t end, const struct pt_entry *start_pt) {
     struct maps_head *head = maps_head_new(heads, buf, start, end, start_pt->flags);
@@ -1420,8 +1429,10 @@ static void maps_head_region(struct maps_heads *heads, struct proc_data *buf,
         // is several struct datas under one region.
         strcpy(head->name, "/dev/zero (deleted)");
         head->dev = dev_make(0, FAKE_DEV_MINOR_MEMFD);
-    } else if (data->fd != NULL) {
-        head->fd = fd_retain(data->fd);
+    } else {
+        head->fd = maps_region_file(start_pt);
+        if (head->fd != NULL)
+            fd_retain(head->fd);
     }
 }
 
@@ -1496,6 +1507,53 @@ static void maps_heads_write(struct maps_heads *heads, struct proc_data *buf, si
     free(heads->heads);
 }
 
+// The next region at or after *page, whose first page is at `start` and which
+// *page is left at the end of; false when there are no more. Called with the
+// address space's lock held.
+static bool maps_next_region(struct mem *mem, page_t *at, page_t *start_out) {
+    page_t page = *at;
+    while (page < mem->page_limit && mem_pt(mem, page) == NULL) {
+        mem_next_page(mem, &page);
+    }
+    if (page >= mem->page_limit)
+        return false;
+    page_t start = page;
+    struct pt_entry *start_pt = mem_pt(mem, start);
+
+    // find the end of said region
+    while (page < mem->page_limit) {
+        struct pt_entry *pt = mem_pt(mem, page);
+        if (pt == NULL || !maps_region_continues(mem, start, page, start_pt, pt))
+            break;
+        page_t prev = page;
+        mem_next_page(mem, &page);
+        // mem_next_page is a SPARSE walk: from the last page of a leaf it
+        // jumps over every unallocated leaf that follows, landing on the
+        // next mapped page or on page_limit. That is what the hole-skipping
+        // loop above wants and the exact opposite of what this one does --
+        // the jump clears the pt == NULL test above, the both-anonymous
+        // test passes, and the skipped hole disappears into the middle of a
+        // region that claims to cover it.
+        //
+        // A native shell with one mapped megabyte at the top of its address
+        // space reported a single 33 MB anonymous region ending at the
+        // address ceiling: 256 live pages and 8192 holes, printed as one
+        // extent. VmSize, which counts page-table entries rather than
+        // walking regions, said 1024 kB alongside it. Parsers of this file
+        // size themselves from these extents.
+        //
+        // Rewind to the page after the last mapped one: that is where the
+        // region really ends, and where the outer loop should resume.
+        if (page != prev + 1) {
+            page = prev + 1;
+            break;
+        }
+    }
+    *start_out = start;
+    *at = page;
+    return true;
+}
+
 static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, struct proc_data *buf);
 
 void proc_maps_dump(struct task *task, struct proc_data *buf) {
@@ -1519,49 +1577,10 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
     const size_t from = buf->size;
 
     page_t page = 0;
-    while (page < mem->page_limit) {
-        // find a region
-        while (page < mem->page_limit && mem_pt(mem, page) == NULL) {
-            mem_next_page(mem, &page);
-        }
-        if (page >= mem->page_limit)
-            break;
-        page_t start = page;
-        struct pt_entry *start_pt = mem_pt(mem, start);
-
-        // find the end of said region
-        while (page < mem->page_limit) {
-            struct pt_entry *pt = mem_pt(mem, page);
-            if (pt == NULL || !maps_region_continues(mem, start, page, start_pt, pt))
-                break;
-            page_t prev = page;
-            mem_next_page(mem, &page);
-            // mem_next_page is a SPARSE walk: from the last page of a leaf it
-            // jumps over every unallocated leaf that follows, landing on the
-            // next mapped page or on page_limit. That is what the hole-skipping
-            // loop above wants and the exact opposite of what this one does --
-            // the jump clears the pt == NULL test above, the both-anonymous
-            // test passes, and the skipped hole disappears into the middle of a
-            // region that claims to cover it.
-            //
-            // A native shell with one mapped megabyte at the top of its address
-            // space reported a single 33 MB anonymous region ending at the
-            // address ceiling: 256 live pages and 8192 holes, printed as one
-            // extent. VmSize, which counts page-table entries rather than
-            // walking regions, said 1024 kB alongside it. Parsers of this file
-            // size themselves from these extents.
-            //
-            // Rewind to the page after the last mapped one: that is where the
-            // region really ends, and where the outer loop should resume.
-            if (page != prev + 1) {
-                page = prev + 1;
-                break;
-            }
-        }
-        page_t end = page;
-
+    page_t start;
+    while (maps_next_region(mem, &page, &start)) {
         emit_pending_maps(&heads, buf, pending, pending_n, &pending_i, start);
-        maps_head_region(&heads, buf, start, end, start_pt);
+        maps_head_region(&heads, buf, start, page, mem_pt(mem, start));
     }
     emit_pending_maps(&heads, buf, pending, pending_n, &pending_i, mem->page_limit);
     mem_read_unlock_quiesce_aware(mem);
@@ -1994,6 +2013,75 @@ static ssize_t proc_pid_mem_pwrite(struct proc_entry *entry, struct proc_data *b
 }
 
 
+// /proc/<pid>/map_files: a link for each mapping of a file, named by the
+// addresses it is at. (Memory that is shared with no file of the guest's is one
+// of the kernel's own on Linux and has a link too; here it has none.)
+static struct proc_dir_entry proc_pid_map_file;
+
+// *file is the first one mapped at or after *page, retained; *page is left at
+// its end. False when there is none.
+static bool proc_next_map_file(struct proc_entry *entry, struct task *task, page_t *page, page_t *start,
+                               struct fd **file) {
+    bool stale;
+    struct mm *mm = proc_entry_mm_retain(entry, task, &stale);
+    if (mm == NULL)
+        return false;
+    *file = NULL;
+    mem_read_lock_quiesce_aware(&mm->mem);
+    while (*file == NULL && maps_next_region(&mm->mem, page, start)) {
+        *file = maps_region_file(mem_pt(&mm->mem, *start));
+        if (*file != NULL)
+            fd_retain(*file);
+    }
+    mem_read_unlock_quiesce_aware(&mm->mem);
+    mm_release(mm);
+    return *file != NULL;
+}
+
+static struct fd *proc_entry_map_file(struct proc_entry *entry, struct task *task, uint64_t start, uint64_t end) {
+    page_t page = (page_t) start, found;
+    struct fd *file;
+    if (page != start || !proc_next_map_file(entry, task, &page, &found, &file))
+        return NULL;
+    if (found == start && page == end)
+        return file;
+    fd_close(file);
+    return NULL;
+}
+
+struct fd *proc_map_file_retain(struct task *task, uint64_t start, uint64_t end) {
+    return proc_entry_map_file(NULL, task, start, end);
+}
+
+static bool proc_pid_map_files_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return false;
+    page_t page = (page_t) *index, start;
+    struct fd *file;
+    bool found = proc_next_map_file(entry, task, &page, &start, &file);
+    proc_put_task(task);
+    if (!found)
+        return false;
+    *index = page;
+    // The link's bits say what the file was opened for, as in fd.
+    int flags = fd_getflags(file);
+    fd_close(file);
+    int accmode = flags >= 0 ? flags & O_ACCMODE_ : O_RDWR_;
+    *next_entry = (struct proc_entry) {&proc_pid_map_file, .pid = entry->pid, .map_start = start, .map_end = page,
+        .map_mode = accmode == O_RDONLY_ ? 0400 : accmode == O_WRONLY_ ? 0200 : 0600};
+    return true;
+}
+
+static void proc_pid_map_file_getname(struct proc_entry *entry, char *buf) {
+    snprintf(buf, 64, "%llx-%llx", (unsigned long long) entry->map_start << PAGE_BITS,
+            (unsigned long long) entry->map_end << PAGE_BITS);
+}
+
+static mode_t_ proc_pid_map_file_getmode(struct proc_entry *entry) {
+    return (mode_t_) entry->map_mode;
+}
+
 static struct proc_dir_entry proc_pid_fd;
 static struct proc_dir_entry proc_pid_fdinfo_entry;
 
@@ -2083,6 +2171,23 @@ static int proc_pid_link_path(struct proc_entry *entry, struct fd *fd, char *buf
     if (err >= 0 && mark_len > 10 && strcmp(mark + mark_len - 10, " (deleted)") == 0 &&
             (len < 10 || strcmp(buf + len - 10, " (deleted)") != 0) && len + 10 <= MAX_PATH)
         strcat(buf, " (deleted)");
+    return err;
+}
+
+static int proc_pid_map_file_readlink(struct proc_entry *entry, char *buf) {
+    // Reading the link needs no more than its directory does; following it does
+    // (Linux's proc_map_files_get_link). procfd_resolve asks for an open.
+    if (!entry->shown && !current_may_follow_map_files())
+        return _EPERM;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ENOENT;
+    struct fd *file = proc_entry_map_file(entry, task, entry->map_start, entry->map_end);
+    proc_put_task(task);
+    if (file == NULL)
+        return _ENOENT;
+    int err = proc_pid_link_path(entry, file, buf);
+    fd_close(file);
     return err;
 }
 
@@ -2199,8 +2304,9 @@ static bool proc_pid_task_dir_readdir(struct proc_entry *entry, unsigned long *i
     while (*index < proc_pid_children.count) {
         struct proc_dir_entry *candidate = &proc_pid_children.entries[*index];
         (*index)++;
-        // (The other two are the whole process's, and Linux has them only there.)
+        // (The others are the whole process's, and Linux has them only there.)
         if (strcmp(candidate->name, "task") == 0 || strcmp(candidate->name, "mountstats") == 0 ||
+                strcmp(candidate->name, "map_files") == 0 ||
                 strcmp(candidate->name, "timerslack_ns") == 0)
             continue;
         *next_entry = (struct proc_entry) {candidate, .pid = entry->pid};
@@ -2803,6 +2909,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"gid_map", S_IFREG | 0644, .show = proc_pid_gid_map_show, .update = proc_pid_gid_map_update},
     {"io", S_IFREG | 0400, .show = proc_pid_io_show, .ptrace_read = true},
     {"limits", .show = proc_pid_limits_show},
+    {"map_files", S_IFDIR | 0500, .readdir = proc_pid_map_files_readdir, .ptrace_read = true},
     {"maps", .show = proc_pid_maps_show, .ptrace_read = true},
     // 0600 like Linux, not the 0444 default: the mode is the first gate, and
     // the credential check in the handlers is the second.
@@ -2869,6 +2976,9 @@ static mode_t_ proc_pid_fd_getmode(struct proc_entry *entry) {
 static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK, .getmode = proc_pid_fd_getmode,
     .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink};
 
+static struct proc_dir_entry proc_pid_map_file = {NULL, S_IFLNK, .getmode = proc_pid_map_file_getmode,
+    .getname = proc_pid_map_file_getname, .readlink = proc_pid_map_file_readlink};
+
 static struct proc_dir_entry proc_pid_fdinfo_entry = {NULL, S_IFREG,
     .getname = proc_pid_fd_getname, .show = proc_pid_fdinfo_show};
 
@@ -2893,6 +3003,8 @@ void proc_pid_init(void) {
     fd_dir = proc_children_find(&proc_pid_children, "fd");
     if (fd_dir != NULL)
         proc_pid_fd.parent = fd_dir;
+
+    proc_pid_map_file.parent = proc_children_find(&proc_pid_children, "map_files");
 
     fdinfo_dir = proc_children_find(&proc_pid_children, "fdinfo");
     if (fdinfo_dir != NULL)

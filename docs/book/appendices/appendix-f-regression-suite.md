@@ -51,6 +51,7 @@ does not say what it is for.
 | `arm64/ret_retcache.c` | yes | ret_retcache.c -- the arm64 JIT's br/blr/ret target cache. The aarch64 twin of tests/manual/riscv64/jalr_retcache.c; read that one's header for... |
 | `arm64/simd_elem_moves.c` | yes | SIMD element moves on the arm64 JIT: UMOV, INS (from a GPR and element to element), DUP by element (vector and scalar), the FMOV general<->FP... |
 | `arm64/simd_ext.c` | yes | arm64 instructions from after v8.0 (jit/guest-arm64/simd_ext.S): the dot and matrix products, SQRDMLAH and SQRDMLSH, complex numbers, FRINT32 and... |
+| `arm64/simd_half.c` | yes | arm64 half-precision arithmetic (jit/guest-arm64/simd_half.S), scalar and vector: FEAT_FP16, which AT_HWCAP calls fphp and asimdhp. AOK had... |
 | `arm64/simd_three_same.c` | yes | AdvSIMD three-same on the arm64 JIT: every op and arrangement that has a specialised gadget (jit/guest-arm64/simd_spec3.S), integer, FP and... |
 | `arm64/smc_stale_block.c` | yes | smc_stale_block.c — stale JIT translation surviving code invalidation. |
 | `arm64/stitch_run.c` | yes | Stitched gadgets on the arm64 JIT (jit/guest-arm64/stitch.inc, stitch.h; the "stitch" bit of /proc/ish/arm64_jit_fuse;... |
@@ -163,6 +164,7 @@ does not say what it is for.
 | `fallocate_modes.c` | yes | What fallocate's mode argument means. |
 | `fanotify_calls.c` | yes | fanotify's own two calls and its descriptor: what is refused and with which error, marks added to and taken from, what is ignored, questions asked... |
 | `fanotify_events.c` | yes | What is told of each thing that can be done to a file, by fanotify in each of its ways of telling and by inotify: every operation below is done... |
+| `fanotify_mounts.c` | yes | fanotify's mount events (FAN_REPORT_MNT with FAN_MARK_MNTNS): a listener is told of each mount that is attached to a mount namespace, detached... |
 | `fault_report_policy.c` | yes | The kernel log reports a guest fault only when the fault kills its program. |
 | `fcntl_getfl_flags.c` | yes | fcntl(F_GETFL) reports the status flags Linux reports. |
 | `fcntl_lock.c` | yes | fcntl POSIX-lock (F_SETLK/F_SETLKW/F_GETLK) marshalling + release test. |
@@ -389,6 +391,7 @@ does not say what it is for.
 | `proc_link_deleted.c` | yes | " (deleted)" in what /proc shows for a file whose name no longer reaches it, and getcwd in a directory that has been removed. |
 | `proc_listing.c` | yes | What a process listing reads of /proc that AOK had otherwise, found by comparing two ps on one /proc: the foreground group of a process with no... |
 | `proc_loadavg_rises.c` | yes | proc_loadavg_rises -- a busy task lifts the load average, and the average does not depend on anyone reading it. |
+| `proc_map_files.c` | yes | /proc/PID/map_files: a link for each mapped file, who may read it and who may follow it. |
 | `proc_maps_objects.c` | yes | What /proc/<pid>/maps and smaps say each mapping is of. Linux gives the device and inode number of the file, which is how a reader (lsof, a... |
 | `proc_net_socket_ids.c` | yes | /proc/net/{tcp,tcp6,udp,udp6,unix} and NETLINK_SOCK_DIAG (what ss reads) must describe a socket by the numbers the rest of the system uses for it. |
 | `proc_pid_exit_race.c` | yes | Readers of /proc/<pid>/* must not deadlock against the process exiting. |
@@ -489,6 +492,7 @@ does not say what it is for.
 | `signal_conventions.c` | yes | Signal and wait behaviours that reported the wrong thing, or nothing. |
 | `signal_core.c` | yes | Core signal delivery: kill to self with its siginfo, sigpending and sigtimedwait, signalfd, sigsuspend resuming, and tgkill reaching the thread it... |
 | `signal_dequeue_order.c` | yes | signal_dequeue_order.c -- which pending signal is taken first, and where a signal sent to a process waits. |
+| `signal_driven_io.c` | yes | O_ASYNC, F_SETOWN and F_SETSIG: which signal each kind of file sends, when, to whom, and what it says. |
 | `signal_forced_trap.c` | yes | signal_forced_trap: synchronous fault signals that arrive blocked (or ignored) must force-default and KILL, exactly like Linux's... |
 | `signal_group_blocked_eintr.c` | yes | A process-directed signal must not interrupt a thread that blocks it. |
 | `signal_handler_mask.c` | yes | signal_handler_mask.c -- a handler's mask is in force for the rest of the delivery pass that started it. |

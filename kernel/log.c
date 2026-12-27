@@ -571,9 +571,7 @@ void ish_vprintk(const char *msg, va_list args) {
     }
 
     unlock(&log_lock);
-    // Only once log_lock is clear: waking a poller reaches into the poll
-    // machinery, which logs on its own error paths, and doing that under the
-    // log lock would deadlock the first time it did.
+    // (Its lock is a leaf, and the thread that has it logs nothing under it.)
     if (logged)
         kmsg_notify_readers();
     memmove(buf, b, strlen(b) + 1);

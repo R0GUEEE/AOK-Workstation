@@ -137,10 +137,11 @@ runs_here() {
 
 # Every file the manifest names must be here, or the run would stop at its
 # first compile with no test run; say which one instead. all_tests is the run
-# order, test_paths maps a name to its source, and needs_root_tests is checked
-# with *" $name "* so it carries a space at each end.
+# order, test_path_NAME is a name's source, and needs_root_tests is checked
+# with *" $name "* so it carries a space at each end. (The sources were one
+# string, and finding a name in it cost dash 4 s on an amd64 root: over half an
+# hour of a run whose tests were all built already.)
 all_tests=
-test_paths=" "
 needs_root_tests=" "
 while read -r file words; do
     case "$file" in
@@ -166,7 +167,13 @@ while read -r file words; do
     name=${file##*/}
     name=${name%.c}
     all_tests="$all_tests $name"
-    test_paths="$test_paths$name=$file "
+    case "$name" in
+        *[!A-Za-z0-9_]*)
+            echo "a test's name may have only letters, digits and _: $file" >&2
+            exit 1
+            ;;
+    esac
+    eval "test_path_$name=\$file"
     if [ "$root" -eq 1 ]; then
         needs_root_tests="$needs_root_tests$name "
     fi
@@ -373,13 +380,11 @@ fi
 
 src_for() {
     # A run test's source is the path its manifest line gives.
-    case "$test_paths" in
-        *" $1="*)
-            _path=${test_paths#*" $1="}
-            echo "$src_dir/${_path%% *}"
-            return
-            ;;
-    esac
+    eval "_path=\${test_path_$1-}"
+    if [ -n "$_path" ]; then
+        echo "$src_dir/$_path"
+        return
+    fi
     # Anything else (the vfork_exec_stale_jit peer) is looked for at the top
     # level, then in each arch subdirectory.
     for candidate in "$src_dir/$1.c" "$src_dir/x86/$1.c" "$src_dir/arm64/$1.c" "$src_dir/riscv64/$1.c"; do

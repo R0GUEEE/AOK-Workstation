@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 struct fs_info;
 struct user_namespace;
@@ -75,6 +76,17 @@ int mnt_ns_move_fs(struct fs_info *fs, struct mnt_namespace *from, struct mnt_na
 // pivot_root(2) for the calling task: `new_root` and `put_old` are normalized
 // real-root paths (path_normalize's output).
 int mnt_ns_pivot_root(const char *new_root, const char *put_old);
+
+// What is mounted in `ns`, covered mounts included, in order of ID. `place` is
+// another number when a mount is somewhere else in its tree: on another mount, or
+// at another place on the same one. What is mounted on a mount that is moved goes
+// with it and is where it was. The caller holds mounts_lock and frees the array;
+// NULL when out of memory.
+struct mount_placed {
+    int id;
+    uint64_t place;
+};
+struct mount_placed *mnt_ns_placed_locked(const struct mnt_namespace *ns, size_t *count);
 
 // Is `point` (a normalized real-root path) inside `ns`'s tree?
 bool mnt_ns_has_point(const struct mnt_namespace *ns, const char *point);

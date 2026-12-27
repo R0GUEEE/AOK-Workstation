@@ -44,6 +44,9 @@ struct poll {
     // this poll's lock; cleared by epoll_close before poll_destroy.
     struct fd *owner_fd;
 
+    // A kernel thread's poll, which reports events alone (poll_take_events).
+    bool events_only;
+
     lock_t lock;
 };
 
@@ -74,6 +77,8 @@ struct poll_fd {
     // (poll_note_host_event_locked). The scan adds them to what it finds and
     // clears them once they are reported.
     int host_events;
+    // What poll_wakeup said since the last look, kept in an events_only poll.
+    int woken;
     // The host watch is edge-triggered, every registration of the file here
     // being EPOLLET: an event is said once. Kept by poll_sync_host_locked.
     bool host_once;
@@ -142,6 +147,8 @@ struct poll_event {
     int types;
 };
 struct poll *poll_create(void);
+// A kernel thread's: see poll_take_events.
+struct poll *poll_create_events_only(void);
 // guest_fd: the guest fd number identifying this registration (see
 // poll_fd.guest_fd), or -1 to register per open file description.
 bool poll_has_fd(struct poll *poll, struct fd *fd, fd_t guest_fd);
@@ -172,6 +179,10 @@ void poll_wakeup_trylock(struct fd *fd, int events);
 // Returns the number of times the callback returned 1, or negative for error.
 typedef int (*poll_callback_t)(void *context, int types, union poll_fd_info info);
 int poll_wait(struct poll *poll, poll_callback_t callback, void *context, struct timespec *timeout);
+// For a thread that is no task: waits for something to happen, and calls the
+// callback once for each thing that has (0 from it: no more room now).
+void poll_take_events(struct poll *poll, poll_callback_t callback, void *context);
+void poll_forget_events(struct poll *poll, struct fd *fd, atomic_bool *quiet);
 // Collects what the host has queued for this poll's edge-triggered host
 // watches, noting each event against its registrations (fs/poll.c). Caller
 // holds poll->lock.

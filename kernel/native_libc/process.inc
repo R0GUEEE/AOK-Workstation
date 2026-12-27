@@ -1040,6 +1040,15 @@ int nlibc_ioctl(int fd_no, unsigned long request, ...) {
             flags = *(const int *) arg ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
             return nlibc_fcntl(fd_no, F_SETFL, (long) flags);
         }
+        case FIOASYNC: {
+            if (arg == NULL)
+                return nlibc_fail(_EFAULT);
+            int flags = nlibc_fcntl(fd_no, F_GETFL, 0L);
+            if (flags < 0)
+                return -1;
+            flags = *(const int *) arg ? (flags | O_ASYNC) : (flags & ~O_ASYNC);
+            return nlibc_fcntl(fd_no, F_SETFL, (long) flags);
+        }
         // Darwin and the guest disagree on the number but not on the shape:
         // one int out. FIONREAD_ is the guest's, from kernel/fs.h.
         case FIONREAD: {

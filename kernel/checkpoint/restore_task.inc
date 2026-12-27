@@ -51,6 +51,9 @@ static int ckpt_restore_fd(FILE *f, const struct ckpt_task *rec,
         return 0;
     }
 
+    if ((err = ckpt_note_async(st, &cf)) < 0)
+        return err;
+
     if (cf.kind == CKPT_FD_FIFO) {
         if (cf.offset > (1u << 20)) { err = _EINVAL; return err; }
         char *payload = NULL;
@@ -1516,6 +1519,7 @@ static int ckpt_restore_locked(const char *host_path) {
         .boot_time = h.clock_boot_time,
     };
     int64_t stopped_ns = guest_clock_resume(&clocks);
+    guest_cpu_usage_resume(&h.cpu_usage);
     clocks_resumed = true;
     printk("checkpoint: clocks resumed: monotonic %lld.%03lld s, uptime %lld.%03lld s "
            "(%lld.%03lld s stopped)\n",
@@ -1771,6 +1775,7 @@ static int ckpt_restore_locked(const char *host_path) {
     if ((err = ckpt_restore_epoll_regs(f, &h, &st)) < 0)
         goto out;
     ckpt_restore_pidfds(&st);
+    ckpt_restore_async(&st);
     // Last, with nothing left to open by a path from the machine's root.
     if ((err = ckpt_restore_dirs(&st, built, nbuilt)) < 0)
         goto out;
@@ -1941,6 +1946,7 @@ out:
         free(st.dirs[i].cwd);
     }
     free(st.dirs);
+    free(st.asyncs);
     mounts_saved_free(mounts_in.saved, mounts_in.count);
     for (unsigned i = 0; i < n_members; i++)
         cgroup_release(members[i].cgroup);
@@ -1964,6 +1970,7 @@ out:
     }
     if (err < 0 && clocks_resumed) {
         guest_clock_restart(boot_before_restore);
+        guest_cpu_usage_resume(&(struct guest_cpu_usage_saved) {0});
         if (nbuilt > 0 && built[0] == current)
             current->start_time_ticks = 0;   // init, again: born at boot
     }

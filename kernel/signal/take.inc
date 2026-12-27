@@ -197,6 +197,11 @@ static void siginfo_to_i386_user(struct i386_siginfo_ *out, const struct siginfo
     out->sig = info->sig;
     out->sig_errno = info->sig_errno;
     out->code = info->code;
+    if (info->of_poll) {
+        out->poll.band = (int_t) info->poll.band;
+        out->poll.fd = info->poll.fd;
+        return;
+    }
     if (siginfo_code_is_rt(info->code)) {
         out->rt.pid = info->rt.pid;
         out->rt.uid = current_uid_shown(info->rt.uid);
@@ -255,6 +260,11 @@ static void siginfo_to_amd64_user(struct amd64_siginfo_ *out, const struct sigin
     out->sig = info->sig;
     out->sig_errno = info->sig_errno;
     out->code = info->code;
+    if (info->of_poll) {
+        out->poll.band = info->poll.band;
+        out->poll.fd = info->poll.fd;
+        return;
+    }
     if (siginfo_code_is_rt(info->code)) {
         out->rt.pid = info->rt.pid;
         out->rt.uid = current_uid_shown(info->rt.uid);
@@ -397,6 +407,11 @@ static void signalfd_info_from_siginfo(struct signalfd_siginfo_ *out, struct sig
     out->signo = info->sig;
     out->sig_errno = info->sig_errno;
     out->code = info->code;
+    if (info->of_poll) {
+        out->band = (dword_t) info->poll.band;
+        out->fd = info->poll.fd;
+        return;
+    }
 
     // Every negative code but SI_TIMER and SI_SIGIO: see siginfo_code_is_rt.
     // (This asked for SI_QUEUE and the codes below SI_TKILL, which missed

@@ -17,9 +17,11 @@
 #include "kernel/anonfd_ckpt.h"
 #include "kernel/checkpoint.h"
 #include "kernel/fanotify.h"
+#include "kernel/mnt_ns.h"
 #include "kernel/notify.h"
 #include "kernel/pid_ns.h"
 #include "kernel/signal.h"
+#include "kernel/user_ns.h"
 #include "fs/dev.h"
 #include "fs/fd.h"
 #include "fs/file_handle.h"
@@ -44,8 +46,9 @@
 #define FAN_REPORT_NAME_ 0x800
 #define FAN_REPORT_TARGET_FID_ 0x1000
 #define FAN_REPORT_FD_ERROR_ 0x2000
+#define FAN_REPORT_MNT_ 0x4000
 #define FAN_FID_BITS_ 0x1e00
-#define FAN_INIT_FLAGS_ 0x3fff
+#define FAN_INIT_FLAGS_ 0x7fff
 // What a caller without CAP_SYS_ADMIN may not have.
 #define FAN_ADMIN_FLAGS_ (FAN_CLASS_ | FAN_REPORT_TID_ | FAN_REPORT_PIDFD_ | FAN_REPORT_FD_ERROR_ | \
         FAN_UNLIMITED_QUEUE_ | FAN_UNLIMITED_MARKS_)
@@ -77,6 +80,8 @@
 #define FAN_EVENT_FLAGS_ (FAN_ONDIR_ | FAN_EVENT_ON_CHILD_)
 #define FAN_ALL_EVENTS_ (FAN_FD_EVENTS_ | FAN_DIRENT_ | FAN_ATTRIB_ | FAN_DELETE_SELF_ | \
         FAN_MOVE_SELF_ | FAN_FS_ERROR_)
+// Events of a mount namespace.
+#define FAN_MNT_EVENTS_ (FAN_MNT_ATTACH_ | FAN_MNT_DETACH_)
 
 // A listener's answer
 #define FAN_ALLOW_ 1
@@ -89,6 +94,7 @@
 #define FAN_INFO_DFID_NAME_ 2
 #define FAN_INFO_DFID_ 3
 #define FAN_INFO_PIDFD_ 4
+#define FAN_INFO_MNT_ 7
 #define FAN_INFO_OLD_DFID_NAME_ 10
 #define FAN_INFO_NEW_DFID_NAME_ 12
 
@@ -106,14 +112,19 @@ struct fan_info_head {
     uint8_t pad;
     uint16_t len;
 };
+struct fan_info_mnt {
+    struct fan_info_head head;
+    uint32_t zero;
+    uint64_t id;
+};
 
-enum fan_mark_type { FAN_ON_INODE, FAN_ON_MOUNT, FAN_ON_FS };
+enum fan_mark_type { FAN_ON_INODE, FAN_ON_MOUNT, FAN_ON_FS, FAN_ON_MNTNS };
 
 struct fan_mark {
     struct fan_group *group;
     enum fan_mark_type type;
     int mnt;                // the filesystem's own mount; for FAN_ON_MOUNT, that mount
-    uint64_t ino;           // FAN_ON_INODE
+    uint64_t ino;           // FAN_ON_INODE; for FAN_ON_MNTNS, the namespace's
     uint32_t mask;
     uint32_t ignored;
     bool survives_modify;   // `ignored` does
@@ -142,6 +153,8 @@ struct fan_event {
     uint64_t fsid;
     unsigned nrecords;
     struct fan_record records[3];
+    // With FAN_REPORT_MNT: the mount's unique ID.
+    uint64_t mnt_id;
     // With the others: the file.
     bool wants_fd;
     int mnt, seen;
@@ -178,6 +191,7 @@ struct fan_group {
     struct list asked;      // questions read and not answered
     unsigned queued;
     bool overflowed;
+    bool to_wake;           // told of a mount, and not woken yet
     cond_t readable;
     struct list all;
 };
@@ -205,6 +219,22 @@ static struct list fan_places = LIST_INITIALIZER(fan_places);
 // Events in queues that are to open a file by its name.
 static _Atomic unsigned fan_unopened;
 
+// The mount namespaces marks are on, and what was mounted in each, and where,
+// when that was last looked at: what it says that the namespace does not, or
+// the other way about, is what there is to tell. Every change to the mounts
+// ends in proc_mountinfo_notify_changed, which asks for that, so no way of
+// changing them has to say what it did.
+struct fan_mntns {
+    const struct mnt_namespace *ns; // there for as long as this is
+    struct mount_placed *mounts;    // in order of ID
+    size_t n;
+    struct list list;
+};
+static struct list fan_mntnses = LIST_INITIALIZER(fan_mntnses);
+// How many of those, and whether a group is to be woken.
+static _Atomic unsigned fan_mntns_count;
+static _Atomic bool fan_mntns_told;
+
 _Atomic unsigned fanotify_marks, fanotify_asking;
 // The same, and what those two say but while a restore is on.
 static unsigned fan_marks, fan_asking;
@@ -215,11 +245,16 @@ static void fan_publish(void) {
     atomic_store_explicit(&fanotify_asking, fan_paused ? 0 : fan_asking, memory_order_relaxed);
 }
 
+static void fan_mntns_look(bool tell);
+
 void fanotify_pause(bool pause) {
     lock(&fan_lock, 0);
     fan_paused = pause;
     fan_publish();
     unlock(&fan_lock);
+    // What was mounted meanwhile is no news either.
+    if (!pause)
+        fan_mntns_look(false);
 }
 
 static struct fd_ops fanotify_ops;
@@ -311,12 +346,42 @@ static struct fan_mark *fan_mark_new(struct fan_group *g, enum fan_mark_type typ
     return m;
 }
 
+static struct fan_mntns *fan_mntns_find(uint64_t inode) {
+    struct fan_mntns *w;
+    list_for_each_entry(&fan_mntnses, w, list) {
+        if (w->ns->inode == inode)
+            return w;
+    }
+    return NULL;
+}
+
+static void fan_mntns_free(struct fan_mntns *w) {
+    list_remove(&w->list);
+    free(w->mounts);
+    free(w);
+    fan_mntns_count--;
+}
+
+static bool fan_mntns_marked(uint64_t inode) {
+    struct fan_mark *m;
+    list_for_each_entry(fan_bucket(FAN_ON_MNTNS, 0, inode), m, hashed) {
+        if (m->type == FAN_ON_MNTNS && m->ino == inode)
+            return true;
+    }
+    return false;
+}
+
 static void fan_mark_free(struct fan_mark *m) {
+    enum fan_mark_type type = m->type;
+    uint64_t ino = m->ino;
     fan_mark_count(m, false);
     list_remove(&m->on_group);
     list_remove(&m->hashed);
     m->group->nmarks--;
     free(m);
+    struct fan_mntns *w;
+    if (type == FAN_ON_MNTNS && !fan_mntns_marked(ino) && (w = fan_mntns_find(ino)) != NULL)
+        fan_mntns_free(w);
 }
 
 // ---- events ----------------------------------------------------------------
@@ -341,6 +406,8 @@ static size_t fan_event_len(const struct fan_group *g, const struct fan_event *e
         len += fan_record_len(&e->records[i]);
     if (g->flags & FAN_REPORT_PIDFD_)
         len += sizeof(struct fan_info_head) + sizeof(int32_t);
+    if (e->mnt_id != 0)
+        len += sizeof(struct fan_info_mnt);
     return len;
 }
 
@@ -349,9 +416,10 @@ static bool fan_same_name(const char *a, const char *b) {
 }
 
 // One event of the two, on Linux: the same file, or names, and the same doer.
+// What is told of a mount stays apart.
 static bool fan_event_same(const struct fan_event *a, const struct fan_event *b) {
     if (a->asks || b->asks || a->pid != b->pid || a->nrecords != b->nrecords || a->wants_fd != b->wants_fd ||
-            ((a->mask ^ b->mask) & FAN_ONDIR_) || (a->mask & FAN_Q_OVERFLOW_))
+            ((a->mask ^ b->mask) & FAN_ONDIR_) || (a->mask & FAN_Q_OVERFLOW_) || a->mnt_id != 0 || b->mnt_id != 0)
         return false;
     if (a->wants_fd)
         return a->mnt == b->mnt && a->seen == b->seen && a->ino == b->ino;
@@ -891,6 +959,140 @@ void fanotify_mount_gone(int id) {
     unlock(&fan_lock);
 }
 
+// ---- mounts ------------------------------------------------------------------
+
+// Tell whoever has a mark on the namespace that one of its mounts is attached,
+// detached, or both, which is moved. With fan_lock.
+static void fan_tell_mount(uint64_t inode, int id, uint32_t mask) {
+    struct fan_mark *m;
+    list_for_each_entry(fan_bucket(FAN_ON_MNTNS, 0, inode), m, hashed) {
+        uint32_t wanted = mask & m->mask & ~m->ignored;
+        if (m->type != FAN_ON_MNTNS || m->ino != inode || wanted == 0)
+            continue;
+        struct fan_event *e = calloc(1, sizeof(*e));
+        if (e == NULL)
+            continue;
+        e->mask = wanted;
+        e->fd = -1;
+        e->pid = current == NULL ? 0 : m->group->flags & FAN_REPORT_TID_ ? current->pid : current->tgid;
+        e->mnt_id = MOUNT_ID_UNIQUE_BASE + (uint64_t) id;
+        e->ino = (uint64_t) id; // fan_like's
+        fan_enqueue(m->group, e);
+        m->group->to_wake = true;
+        fan_mntns_told = true;
+    }
+}
+
+// What is mounted in it now, which with `tell` is told where it is news. With
+// mounts_lock and fan_lock. `gone`: nothing is, for it goes.
+static void fan_mntns_compare(struct fan_mntns *w, bool tell, bool gone) {
+    struct mount_placed *now = NULL;
+    size_t n = 0;
+    if (!gone && (now = mnt_ns_placed_locked(w->ns, &n)) == NULL)
+        return;
+    uint64_t inode = w->ns->inode;
+    for (size_t i = 0, j = 0; tell && (i < w->n || j < n);) {
+        const struct mount_placed *was = i < w->n ? &w->mounts[i] : NULL, *is = j < n ? &now[j] : NULL;
+        if (is == NULL || (was != NULL && was->id < is->id)) {
+            fan_tell_mount(inode, was->id, FAN_MNT_DETACH_);
+            i++;
+        } else if (was == NULL || is->id < was->id) {
+            fan_tell_mount(inode, is->id, FAN_MNT_ATTACH_);
+            j++;
+        } else {
+            if (was->place != is->place)
+                fan_tell_mount(inode, is->id, FAN_MNT_ATTACH_ | FAN_MNT_DETACH_);
+            i++;
+            j++;
+        }
+    }
+    free(w->mounts);
+    w->mounts = now;
+    w->n = n;
+}
+
+static void fan_mntns_look(bool tell) {
+    if (fan_mntns_count == 0)
+        return;
+    lock(&mounts_lock, 0);
+    lock(&fan_lock, 0);
+    struct fan_mntns *w;
+    list_for_each_entry(&fan_mntnses, w, list)
+        fan_mntns_compare(w, tell, false);
+    unlock(&fan_lock);
+    unlock(&mounts_lock);
+}
+
+// Wake those that were told, which cannot be done under either lock.
+static void fan_mntns_wake(void) {
+    if (!atomic_exchange(&fan_mntns_told, false))
+        return;
+    struct fan_group *g;
+    lock(&fan_lock, 0);
+again:
+    list_for_each_entry(&fan_groups, g, all) {
+        if (!g->to_wake)
+            continue;
+        g->to_wake = false;
+        struct fd *reader = fd_retain_if_live(g->fd);
+        if (reader == NULL)
+            continue;
+        unlock(&fan_lock);
+        poll_wakeup(reader, POLL_READ);
+        fd_close(reader);
+        lock(&fan_lock, 0);
+        goto again;
+    }
+    unlock(&fan_lock);
+}
+
+void fanotify_mounts_changed(void) {
+    if (fanotify_watching())
+        fan_mntns_look(true);
+    fan_mntns_wake();
+}
+
+void fanotify_mntns_gone_locked(const struct mnt_namespace *ns) {
+    if (fan_mntns_count == 0)
+        return;
+    lock(&fan_lock, 0);
+    struct fan_mntns *w = fan_mntns_find(ns->inode);
+    if (w != NULL) {
+        fan_mntns_compare(w, true, true);
+        struct fan_group *g;
+        list_for_each_entry(&fan_groups, g, all) {
+            struct fan_mark *m = fan_mark_find(g, FAN_ON_MNTNS, 0, ns->inode);
+            if (m != NULL)
+                fan_mark_free(m);
+        }
+    }
+    unlock(&fan_lock);
+}
+
+// Have the namespace's mounts looked at from now on.
+static int fan_mntns_watch(const struct mnt_namespace *ns) {
+    int err = 0;
+    lock(&mounts_lock, 0);
+    lock(&fan_lock, 0);
+    if (fan_mntns_find(ns->inode) == NULL) {
+        struct fan_mntns *w = calloc(1, sizeof(*w));
+        if (w != NULL) {
+            w->ns = ns;
+            fan_mntns_compare(w, false, false);
+        }
+        if (w == NULL || w->mounts == NULL) {
+            free(w);
+            err = _ENOMEM;
+        } else {
+            list_add(&fan_mntnses, &w->list);
+            fan_mntns_count++;
+        }
+    }
+    unlock(&fan_lock);
+    unlock(&mounts_lock);
+    return err;
+}
+
 // The file has one name fewer.
 static void fan_tell_unlinked(struct mount *mount, const struct statbuf *stat, bool lives) {
     bool is_dir = S_ISDIR(stat->mode);
@@ -1117,7 +1319,11 @@ static int fan_read_event(struct fan_group *g, struct fan_event *e, char *buf) {
         int32_t pidfd = fan_pidfd(e->pid);
         struct fan_info_head head = {.type = FAN_INFO_PIDFD_, .len = sizeof(head) + sizeof(pidfd)};
         out = fan_put(out, &head, sizeof(head));
-        fan_put(out, &pidfd, sizeof(pidfd));
+        out = fan_put(out, &pidfd, sizeof(pidfd));
+    }
+    if (e->mnt_id != 0) {
+        struct fan_info_mnt info = {.head = {.type = FAN_INFO_MNT_, .len = sizeof(info)}, .id = e->mnt_id};
+        fan_put(out, &info, sizeof(info));
     }
     return meta.fd;
 }
@@ -1370,6 +1576,8 @@ static void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf) {
             proc_printf(buf, "fanotify ino:%llx sdev:%x", (unsigned long long) m->ino, dev);
         else if (m->type == FAN_ON_MOUNT)
             proc_printf(buf, "fanotify mnt_id:%x", m->mnt);
+        else if (m->type == FAN_ON_MNTNS)
+            proc_printf(buf, "fanotify mnt_ns:%u", (unsigned) m->ino);
         else
             proc_printf(buf, "fanotify sdev:%x", dev);
         proc_printf(buf, " mflags:%x mask:%x ignored_mask:%x", flags, m->mask, m->ignored);
@@ -1435,7 +1643,7 @@ int_t sys_fanotify_init(dword_t flags, dword_t event_flags) {
     STRACE("fanotify_init(%#x, %#x)", flags, event_flags);
     bool unprivileged = !current_capable(CAP_SYS_ADMIN_);
     dword_t fids = flags & FAN_FID_BITS_;
-    if (unprivileged && ((flags & FAN_ADMIN_FLAGS_) || fids == 0))
+    if (unprivileged && ((flags & FAN_ADMIN_FLAGS_) || (fids == 0 && !(flags & FAN_REPORT_MNT_))))
         return _EPERM;
     if (flags & ~FAN_INIT_FLAGS_)
         return _EINVAL;
@@ -1448,6 +1656,9 @@ int_t sys_fanotify_init(dword_t flags, dword_t event_flags) {
     if ((fids & FAN_REPORT_NAME_) && !(fids & FAN_REPORT_DIR_FID_))
         return _EINVAL;
     if ((fids & FAN_REPORT_TARGET_FID_) && (!(fids & FAN_REPORT_NAME_) || !(fids & FAN_REPORT_FID_)))
+        return _EINVAL;
+    // Mounts alone, or files.
+    if ((flags & FAN_REPORT_MNT_) && (fids != 0 || (flags & (FAN_CLASS_ | FAN_REPORT_FD_ERROR_))))
         return _EINVAL;
     if ((flags & FAN_ENABLE_AUDIT_) && !current_capable(CAP_AUDIT_WRITE_))
         return _EPERM;
@@ -1530,6 +1741,92 @@ static int fan_mark_remove(struct fan_group *g, enum fan_mark_type type, int mnt
     return 0;
 }
 
+#define CLONE_NEWNS_ 0x00020000
+
+// The mount namespace a descriptor or a path names, by a descriptor of it.
+static struct fd *fan_mntns_open(fd_t dir, guest_addr_t path_addr, dword_t flags) {
+    char path[MAX_PATH] = "";
+    struct fd *at, *fd;
+    if (path_addr == 0) {
+        fd = f_get(dir);
+        if (fd == NULL)
+            return ERR_PTR(_EBADF);
+        if (flags & FAN_MARK_ONLYDIR_ && !S_ISDIR(fd->type))
+            return ERR_PTR(_ENOTDIR);
+        fd = fd_retain(fd);
+    } else {
+        int err = user_read_path(path_addr, path, sizeof(path));
+        if (err < 0)
+            return ERR_PTR(err);
+        if (path[0] == '\0')
+            return ERR_PTR(_ENOENT);
+        at = at_fd_for_path(dir, path);
+        if (at == NULL)
+            return ERR_PTR(_EBADF);
+        // A namespace's name in /proc is a link that can be opened and leads to
+        // no file. Nothing else is opened: that can do something, to a device.
+        struct mount *mount;
+        struct statbuf stat;
+        int seen;
+        err = file_lookup(at, path, !(flags & FAN_MARK_DONT_FOLLOW_), 0, &mount, &seen, &stat);
+        if (err >= 0) {
+            mount_release(mount);
+            return ERR_PTR((flags & FAN_MARK_ONLYDIR_) && !S_ISDIR(stat.mode) ? _ENOTDIR : _EINVAL);
+        }
+        fd = err == _ENOENT ? generic_openat(at, path, O_RDONLY_ | O_NONBLOCK_, 0) : ERR_PTR(err);
+        if (IS_ERR(fd))
+            return fd;
+        if (flags & FAN_MARK_ONLYDIR_) {
+            fd_close(fd);
+            return ERR_PTR(_ENOTDIR);
+        }
+    }
+    unsigned type;
+    void *ns;
+    if (!proc_ns_fd_info(fd, &type, &ns) || type != CLONE_NEWNS_) {
+        fd_close(fd);
+        return ERR_PTR(_EINVAL);
+    }
+    return fd;
+}
+
+// fanotify_mark(2) with FAN_MARK_MNTNS, once what is asked for was looked at.
+static int fan_mark_mntns(struct fan_group *g, dword_t flags, uint32_t mask, fd_t dir, guest_addr_t path_addr) {
+    struct fd *fd = fan_mntns_open(dir, path_addr, flags);
+    if (IS_ERR(fd))
+        return PTR_ERR(fd);
+    unsigned type;
+    void *of;
+    proc_ns_fd_info(fd, &type, &of);
+    // The descriptor keeps it there until this is done.
+    const struct mnt_namespace *ns = mnt_ns_or_init(of);
+    int err = _EPERM;
+    if (!ns_capable(ns->user_ns, CAP_SYS_ADMIN_))
+        goto out;
+    if (flags & FAN_MARK_REMOVE_) {
+        err = fan_mark_remove(g, FAN_ON_MNTNS, 0, ns->inode, flags, mask, 0);
+        goto out;
+    }
+    err = _EINVAL;
+    if ((flags & FAN_MARK_IGNORE_) && !(flags & FAN_MARK_IGNORED_SURV_MODIFY_))
+        goto out;
+    err = fan_mntns_watch(ns);
+    if (err < 0)
+        goto out;
+    static const struct file_handle_ none;
+    err = fan_mark_add(g, FAN_ON_MNTNS, 0, ns->inode, flags, mask, 0, &none);
+    if (err < 0) {
+        lock(&fan_lock, 0);
+        struct fan_mntns *w = fan_mntns_find(ns->inode);
+        if (w != NULL && !fan_mntns_marked(ns->inode))
+            fan_mntns_free(w);
+        unlock(&fan_lock);
+    }
+out:
+    fd_close(fd);
+    return err;
+}
+
 int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, guest_addr_t path_addr) {
     STRACE("fanotify_mark(%d, %#x, %#llx, %d, %#llx)", f, flags, (unsigned long long) mask64, dir,
             (unsigned long long) path_addr);
@@ -1541,7 +1838,7 @@ int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, g
         case 0: type = FAN_ON_INODE; break;
         case FAN_MARK_MOUNT_: type = FAN_ON_MOUNT; break;
         case FAN_MARK_FILESYSTEM_: type = FAN_ON_FS; break;
-        default: return _EINVAL;
+        default: type = FAN_ON_MNTNS; break; // both: FAN_MARK_MNTNS
     }
     dword_t cmd = flags & (FAN_MARK_ADD_ | FAN_MARK_REMOVE_ | FAN_MARK_FLUSH_);
     if (cmd == FAN_MARK_FLUSH_) {
@@ -1550,7 +1847,7 @@ int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, g
     } else if ((cmd != FAN_MARK_ADD_ && cmd != FAN_MARK_REMOVE_) || mask == 0) {
         return _EINVAL;
     }
-    if (mask & ~(FAN_ALL_EVENTS_ | FAN_EVENT_FLAGS_))
+    if (mask & ~(FAN_ALL_EVENTS_ | FAN_EVENT_FLAGS_ | FAN_MNT_EVENTS_))
         return _EINVAL;
     dword_t ignore = flags & (FAN_MARK_IGNORED_MASK_ | FAN_MARK_IGNORE_);
     if (ignore == (FAN_MARK_IGNORED_MASK_ | FAN_MARK_IGNORE_))
@@ -1565,7 +1862,11 @@ int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, g
         return _EINVAL;
     struct fan_group *g = fd->data;
     dword_t fids = g->flags & FAN_FID_BITS_;
-    if (g->unprivileged && type != FAN_ON_INODE)
+    // Mounts are told of by a namespace, to a group that wants nothing else.
+    bool mounts = (g->flags & FAN_REPORT_MNT_) != 0;
+    if (mounts != (type == FAN_ON_MNTNS) || (mask & (mounts ? ~FAN_MNT_EVENTS_ : FAN_MNT_EVENTS_)))
+        return _EINVAL;
+    if (g->unprivileged && type != FAN_ON_INODE && type != FAN_ON_MNTNS)
         return _EPERM;
     if ((mask & FAN_PERM_) && fan_class(g) == 0)
         return _EINVAL;
@@ -1574,7 +1875,7 @@ int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, g
     if ((flags & FAN_MARK_EVICTABLE_) && type != FAN_ON_INODE)
         return _EINVAL;
     // What no descriptor can go with, and no mount is told of.
-    if ((mask & ~(FAN_FD_EVENTS_ | FAN_EVENT_FLAGS_)) && (fids == 0 || type == FAN_ON_MOUNT))
+    if (!mounts && (mask & ~(FAN_FD_EVENTS_ | FAN_EVENT_FLAGS_)) && (fids == 0 || type == FAN_ON_MOUNT))
         return _EINVAL;
     if ((mask & FAN_RENAME_) && !(fids & FAN_REPORT_NAME_))
         return _EINVAL;
@@ -1589,6 +1890,9 @@ int_t sys_fanotify_mark_guest(fd_t f, dword_t flags, qword_t mask64, fd_t dir, g
         unlock(&fan_lock);
         return 0;
     }
+
+    if (mounts)
+        return fan_mark_mntns(g, flags, mask, dir, path_addr);
 
     char path[MAX_PATH] = "";
     struct fd *at;
@@ -1695,9 +1999,12 @@ static bool fan_get_string(struct ckpt_blob_rd *r, char *string) {
     return true;
 }
 
-// The name, from the real root, of what a mark is on.
+// The name, from the real root, of what a mark is on. A mount namespace has none
+// and needs none: nothing is saved but in the initial one.
 static bool fan_mark_path(const struct fan_mark *m, char *path) {
     path[0] = '\0';
+    if (m->type == FAN_ON_MNTNS)
+        return m->ino == init_mnt_ns.inode;
     if (m->type == FAN_ON_INODE) {
         struct mount *mount = mount_by_id(m->mnt);
         if (mount == NULL)
@@ -1751,7 +2058,8 @@ char *fanotify_ckpt_describe(struct fd *fd, size_t *len) {
     lock(&fan_lock, 0);
     struct fan_event *e;
     list_for_each_entry(&g->events, e, list) {
-        if (e->asks || e->held != NULL)
+        // A mount has another ID by then, which fan_mark_restore says.
+        if (e->asks || e->held != NULL || e->mnt_id != 0)
             continue;
         uint32_t head[3] = {e->mask, (uint32_t) e->pid, e->wants_fd};
         ckpt_blob_put(&events, head, sizeof(head));
@@ -1802,6 +2110,29 @@ static bool fan_find(const char *path, struct mount **mount, int *seen, struct s
     return false;
 }
 
+// A mark on the mount namespace. Its mounts were all made again, with other IDs,
+// so what its listener knows of them is worth nothing: that is told as an
+// overflow, after which it looks at them all again.
+static void fan_mntns_restore(struct fan_group *g, const uint32_t *head) {
+    if (fan_mntns_watch(&init_mnt_ns) < 0)
+        return;
+    lock(&fan_lock, 0);
+    struct fan_mark *m = fan_mark_new(g, FAN_ON_MNTNS, 0, init_mnt_ns.inode);
+    if (m != NULL) {
+        m->survives_modify = (head[3] & 1) != 0;
+        m->ignore_flags = (head[3] & 4) != 0;
+        fan_mark_change(m, head[1], head[2]);
+    }
+    struct fan_event *e = g->overflowed ? NULL : calloc(1, sizeof(*e));
+    if (e != NULL) {
+        e->mask = FAN_Q_OVERFLOW_;
+        e->fd = -1;
+        fan_enqueue(g, e);
+        g->overflowed = true;
+    }
+    unlock(&fan_lock);
+}
+
 static void fan_mark_restore(struct fan_group *g, struct ckpt_blob_rd *r) {
     uint32_t head[4];
     char path[MAX_PATH];
@@ -1809,7 +2140,13 @@ static void fan_mark_restore(struct fan_group *g, struct ckpt_blob_rd *r) {
     struct mount *mount;
     struct statbuf stat;
     int seen;
-    if (!fan_get_string(r, path) || head[0] > FAN_ON_FS || !fan_find(path, &mount, &seen, &stat))
+    if (!fan_get_string(r, path) || head[0] > FAN_ON_MNTNS)
+        return;
+    if (head[0] == FAN_ON_MNTNS) {
+        fan_mntns_restore(g, head);
+        return;
+    }
+    if (!fan_find(path, &mount, &seen, &stat))
         return;
     struct file_handle_ handle;
     file_handle_make(mount, &stat, true, &handle);
@@ -1902,6 +2239,7 @@ struct fd *fanotify_ckpt_new(const char *blob, size_t len) {
         fd_close(fd);
         return ERR_PTR(_EINVAL);
     }
-    g->overflowed = head[4] != 0;
+    if (head[4] != 0)
+        g->overflowed = true;
     return fd;
 }

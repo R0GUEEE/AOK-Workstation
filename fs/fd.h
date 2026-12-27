@@ -638,7 +638,22 @@ struct fd {
     // that whoever holds it.
     bool landlock_no_truncate;
     bool landlock_no_ioctl;
+    // Signal-driven I/O (fs/fasync.c); `owner`, above, is who is signalled.
+    struct {
+        bool on;            // O_ASYNC
+        bool owner_tid;     // one thread, not its process (F_OWNER_TID)
+        atomic_bool quiet;  // its watch is being set up
+        unsigned char watched;
+        int sig;            // F_SETSIG's, or 0
+        int fd;             // the descriptor O_ASYNC was asked through
+        uid_t_ owner_uid, owner_euid; // whoever set the owner
+    } async;
 };
+// Who is told of the file's events: a process, a thread of one, or a process
+// group (negative), by the machine's own number.
+void fd_setown_global(struct fd *fd, pid_t_ who, bool tid);
+int fd_setown(struct fd *fd, pid_t_ who, bool tid);
+pid_t_ fd_getown(struct fd *fd);
 
 // Whether a positioned write (an fd_ops pwrite) goes to end of file. Linux
 // appends on an O_APPEND description whatever offset it was given (man 2
@@ -666,6 +681,7 @@ int fd_close(struct fd *fd);
 
 int fd_getflags(struct fd *fd);
 // What F_SETFL may change.
+// (O_ASYNC is no fd->flags bit: fd->async.on.)
 #define FD_ALLOWED_FLAGS (O_APPEND_ | O_NONBLOCK_)
 int fd_setflags(struct fd *fd, int flags);
 

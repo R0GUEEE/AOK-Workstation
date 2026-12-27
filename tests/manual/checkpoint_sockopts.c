@@ -1,11 +1,13 @@
-// What setsockopt(2) put on a socket is still there after a checkpoint and a
-// restore: each option is read back once it is set and must read the same in the
+// What setsockopt(2) and fcntl(2) put on a socket is still there after a
+// checkpoint and a restore: each option is read back once it is set and must read the same in the
 // machine the image is restored to. Run by checkpoint_sockopts.sh, which saves
 // once `ready` exists and runs the image.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -59,7 +61,29 @@ static struct {
 };
 #define OPTS ((int) (sizeof(opts) / sizeof(opts[0])))
 
+// Files that signal: a socket and a pipe, each with something in it already.
+static int signals[2][2];
+static void look_signals(const char *when) {
+    int sig = SIGRTMIN + 5;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, sig);
+    for (int i = 0; i < 2; i++) {
+        struct timespec none = {0, 100000000}, wait = {3, 0};
+        siginfo_t info = {0};
+        int early = sigtimedwait(&set, &info, &none);
+        ssize_t put = write(signals[i][1], "b", 1);
+        int got = sigtimedwait(&set, &info, &wait);
+        int fd = signals[i][0], kept = (fcntl(fd, F_GETFL) & O_ASYNC) != 0 && fcntl(fd, F_GETSIG) == sig &&
+            fcntl(fd, F_GETOWN) == getpid();
+        printf("%s %s signals %s: %d with nothing new, then %d (put %zd) for %d, flags %skept\n",
+               early < 0 && got == sig && info.si_fd == fd && info.si_code == POLL_IN && kept ? "OK" : "BAD",
+               i == 0 ? "socket" : "pipe", when, early, got, put, got < 0 ? -1 : info.si_fd, kept ? "" : "not ");
+    }
+}
+
 static void look(const char *when, int first) {
+    look_signals(when);
     for (int i = 0; i < OPTS; i++) {
         char now[32] = "";
         socklen_t len = sizeof(now);
@@ -111,6 +135,18 @@ int main(void) {
     if (bind(socks[LISTEN6], (struct sockaddr *) &any, sizeof(any)) < 0 || listen(socks[LISTEN6], 4) < 0 ||
             bind(socks[UDP4], (struct sockaddr *) &lo, sizeof(lo)) < 0)
         printf("BAD bind: %s\n", strerror(errno));
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMIN + 5);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, signals[0]) < 0 || pipe(signals[1]) < 0)
+        printf("BAD signals: %s\n", strerror(errno));
+    for (int i = 0; i < 2; i++) {
+        int fd = signals[i][0];
+        if (write(signals[i][1], "a", 1) != 1 || fcntl(fd, F_SETOWN, getpid()) < 0 || fcntl(fd, F_SETSIG, SIGRTMIN + 5) < 0 ||
+                fcntl(fd, F_SETFL, O_ASYNC) < 0)
+            printf("BAD signals %d: %s\n", i, strerror(errno));
+    }
     look("before", 1);
 
     int ready = open("/realmnt/ready", O_CREAT | O_WRONLY, 0644);

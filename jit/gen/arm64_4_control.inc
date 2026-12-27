@@ -674,7 +674,8 @@ static int gen_arm64_system(struct gen_state *state, uint32_t insn) {
     // for EL0, so real binaries do read them — musl/glibc feature probes).
     // Values advertise exactly what this JIT implements: base FP+AdvSIMD
     // (PFR0), AES+PMULL / SHA1 / SHA2+SHA512 / SHA3 / CRC32 / LSE atomics
-    // (ISAR0), LRCPC2 (ISAR1), MOPS (ISAR2), and simd_ext.S's. SHA512/SHA3/CRC32 hold on every host: gadgets fall back to
+    // (ISAR0), LRCPC2 (ISAR1), MOPS (ISAR2), and simd_ext.S's
+    // and simd_half.S's. SHA512/SHA3/CRC32 hold on every host: gadgets fall back to
     // soft implementations where the host instruction is missing. The
     // rest read as zero. Ported from OpenMinis' d5300000 sysreg fallback,
     // with the values matched to OUR feature set rather than theirs.
@@ -685,7 +686,7 @@ static int gen_arm64_system(struct gen_state *state, uint32_t insn) {
         uint64_t value;
         bool known = true;
         if (op1 == 0 && crn == 0 && crm == 4 && op2 == 0)
-            value = 0x11; // ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP=0, AdvSIMD=0 (present)
+            value = 0x110011; // ID_AA64PFR0_EL1: EL0/EL1 AArch64, FP=1, AdvSIMD=1 (with halves)
         else if (op1 == 0 && crn == 0 && crm == 4 && (op2 == 1 || op2 == 4))
             value = 0;    // ID_AA64PFR1_EL1 / ID_AA64ZFR0_EL1
         else if (op1 == 0 && crn == 0 && crm == 6 && op2 == 0)

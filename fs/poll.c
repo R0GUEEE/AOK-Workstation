@@ -237,6 +237,13 @@ static void poll_fd_note_event_locked(struct poll_fd *poll_fd, int events) {
     poll_fd->look = true;
 }
 
+// poll_wakeup's part of it: the host has not said this.
+static void poll_fd_woken_locked(struct poll_fd *poll_fd, int events) {
+    poll_fd_note_event_locked(poll_fd, events);
+    if (poll_fd->poll->events_only)
+        poll_fd->woken |= events;
+}
+
 // *refused (when asked): the caller had no room for a report that was due.
 static int poll_deliver_ready_locked(struct poll *poll_, struct poll_fd *poll_fd,
                                      int poll_types, poll_callback_t callback,
@@ -447,6 +454,7 @@ struct poll *poll_create(void) {
     list_init(&poll->poll_fds);
     list_init(&poll->pollfd_freelist);
     poll->owner_fd = NULL;
+    poll->events_only = false;
     poll->full_look_ns = 0;
     poll->host_resume_seen = atomic_load_explicit(&poll_host_resume_gen, memory_order_relaxed);
     lock_init(&poll->lock, "poll_create\0");
@@ -781,6 +789,7 @@ int poll_add_fd(struct poll *poll, struct fd *fd, fd_t guest_fd, int types, unio
     poll_fd->info = info;
     poll_fd->triggered_types = 0;
     poll_fd->host_events = 0;
+    poll_fd->woken = 0;
     poll_fd->host_once = false;
     poll_fd->host_edges = false;
     poll_fd->host_level = false;
@@ -924,7 +933,7 @@ static void poll_wakeup_as(struct fd *fd, int events, bool for_host) {
     list_for_each_entry(&fd->poll_fds, poll_fd, polls) {
         struct poll *poll = poll_fd->poll;
         lock(&poll->lock,0);
-        poll_fd_note_event_locked(poll_fd, events);
+        poll_fd_woken_locked(poll_fd, events);
         if (for_host && poll_fd->host_edges)
             poll_fd->host_events |= events & (poll_fd->types | POLL_HUP | POLL_ERR);
         if (poll->notify_pipe[1] != -1) {
@@ -1014,7 +1023,7 @@ void poll_wakeup_trylock(struct fd *fd, int events) {
         struct poll *poll = poll_fd->poll;
         if (trylock(&poll->lock) != 0)
             continue;
-        poll_fd_note_event_locked(poll_fd, events);
+        poll_fd_woken_locked(poll_fd, events);
         if (poll->notify_pipe[1] != -1) {
             ssize_t wrote;
             do {
@@ -1547,6 +1556,91 @@ poll_wait_done:
     return res;
 }
 
+struct poll *poll_create_events_only(void) {
+    struct poll *poll = poll_create();
+    if (IS_ERR(poll))
+        return poll;
+    if (pipe(poll->notify_pipe) < 0) {
+        poll_destroy(poll);
+        return ERR_PTR(errno_map());
+    }
+    fcntl(poll->notify_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(poll->notify_pipe[1], F_SETFL, O_NONBLOCK);
+    real_poll_update(&poll->real, poll->notify_pipe[0], POLL_READ, NULL);
+    poll->waiters = 1;
+    poll->events_only = true;
+    return poll;
+}
+
+// Wait for something to happen to a file of this poll, and report it, once: the
+// readiness a scan happens to see beside it is not reported again, as poll_wait
+// would. What the host says is what happened. What poll_wakeup says may be more
+// than has (a wakeup is only a hint to look), so the file is asked too.
+//
+// For a thread that is no task. Nothing leaves the host's queue but with the
+// poll's lock held, so poll_forget_events can be sure of what it takes away.
+void poll_take_events(struct poll *poll_, poll_callback_t callback, void *context) {
+    for (;;) {
+        struct pollfd wait = {.fd = poll_->real.fd, .events = POLLIN};
+        poll(&wait, 1, -1);
+
+        lock(&poll_->lock, 0);
+        char bytes[64];
+        while (read(poll_->notify_pipe[0], bytes, sizeof(bytes)) > 0)
+            ;
+        poll_->notify_pending = false;
+        poll_collect_host_locked(poll_, true);
+        int res = 0;
+        bool refused = false;
+        struct poll_fd *poll_fd;
+        list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
+            struct fd *fd = poll_fd->fd;
+            int mask = poll_fd->types | POLL_HUP | POLL_ERR;
+            int ready = poll_fd->host_events & mask;
+            if ((poll_fd->woken & mask) && fd->ops->poll != NULL)
+                ready |= poll_fd->woken & fd->ops->poll(fd) & mask;
+            if (ready != 0 && !poll_fd->disarmed) {
+                int handled = callback(context, ready, poll_fd->info);
+                if (handled == 0) {
+                    refused = true;
+                    break;
+                }
+                res += handled;
+                if (poll_fd->types & POLL_ONESHOT) {
+                    poll_fd->types &= ~(POLL_READ | POLL_WRITE);
+                    poll_fd->disarmed = true;
+                    if (poll_fd_has_host_wait(poll_fd))
+                        poll_sync_host_locked(poll_, fd);
+                }
+            }
+            poll_fd->host_events = poll_fd->woken = 0;
+        }
+        // No room for the rest: come straight back for it.
+        if (refused)
+            poll_poke_notify_locked(poll_);
+        unlock(&poll_->lock);
+        if (res > 0)
+            return;
+    }
+}
+
+// Take back what this file has to say so far: a watch of it was just added, and
+// what is there already has not happened since. `*quiet` is what kept the thread
+// from reporting it meanwhile, and ends with it.
+void poll_forget_events(struct poll *poll_, struct fd *fd, atomic_bool *quiet) {
+    lock(&poll_->lock, 0);
+    poll_collect_host_locked(poll_, true);
+    struct poll_fd *poll_fd;
+    list_for_each_entry(&poll_->poll_fds, poll_fd, fds) {
+        if (poll_fd->fd == fd)
+            poll_fd->host_events = poll_fd->woken = 0;
+    }
+    atomic_store(quiet, false);
+    // The others' may have been collected here, for the thread to report.
+    poll_poke_notify_locked(poll_);
+    unlock(&poll_->lock);
+}
+
 void poll_destroy(struct poll *poll) {
     struct poll_fd *poll_fd;
     struct poll_fd *tmp;
@@ -1693,8 +1787,13 @@ static int real_poll_update(struct real_poll *real, int fd, int types, void *dat
     struct kevent e[3] = {
         {.filter = EVFILT_READ, .flags = want_read ? EV_ADD : EV_DELETE},
         {.filter = EVFILT_WRITE, .flags = want_write ? EV_ADD : EV_DELETE},
-        {.filter = EVFILT_EXCEPT, .flags = types & POLL_ERR ? EV_ADD : EV_DELETE},
+        {.filter = EVFILT_EXCEPT, .flags = types & (POLL_ERR | POLL_PRI) ? EV_ADD : EV_DELETE},
     };
+    // Out-of-band data, said once as it comes.
+    if ((types & (POLL_ERR | POLL_PRI)) == POLL_PRI) {
+        e[2].fflags = NOTE_OOB;
+        e[2].flags |= EV_CLEAR;
+    }
     // Set the low water mark really high so we'll only get woken up on a hangup.
     //
     // ...except Darwin does not honour it on every object. Measured with
@@ -1901,6 +2000,8 @@ static int rpe_events(struct real_poll_event *rpe, struct poll_fd *pfd) {
         return POLL_WRITE;
     }
     if (rpe->real.filter == EVFILT_EXCEPT) {
+        if (rpe->real.fflags & NOTE_OOB)
+            return POLL_PRI;
         // Darwin's EVFILT_EXCEPT fires on ordinary, healthy TCP sockets under
         // normal traffic with no real error condition -- confirmed live
         // against a BitTorrent peer exchange, SO_ERROR read back as 0 on

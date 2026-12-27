@@ -6,7 +6,7 @@
 // gen_step_arm64's arms for scalar floating point.
 static int gen_arm64_fp(struct gen_state *state, uint32_t insn) {
     // ---- Scalar floating point (jit/guest-arm64/fp.S) ---------------------
-    // S and D precision only; half (type=11) rejects. The exact FMOV
+    // S and D precision only; half (type=11) is arm64_6_half.inc's. The exact FMOV
     // general<->FP matches above run first, so the FP<->integer family here
     // only sees the rounding conversions and SCVTF/UCVTF.
 
@@ -276,7 +276,7 @@ static int gen_arm64_fp(struct gen_state *state, uint32_t insn) {
 
     // FCSEL — same [cond gadget][consumer] pattern as CSEL.
     if ((insn & 0xff200c00) == 0x1e200c00) {
-        extern void gadget_arm64_fcsel(void);
+        extern void gadget_arm64_fcsel_s(void), gadget_arm64_fcsel_d(void);
         unsigned type = (insn >> 22) & 0x3;
         unsigned rm = (insn >> 16) & 0x1f;
         unsigned cond = (insn >> 12) & 0xf;
@@ -286,7 +286,7 @@ static int gen_arm64_fp(struct gen_state *state, uint32_t insn) {
             return gen_arm64_undefined(state);
         }
         gen(state, (unsigned long) gen_arm64_cond_gadget(cond));
-        gen(state, (unsigned long) gadget_arm64_fcsel);
+        gen(state, (unsigned long) (type ? gadget_arm64_fcsel_d : gadget_arm64_fcsel_s));
         gen(state, rd | ((uint64_t) rn << 8) | ((uint64_t) rm << 16));
         return 1;
     }

@@ -1,3 +1,4 @@
+#include "fs/fasync.h"
 #include "fs/sock/sock_internal.h"
 #include "kernel/anonfd_ckpt.h"
 #include "platform/platform.h"
@@ -1538,11 +1539,11 @@ static int_t sys_connect_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t
 }
 
 int_t sys_connect(fd_t sock_fd, addr_t sockaddr_addr, uint_t sockaddr_len) {
-    return sys_connect_common(sock_fd, sockaddr_addr, sockaddr_len);
+    return fasync_wrote(sock_fd, sys_connect_common(sock_fd, sockaddr_addr, sockaddr_len), 0);
 }
 
 int_t sys_connect_guest(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t sockaddr_len) {
-    return sys_connect_common(sock_fd, sockaddr_addr, sockaddr_len);
+    return fasync_wrote(sock_fd, sys_connect_common(sock_fd, sockaddr_addr, sockaddr_len), 0);
 }
 
 // The host backlog for a guest listen(). An AF_UNIX listener on Linux queues
@@ -2663,11 +2664,11 @@ error:
 }
 
 int_t sys_sendto(fd_t sock_fd, addr_t buffer_addr, dword_t len, dword_t flags, addr_t sockaddr_addr, dword_t sockaddr_len) {
-    return sys_sendto_common(sock_fd, buffer_addr, len, flags, sockaddr_addr, sockaddr_len);
+    return fasync_wrote(sock_fd, sys_sendto_common(sock_fd, buffer_addr, len, flags, sockaddr_addr, sockaddr_len), len);
 }
 
 int_t sys_sendto_guest(fd_t sock_fd, guest_addr_t buffer_addr, dword_t len, dword_t flags, guest_addr_t sockaddr_addr, dword_t sockaddr_len) {
-    return sys_sendto_common(sock_fd, buffer_addr, len, flags, sockaddr_addr, sockaddr_len);
+    return fasync_wrote(sock_fd, sys_sendto_common(sock_fd, buffer_addr, len, flags, sockaddr_addr, sockaddr_len), len);
 }
 
 static int_t sys_recvfrom_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t len, dword_t flags,

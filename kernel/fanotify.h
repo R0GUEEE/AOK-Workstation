@@ -19,6 +19,7 @@ struct fd;
 struct mount;
 struct statbuf;
 struct proc_data;
+struct mnt_namespace;
 
 #define FAN_ACCESS_ 0x1u
 #define FAN_MODIFY_ 0x2u
@@ -38,6 +39,8 @@ struct proc_data;
 #define FAN_OPEN_PERM_ 0x10000u
 #define FAN_ACCESS_PERM_ 0x20000u
 #define FAN_OPEN_EXEC_PERM_ 0x40000u
+#define FAN_MNT_ATTACH_ 0x01000000u
+#define FAN_MNT_DETACH_ 0x02000000u
 #define FAN_EVENT_ON_CHILD_ 0x08000000u
 #define FAN_RENAME_ 0x10000000u
 #define FAN_ONDIR_ 0x40000000u
@@ -72,6 +75,11 @@ void fanotify_moved(const char *old_path, const char *new_path, const struct sta
 // Nothing has a deleted file open any more; a mount is no more.
 void fanotify_inode_gone(struct mount *mount, uint64_t ino, bool is_dir);
 void fanotify_mount_gone(int id);
+// The mounts of some namespace may be others now, or elsewhere. Under no lock.
+void fanotify_mounts_changed(void);
+// A mount namespace is about to go, with all that is mounted in it. The caller
+// holds mounts_lock, and calls fanotify_mounts_changed when it no longer does.
+void fanotify_mntns_gone_locked(const struct mnt_namespace *ns);
 
 // Nothing is told while it is paused. For a restore: the files it opens are no
 // news, and no one is there yet to answer for them.

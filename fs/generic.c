@@ -58,28 +58,52 @@ static bool procfd_accmode_ok(int have, int want) {
 
 // A procfs-relative path naming a magic link that holds a file: "/PID/fd/N"
 // or "/PID/exe", each also under "/PID/task/TID" (where /proc/thread-self
-// leads), which is the thread's own. *pid is the task to ask: TID when there
-// is one.
-static bool procfd_parse(const char *path, int *pid, int *fd_no, bool *exe) {
+// leads), which is the thread's own, or "/PID/map_files/START-END". `pid` is
+// the task to ask: TID when there is one.
+struct procfd_name {
+    int pid;
+    enum { PROCFD_FD, PROCFD_EXE, PROCFD_MAP } kind;
+    int fd_no;
+    uint64_t start, end; // pages
+};
+static bool procfd_parse(const char *path, struct procfd_name *name) {
     int n = 0, tid = 0;
-    if (sscanf(path, "/%d%n", pid, &n) != 1 || n == 0)
+    if (sscanf(path, "/%d%n", &name->pid, &n) != 1 || n == 0)
         return false;
     path += n;
     n = 0;
     if (sscanf(path, "/task/%d%n", &tid, &n) == 1 && n > 0) {
-        *pid = tid;
+        name->pid = tid;
         path += n;
     }
     n = 0;
-    if (sscanf(path, "/fd/%d%n", fd_no, &n) == 1 && n > 0 && path[n] == '\0') {
-        *exe = false;
+    if (sscanf(path, "/fd/%d%n", &name->fd_no, &n) == 1 && n > 0 && path[n] == '\0') {
+        name->kind = PROCFD_FD;
         return true;
     }
     if (strcmp(path, "/exe") == 0) {
-        *exe = true;
+        name->kind = PROCFD_EXE;
+        return true;
+    }
+    unsigned long long start, end;
+    if (tid == 0 && sscanf(path, "/map_files/%llx-%llx", &start, &end) == 2) {
+        // The name it is listed by, and no other spelling of it.
+        char listed[64];
+        snprintf(listed, sizeof(listed), "/map_files/%llx-%llx", start, end);
+        if (strcmp(path, listed) != 0 || PGOFFSET(start) != 0 || PGOFFSET(end) != 0)
+            return false;
+        name->kind = PROCFD_MAP;
+        name->start = start >> PAGE_BITS;
+        name->end = end >> PAGE_BITS;
         return true;
     }
     return false;
+}
+
+// Linux's checkpoint_restore_ns_capable, for the machine: what following a
+// link in map_files takes, whoever's it is.
+bool current_may_follow_map_files(void) {
+    return current_capable(CAP_CHECKPOINT_RESTORE_) || current_capable(CAP_SYS_ADMIN_);
 }
 
 // The executable a process is running (mm->exefile), retained; NULL if none.
@@ -93,13 +117,14 @@ static struct fd *procfd_task_exe_retain(struct task *task) {
     return exe;
 }
 
-// Resolves path_raw down to a /proc/PID/fd/N entry, or to /proc/PID/exe,
-// following symlinks by hand rather than through path_normalize's
+// Resolves path_raw down to a /proc/PID/fd/N entry, to /proc/PID/exe or to a
+// file mapped by the process (/proc/PID/map_files), following symlinks by hand rather than through path_normalize's
 // N_SYMLINK_FOLLOW, and returns a retained reference to the underlying struct
 // fd if so -- for exe, the process's mm->exefile. False (nothing retained)
 // when path_raw doesn't ultimately name such an entry. True with *err_out set
 // (and nothing retained) when it does, but the caller may not look at that
-// process's files. *is_exe, when non-NULL, says which of the two it was.
+// process's files. *is_exe, when non-NULL, says that it was not a descriptor
+// (map_files too), and the file is not to be handed out as it is.
 //
 // exe is here for the same reason fd/N is: it is a magic link, and walking its
 // text reaches the file only while that text still names it. It does not for
@@ -146,11 +171,10 @@ static bool procfd_resolve(struct fd *at, const char *path_raw, struct fd **fd_o
         struct mount *mount = find_mount_and_trim_path(normalized);
         if (mount == NULL)
             return false;
-        int pid = 0, fd_no = 0;
-        bool exe = false;
-        if (mount->fs == &procfs && procfd_parse(normalized, &pid, &fd_no, &exe)) {
+        struct procfd_name name = {0};
+        if (mount->fs == &procfs && procfd_parse(normalized, &name)) {
             mount_release(mount);
-            struct task *task = pid_get_task_ref(pid);
+            struct task *task = pid_get_task_ref(name.pid);
             if (task == NULL)
                 return false;
             // Another process's descriptors are not the caller's to open. A
@@ -165,11 +189,22 @@ static bool procfd_resolve(struct fd *at, const char *path_raw, struct fd **fd_o
                 *err_out = _EACCES;
                 return true;
             }
-            if (exe) {
-                struct fd *exefile = procfd_task_exe_retain(task);
+            if (name.kind == PROCFD_MAP && !current_may_follow_map_files()) {
+                task_ref_cnt_mod(task, -1);
+                *err_out = _EPERM;
+                return true;
+            }
+            if (name.kind != PROCFD_FD) {
+                struct fd *exefile = name.kind == PROCFD_EXE ? procfd_task_exe_retain(task) :
+                    proc_map_file_retain(task, name.start, name.end);
                 task_ref_cnt_mod(task, -1);
                 if (exefile == NULL)
                     return false;
+                // A device that is mapped is opened by its name, by the walk.
+                if (name.kind == PROCFD_MAP && !S_ISREG(exefile->type)) {
+                    fd_close(exefile);
+                    return false;
+                }
                 if (is_exe != NULL)
                     *is_exe = true;
                 *fd_out = exefile;
@@ -181,7 +216,7 @@ static bool procfd_resolve(struct fd *at, const char *path_raw, struct fd **fd_o
                 return false;
             }
             lock(&files->lock, 0);
-            struct fd *fd = fdtable_get(files, fd_no);
+            struct fd *fd = fdtable_get(files, name.fd_no);
             if (fd != NULL)
                 fd = fd_retain(fd);
             unlock(&files->lock);
@@ -221,18 +256,17 @@ static bool procfd_resolve(struct fd *at, const char *path_raw, struct fd **fd_o
 // it jumps to that symlink and does not follow it in turn. (Reading the link's
 // text has already asked whether the caller may look at the process.)
 bool procfd_holds_symlink(const char *path) {
-    int pid = 0, fd_no = 0;
-    bool exe = false;
-    if (!procfd_parse(path, &pid, &fd_no, &exe) || exe)
+    struct procfd_name name = {0};
+    if (!procfd_parse(path, &name) || name.kind != PROCFD_FD)
         return false;
-    struct task *task = pid_get_task_ref(pid);
+    struct task *task = pid_get_task_ref(name.pid);
     if (task == NULL)
         return false;
     struct fdtable *files = procfd_task_files_retain(task);
     bool holds = false;
     if (files != NULL) {
         lock(&files->lock, 0);
-        struct fd *fd = fdtable_get(files, fd_no);
+        struct fd *fd = fdtable_get(files, name.fd_no);
         holds = fd_is_opath_link(fd) && S_ISLNK(fd->type);
         unlock(&files->lock);
         fdtable_release(files);

@@ -77,6 +77,12 @@ struct sigaction_ {
 #define SI_SIGIO_ -5
 #define SI_TKILL_ -6
 #define SI_KERNEL_ 128
+// si_code of a signal that says a file is ready (fs/fasync.c).
+#define POLL_CODE_IN_ 1
+#define POLL_CODE_OUT_ 2
+#define POLL_CODE_ERR_ 4
+#define POLL_CODE_PRI_ 5
+#define POLL_CODE_HUP_ 6
 
 // SIGCHLD si_code values (CLD_*). Linux reports these to a SA_SIGINFO SIGCHLD
 // handler and to waitid(2), with si_status carrying the *bare* exit code or
@@ -117,7 +123,14 @@ struct siginfo_ {
     int_t sig;
     int_t sig_errno;
     int_t code;
+    // `poll` is the arm that is filled: any signal can say that a file is ready
+    // (F_SETSIG), with codes others use too.
+    bool of_poll;
     union {
+        struct {
+            long band;
+            int_t fd;
+        } poll;
         struct {
             pid_t_ pid;
             uid_t_ uid;
@@ -157,6 +170,10 @@ struct i386_siginfo_ {
     int_t sig_errno;
     int_t code;
     union {
+        struct {
+            int_t band;
+            int_t fd;
+        } poll;
         struct {
             pid_t_ pid;
             uid_t_ uid;

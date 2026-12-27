@@ -5,7 +5,7 @@
 // Firestorm core, "the silicon underneath". A program that goes by that
 // generates code for an M1: LLVM's JIT takes the host CPU from those two
 // lines, and llvmpipe (Mesa 26, LLVM 22) then emitted a half-precision FADD,
-// which this guest has never had, and died of SIGILL. The guest now carries
+// which this guest did not have then, and died of SIGILL. The guest now carries
 // an identity of its own: implementer 0x00, the code Arm reserves for
 // software (QEMU's own CPU uses it), and a part number no CPU has.
 //
@@ -82,10 +82,11 @@ int main(void) {
         } else if (strncmp(line, "Features", 8) == 0) {
             if (strstr(colon, " cpuid") != NULL)
                 features_cpuid++;
-            // What the guest does not have must not be claimed either: these
-            // are the ones a JIT would act on.
-            CHECK(strstr(colon, " fphp") == NULL && strstr(colon, " asimdhp") == NULL,
-                  "cpuinfo claims half-precision arithmetic (fphp/asimdhp)");
+            // Half precision, which a JIT acts on, is claimed in both places
+            // or in neither.
+            CHECK((strstr(colon, " fphp") != NULL) == ((hwcap >> 9 & 1) != 0) &&
+                  (strstr(colon, " asimdhp") != NULL) == ((hwcap >> 10 & 1) != 0),
+                  "cpuinfo and AT_HWCAP (%#lx) differ on half-precision arithmetic (fphp/asimdhp)", hwcap);
         }
     }
     if (f != NULL)

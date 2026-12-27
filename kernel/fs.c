@@ -18,6 +18,7 @@
 #include "kernel/anonfd_ckpt.h"
 #include "fs/mem.h"
 #include "fs/fd.h"
+#include "fs/fasync.h"
 #include "fs/fifo.h"
 #include "fs/fuse.h"
 #include "fs/inode.h"

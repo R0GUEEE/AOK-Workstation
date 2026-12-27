@@ -16,8 +16,8 @@ bool mem_dev_looks_at_nothing(struct fd *fd);
 // is something past it unless nonblock.
 ssize_t kmsg_stream_read(unsigned long *pos, void *buf, size_t bufsize, bool nonblock);
 int kmsg_stream_poll(unsigned long pos);
-// Wake anything watching /dev/kmsg. Called from ish_vprintk with log_lock
-// released.
+// Have anything watching /dev/kmsg woken, by a thread of its own: ish_vprintk's
+// caller may hold any lock.
 void kmsg_notify_readers(void);
 
 #endif

@@ -46,7 +46,7 @@ sleep-nanosleep sleep-clock_nanosleep-monotonic sleep-clock_nanosleep-realtime
 sleep-clock_nanosleep-boottime sleep-ppoll sleep-pselect6 sleep-epoll_pwait
 sleep-futex sleep-sigtimedwait sleep-semtimedop sleep-recv sleep-clock_nanosleep-cpu
 never-posix never-timerfd never-sleep never-ppoll
-cpu-clocks-forward cpu-children cpu-zombie cpu-ended-thread"
+cpu-clocks-forward cpu-children cpu-zombie cpu-ended-thread cpu-machine"
 fail=0
 legs=0
 

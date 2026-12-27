@@ -321,16 +321,16 @@ static void exec_set_stack_limits(struct task *save, page_t stack_page) {
 // AT_HWCAP: on aarch64, advertise exactly the ISA features the JIT
 // implements, so libc/OpenSSL take their accelerated paths.
 //   FP(0) ASIMD(1) AES(3) PMULL(4) SHA1(5) SHA2(6) CRC32(7)
-//   ATOMICS(8) CPUID(11) ASIMDRDM(12) JSCVT(13) FCMA(14) LRCPC(15)
-//   SHA3(17) ASIMDDP(20) SHA512(21) ILRCPC(26) FLAGM(27),
+//   ATOMICS(8) FPHP(9) ASIMDHP(10) CPUID(11) ASIMDRDM(12) JSCVT(13)
+//   FCMA(14) LRCPC(15) SHA3(17) ASIMDDP(20) SHA512(21) ILRCPC(26) FLAGM(27),
 // matching the ID registers gen.c serves. These hold on EVERY host device:
 // CRC32 and SHA512 run as soft fallbacks where the host CPU lacks
 // the instruction (pre-A10 / pre-A13 — see gen.c's
 // arm64_probe_host_caps), the SHA3 ops are baseline NEON, the LSE
 // atomics run through C helpers, LDAPR, LDAPUR and STLUR are a
 // plain access and a barrier, and what is after v8.1 is made of v8.0
-// instructions (jit/guest-arm64/simd_ext.S). Not set: FPHP and ASIMDHP, the
-// half-precision arithmetic there is no gadget for. amd64 keeps 0 (that path
+// instructions (jit/guest-arm64/simd_ext.S and, for FPHP and ASIMDHP, the
+// half-precision arithmetic, simd_half.S). amd64 keeps 0 (that path
 // predates any x86 HWCAP need). Kept in sync with the ID_AA64ISAR0
 // and ISAR1 values.
 static qword_t exec_hwcap(void) {
@@ -342,7 +342,7 @@ static qword_t exec_hwcap(void) {
         // and MIDR itself was SIGILL.
         hwcap = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) |
                 (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) |
-                (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
+                (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
                 (1u << 15) | (1u << 17) | (1u << 20) | (1u << 21) |
                 (1u << 26) | (1u << 27);
     // riscv64 COMPAT_HWCAP_ISA_*: one bit per ISA letter (bit = c-'a'):

@@ -564,6 +564,9 @@ static void cpu_time_ledger_ticks(const struct cpu_time_ledger *l, struct cpu_us
 
 static lock_t cpu_total_lock = LOCK_INITIALIZER;
 static struct cpu_time_ledger cpu_total_ledger;   // under cpu_total_lock
+// What the machine had used before the image it was restored from. Under
+// cpu_total_lock, and what is of one slot under cpu_slots_lock.
+static struct guest_cpu_usage_saved cpu_usage_before;
 
 void guest_cpu_usage_total(uint64_t user_ns, uint64_t system_ns, struct cpu_usage *out) {
     int ncpu = get_cpu_count();
@@ -572,7 +575,7 @@ void guest_cpu_usage_total(uint64_t user_ns, uint64_t system_ns, struct cpu_usag
     uint64_t capacity = (uint64_t) ncpu * guest_uptime_ns();
     lock(&cpu_total_lock, 0);
     cpu_time_ledger_update(&cpu_total_ledger, capacity, (uint64_t) ncpu * CPU_TIME_SLACK_NS,
-                           user_ns, system_ns);
+                           user_ns + cpu_usage_before.user, system_ns + cpu_usage_before.system);
     cpu_time_ledger_ticks(&cpu_total_ledger, out);
     unlock(&cpu_total_lock);
 }
@@ -601,7 +604,7 @@ void guest_cpu_usage_total(uint64_t user_ns, uint64_t system_ns, struct cpu_usag
 // The sums still won't match exactly: the "cpu" line is the whole process,
 // non-task host threads included.
 
-#define CPU_SLOTS_MAX 64
+#define CPU_SLOTS_MAX GUEST_CPU_SLOTS_MAX
 // Nanoseconds, like everything the ledgers above work in. They were ticks, and
 // every exiting task gave up the fraction of a tick it had run past its last
 // whole one -- up to 10 ms each, which a compile's thousands of short-lived
@@ -652,7 +655,9 @@ uint64_t host_thread_cpu_ns_self(void) {
     return (uint64_t) ts.tv_sec * NSEC_PER_SEC_U64 + (uint64_t) ts.tv_nsec;
 }
 
-void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *system_ns) {
+// What the task's host thread has used, which is all of it but for what a
+// restored task had used before.
+static void task_host_thread_cpu_ns(struct task *task, uint64_t *user_ns, uint64_t *system_ns) {
     *user_ns = 0;
     *system_ns = 0;
 #ifdef __APPLE__
@@ -681,6 +686,10 @@ void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *sys
             *user_ns = (uint64_t) ts.tv_sec * NSEC_PER_SEC_U64 + (uint64_t) ts.tv_nsec;
     }
 #endif
+}
+
+void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *system_ns) {
+    task_host_thread_cpu_ns(task, user_ns, system_ns);
     // And what it had used before the image it was restored from.
     *user_ns += (uint64_t) task->cpu_before_utime.sec * NSEC_PER_SEC_U64
                 + (uint64_t) task->cpu_before_utime.usec * 1000;
@@ -764,7 +773,7 @@ void task_bank_cpu_time(struct task *task) {
     lock(&cpu_slots_lock, 0);
     if (!task->cpu_time_banked) {
         uint64_t user_ns, system_ns;
-        task_thread_cpu_time_ns(task, &user_ns, &system_ns);
+        task_host_thread_cpu_ns(task, &user_ns, &system_ns);
         int slot = task_cpu_slot(task, get_cpu_count_allowed());
         atomic_fetch_add(&cpu_slot_dead_user[slot], user_ns);
         atomic_fetch_add(&cpu_slot_dead_system[slot], system_ns);
@@ -799,8 +808,10 @@ int get_emulated_per_cpu_usage(struct cpu_usage **cpus_usage) {
         // retract it on the next read (backward counters).
         if (task == NULL || task->cpu_time_banked || !task->host_thread_started)
             continue;
+        // (What it had used before a restore is in the slots' own totals from
+        // then, like that of every task there was.)
         uint64_t user_ns, system_ns;
-        task_thread_cpu_time_ns(task, &user_ns, &system_ns);
+        task_host_thread_cpu_ns(task, &user_ns, &system_ns);
         int slot = task_cpu_slot(task, get_cpu_count_allowed());
         busy_user[slot] += user_ns;
         busy_system[slot] += system_ns;
@@ -822,8 +833,10 @@ int get_emulated_per_cpu_usage(struct cpu_usage **cpus_usage) {
     uint64_t free_ns[CPU_SLOTS_MAX] = {0};
     uint64_t over_user = 0, over_system = 0;
     for (int i = 0; i < nslots; i++) {
-        busy_user[i] += atomic_load(&cpu_slot_dead_user[i]) + cpu_slot_spill_user[i];
-        busy_system[i] += atomic_load(&cpu_slot_dead_system[i]) + cpu_slot_spill_system[i];
+        busy_user[i] += atomic_load(&cpu_slot_dead_user[i]) + cpu_slot_spill_user[i] +
+            cpu_usage_before.slot_user[i];
+        busy_system[i] += atomic_load(&cpu_slot_dead_system[i]) + cpu_slot_spill_system[i] +
+            cpu_usage_before.slot_system[i];
         struct cpu_time_ledger *l = &cpu_slot_ledger[i];
         free_ns[i] = cpu_time_ledger_free(l, capacity, CPU_TIME_SLACK_NS,
                                           busy_user[i], busy_system[i]);
@@ -878,4 +891,45 @@ int get_emulated_per_cpu_usage(struct cpu_usage **cpus_usage) {
     unlock(&pids_lock);
     *cpus_usage = cpus;
     return 0;
+}
+
+// For a saved session: both lines as they read now, and as they are to go on
+// from.
+void guest_cpu_usage_save(struct guest_cpu_usage_saved *out) {
+    memset(out, 0, sizeof(*out));
+    get_total_cpu_usage();
+    struct cpu_usage *cpus = NULL;
+    if (get_emulated_per_cpu_usage(&cpus) == 0)
+        free(cpus);
+    lock(&cpu_total_lock, 0);
+    out->user = cpu_total_ledger.user;
+    out->system = cpu_total_ledger.system;
+    unlock(&cpu_total_lock);
+    lock(&cpu_slots_lock, 0);
+    for (int i = 0; i < CPU_SLOTS_MAX; i++) {
+        out->slot_user[i] = cpu_slot_ledger[i].user;
+        out->slot_system[i] = cpu_slot_ledger[i].system;
+    }
+    unlock(&cpu_slots_lock);
+}
+
+void guest_cpu_usage_resume(const struct guest_cpu_usage_saved *saved) {
+    int ncpu = get_cpu_count();
+    if (ncpu < 1)
+        ncpu = 1;
+    if (ncpu > CPU_SLOTS_MAX)
+        ncpu = CPU_SLOTS_MAX;
+    lock(&cpu_total_lock, 0);
+    cpu_usage_before.user = saved->user;
+    cpu_usage_before.system = saved->system;
+    unlock(&cpu_total_lock);
+    lock(&cpu_slots_lock, 0);
+    memset(cpu_usage_before.slot_user, 0, sizeof(cpu_usage_before.slot_user));
+    memset(cpu_usage_before.slot_system, 0, sizeof(cpu_usage_before.slot_system));
+    // A CPU this machine does not have did what one that it has is said to.
+    for (int i = 0; i < CPU_SLOTS_MAX; i++) {
+        cpu_usage_before.slot_user[i % ncpu] += saved->slot_user[i];
+        cpu_usage_before.slot_system[i % ncpu] += saved->slot_system[i];
+    }
+    unlock(&cpu_slots_lock);
 }

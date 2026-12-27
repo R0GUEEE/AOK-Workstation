@@ -4,6 +4,7 @@
 #include "kernel/pid_ns.h"
 #include "kernel/anonfd_ckpt.h"
 #include "kernel/calls.h"
+#include "kernel/fanotify.h"
 #include "kernel/sysctl.h"
 #include "kernel/fs.h"
 #include "fs/proc.h"
@@ -309,6 +310,7 @@ void proc_mountinfo_notify_changed(void) {
         // proc_poll takes no locks, satisfying poll_wakeup's contract.
         poll_wakeup(fd, POLL_READ);
     unlock(&mountinfo_fds_lock);
+    fanotify_mounts_changed();
 }
 
 static int proc_getpath(struct fd *fd, char *buf) {

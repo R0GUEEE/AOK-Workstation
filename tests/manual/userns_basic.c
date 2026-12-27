@@ -482,10 +482,12 @@ static void case_refused(void) {
     MUST(unshare(CLONE_NEWUSER) == -1 && errno == EINVAL, "unshare(CLONE_NEWUSER) with a second thread did not fail with EINVAL");
 }
 
+// The machine's, from before anything here set one.
+static char hostname[128];
 static void parent_hostname_unchanged(void) {
     char name[128] = "";
     gethostname(name, sizeof(name));
-    CHECK(strcmp(name, "userns-test") != 0, "the hostname set inside a namespace is the machine's now");
+    CHECK(strcmp(name, hostname) == 0, "the hostname was \"%s\" and is \"%s\" now", hostname, name);
 }
 
 int main(int argc, char **argv) {
@@ -494,6 +496,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    gethostname(hostname, sizeof(hostname));
     ssize_t exe_len = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
     if (exe_len <= 0) {
         printf(NAME ": FAIL setup: readlink /proc/self/exe: %s\n", strerror(errno));

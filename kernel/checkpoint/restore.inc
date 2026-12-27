@@ -8,6 +8,9 @@
 // and be current.
 // What the restore has built so far, shared by every task in the image.
 struct ckpt_restore_state {
+    // Descriptions with someone to signal (ckpt_restore_async).
+    struct ckpt_fd *asyncs;
+    uint32_t asyncs_count;
     // Each task's root and working directory (ckpt_restore_dirs).
     struct ckpt_dirs { struct task *task; char *root, *cwd; } *dirs;
     uint32_t dirs_count;
@@ -180,6 +183,37 @@ static int ckpt_pty_map_get(struct ckpt_restore_state *st, int old_num) {
 // descriptor in a process's table is a separate retain. Getting this wrong the
 // other way round closed the standard streams an extra time each, which shut
 // the app's real stdout and made a restored guest look silently hung.
+static int ckpt_note_async(struct ckpt_restore_state *st, const struct ckpt_fd *cf) {
+    if (cf->kind == CKPT_FD_REF || (cf->owner == 0 && cf->async_sig == 0 && cf->async_flags == 0))
+        return 0;
+    struct ckpt_fd *grown = realloc(st->asyncs, (st->asyncs_count + 1) * sizeof(*grown));
+    if (grown == NULL)
+        return _ENOMEM;
+    st->asyncs = grown;
+    st->asyncs[st->asyncs_count++] = *cf;
+    return 0;
+}
+
+// Once every descriptor is what it was: what it has to say already is not told.
+static void ckpt_restore_async(struct ckpt_restore_state *st) {
+    for (uint32_t i = 0; i < st->asyncs_count; i++) {
+        const struct ckpt_fd *cf = &st->asyncs[i];
+        struct fd *fd = cf->id < st->id_count ? st->by_id[cf->id] : NULL;
+        if (fd == NULL)
+            continue;
+        fd->owner = cf->owner;
+        fd->async.owner_uid = cf->owner_uid;
+        fd->async.owner_euid = cf->owner_euid;
+        fd->async.owner_tid = (cf->async_flags & CKPT_ASYNC_TID) != 0;
+        fd->async.sig = cf->async_sig < NUM_SIGS ? (int) cf->async_sig : 0;
+        fasync_owner_changed(fd);
+        if ((cf->async_flags & CKPT_ASYNC_ON) && fasync_supported(fd))
+            fasync_set(fd, (fd_t) cf->async_fd, true);
+        // (A terminal with no owner is given one as its signals are asked for.)
+        fd->owner = cf->owner;
+    }
+}
+
 static int ckpt_id_put(struct ckpt_restore_state *st, uint32_t id, struct fd *fd) {
     if (id == UINT32_MAX)
         return 0;   // the save could not allocate an id; nothing refers to it

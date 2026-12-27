@@ -336,7 +336,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size, bool *decides_r
     io_account_write(fd, res);
     if (res > 0)
         notify_fd(fd, FAN_MODIFY_);
-    return res;
+    return fd->async.on ? fasync_wrote(fd_no, (int_t) res, size) : res;
 }
 
 static dword_t sys_write_common(fd_t fd_no, guest_addr_t buf_addr, dword_t size) {
@@ -1112,6 +1112,15 @@ static int fd_ioctl(struct fd *fd, dword_t cmd, guest_addr_t arg) {
     return res;
 }
 
+static int set_async(struct fd *fd, fd_t f, guest_addr_t on_addr) {
+    dword_t on;
+    if (user_get(on_addr, on))
+        return _EFAULT;
+    if (!on == !fd->async.on)
+        return 0;
+    return fasync_supported(fd) ? fasync_set(fd, f, on) : _ENOTTY;
+}
+
 static int set_nonblock(struct fd *fd, guest_addr_t nb_addr) {
     dword_t nonblock;
     if (user_get(nb_addr, nonblock))
@@ -1270,6 +1279,16 @@ static dword_t sys_ioctl_common(fd_t f, dword_t cmd, guest_addr_t arg) {
     switch (cmd) {
         case FIONBIO_:
             return set_nonblock(fd, arg);
+        case FIOASYNC_:
+            return set_async(fd, f, arg);
+        case FIOSETOWN_: case SIOCSPGRP_: case FIOGETOWN_: case SIOCGPGRP_: {
+            if (!S_ISSOCK(fd->type))
+                break;
+            dword_t who = (dword_t) fd_getown(fd);
+            if (cmd == FIOGETOWN_ || cmd == SIOCGPGRP_)
+                return user_put(arg, who) ? _EFAULT : 0;
+            return user_get(arg, who) ? _EFAULT : fd_setown(fd, (pid_t_) who, false);
+        }
         case FIOCLEX_:
             bit_set(f, current->files->cloexec);
             return 0;

@@ -244,6 +244,22 @@ _fval2  .req x25
     msr nzcv, x17
 .endm
 
+// A conversion to fixed point scales and then converts. A number that fits no 64 bits
+// is made 2^63, of its sign, before: scaled it still does not fit, which is Invalid
+// alone, where the multiplication could overflow and say so. `a` is the operand and
+// `t` a piece of v28 of the same shape.
+.macro fixed_limit bits, a, t
+.if \bits == 32
+    movi v28.4s, #0x5f, lsl #24
+.else
+    mov x17, #0x43e0000000000000
+    dup v28.2d, x17
+.endif
+    fmin \a, \a, \t
+    fneg \t, \t
+    fmax \a, \a, \t
+.endm
+
 .macro store_flags
     mrs x17, nzcv
     str w17, [_cpu, #CPU_nzcv]

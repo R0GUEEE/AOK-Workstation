@@ -95,6 +95,8 @@ int main(int argc, char **argv) {
     put(DIR "/ram/f", "ram"), put(DIR "/ram/quiet", "quiet"), mkdir(DIR "/ram/d", 0700);
 
     int files = init(0), whole = init(0), mounts = init(0), names = init(0xc00), asks = init(4);
+    int trees = init(0x4000);
+    mark(trees, 0x110, 0x3000000, "/proc/self/ns/mnt");
     mark(files, 0, OPEN, DIR "/f");
     mark(files, 0, OPEN, DIR "/ram/f");
     mark(whole, 0x100, OPEN, DIR "/ram");
@@ -104,6 +106,9 @@ int main(int argc, char **argv) {
     mark(asks, 0, OPEN_PERM, DIR "/asked");
 
     // What waits at the save, and is read after it in both lives.
+    mkdir(DIR "/ram/m", 0700);
+    if (mount("none", DIR "/ram/m", "tmpfs", 0, NULL) != 0)
+        perror("mount");
     touch(DIR "/f");
     touch(DIR "/ram/f");
     mkdir(DIR "/ram/d/new", 0700);
@@ -132,7 +137,17 @@ int main(int argc, char **argv) {
     printf("life: %s\n", restored ? "restored" : "original");
 
     check(marks_of(files) == 2 && marks_of(whole) == 2 && marks_of(mounts) == 1 && marks_of(names) == 1 &&
-            marks_of(asks) == 1, "the marks");
+            marks_of(asks) == 1 && marks_of(trees) == 1, "the marks");
+    // A mount has another ID after a restore, so what waited is no use then: the
+    // listener is told to look at them all again.
+    struct { struct event e; uint8_t type, pad; uint16_t len; uint32_t zero; uint64_t id; } m;
+    if (restored)
+        check(read(trees, &m, sizeof(m)) == sizeof(m.e) && m.e.mask == 0x4000 && m.e.fd == -1, "the mounts are other ones");
+    else
+        check(read(trees, &m, sizeof(m)) == sizeof(m) && m.e.mask == 0x1000000 && m.type == 7, "the mount");
+    check(read(trees, &m, sizeof(m)) < 0 && errno == EAGAIN, "nothing more of the mounts");
+    check(umount(DIR "/ram/m") == 0 && read(trees, &m, sizeof(m)) == sizeof(m) && m.e.mask == 0x2000000 && m.type == 7 &&
+            m.id > 1u << 31, "a mount taken off");
     heard(files, OPEN, "root", "the event of a file on the root");
     heard(files, OPEN, "ram", "the event of a file on the tmpfs");
     heard(whole, OPEN, "ram", "the event of the filesystem's mark");

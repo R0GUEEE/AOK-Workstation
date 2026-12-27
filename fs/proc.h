@@ -13,6 +13,9 @@ struct proc_entry {
     char *name;
     pid_t_ pid;
     sdword_t fd; // typedef might not have been read yet
+    // A mapping in map_files: its pages, and its link's permission bits.
+    uint64_t map_start, map_end;
+    unsigned map_mode;
     struct proc_dir_entry *parent;
     // Set for a .readlink that readlink(2) itself asked for, clear for one the
     // path walk follows: see proc_readlink_shown.
@@ -118,6 +121,10 @@ struct proc_children {
 };
 
 #define PROC_CHILDREN(...) { .count = sizeof((struct proc_dir_entry[])__VA_ARGS__) / sizeof(struct proc_dir_entry), .entries = __VA_ARGS__ }
+
+// The file mapped at exactly [start, end) of `task`, retained: what a name in
+// /proc/<pid>/map_files stands for. NULL if there is none.
+struct fd *proc_map_file_retain(struct task *task, uint64_t start, uint64_t end);
 
 // open(2) on a /proc/pid/ns/* magic link: returns a namespace fd (NULL if
 // name is not a namespace entry -- caller falls back to path resolution).

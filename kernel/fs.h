@@ -194,6 +194,8 @@ void fd_identity(struct fd *fd, uint64_t *ino, dev_t_ *dev);
 // descriptive (non-path) readlink target. False if path isn't such an
 // entry (result untouched, caller falls through to normal resolution).
 bool procfd_holds_symlink(const char *path);
+// Whether the caller may follow a link in /proc/<pid>/map_files.
+bool current_may_follow_map_files(void);
 bool procfd_statat(struct fd *at, const char *path, struct statbuf *stat, int *err_out);
 // Same, for a /proc/PID/ns/* nsfs magic link. systemd's namespace-support
 // probe is access() on one of these, so a miss here disables namespace setup
@@ -634,6 +636,7 @@ bool mount_param_flag(const char *info, const char *flag);
 // O_LARGEFILE (0100000; arm64 relocates it, calls.c). Every open by a 64-bit
 // task gets it (Linux's force_o_largefile in build_open_flags) and F_GETFL
 // reports it; a 32-bit task has it only if it asked, which musl always does.
+#define O_ASYNC_ (1 << 13)     // fs/fasync.c
 #define O_LARGEFILE_ (1 << 15)
 #define O_DIRECTORY_ (1 << 16)
 #define O_NOFOLLOW_ (1 << 17)
@@ -668,6 +671,11 @@ bool mount_param_flag(const char *info, const char *flag);
 #define SIOCOUTQ_ 0x5411
 #define FIONREAD_ 0x541b
 #define FIONBIO_ 0x5421
+#define FIOASYNC_ 0x5452
+#define FIOSETOWN_ 0x8901
+#define SIOCSPGRP_ 0x8902
+#define FIOGETOWN_ 0x8903
+#define SIOCGPGRP_ 0x8904
 #define FIONCLEX_ 0x5450
 #define FIOCLEX_ 0x5451
 

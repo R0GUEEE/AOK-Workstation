@@ -529,6 +529,8 @@ proc_pid_stat_cputime.c        run
 pty_line_discipline.c          run
 pty_peer_locks.c               run
 pts_node_gone.c                run
+proc_map_files.c               run root
+signal_driven_io.c             run
 proc_pid_io.c                  run
 taskstats_genl.c               run
 acct_records.c                 run root
@@ -592,6 +594,7 @@ inotify_bind_alias.c           run root
 inotify_fionread.c             run
 fanotify_calls.c               run root
 fanotify_events.c              run root
+fanotify_mounts.c              run root
 statx_mnt_id_timerfd.c         run
 timerfd_settime_readiness.c    run
 opath_symlink_pidfd_wait.c     run
@@ -727,6 +730,7 @@ arm64/vector_smoke.c           run=arm64
 arm64/simd_elem_moves.c        run=arm64
 arm64/simd_three_same.c        run=arm64
 arm64/simd_ext.c               run=arm64
+arm64/simd_half.c              run=arm64
 arm64/alu_ospec.c              run=arm64
 arm64/ldst_lspec.c             run=arm64
 arm64/vldst_lspec.c            run=arm64

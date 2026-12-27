@@ -1,3 +1,4 @@
+#include "fs/fasync.h"
 #include "fs/sock/sock_internal.h"
 
 struct unix_inflight_user {
@@ -973,6 +974,8 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
     free(dgram_iov);
     if (unix_dgram_send && send_res >= (ssize_t) sizeof(dgram_hdr))
         send_res -= sizeof(dgram_hdr);
+    if (sock->async.on && send_res >= 0)
+        fasync_wrote(sock_fd, (int_t) send_res, requested);
     if (send_res < 0) {
         if (send_res > -4096 && send_res < 0 && errno == 0) {
             err = (int) send_res;
@@ -1049,7 +1052,7 @@ out_free_scm:
 out_free_iov:
     free_msghdr_iov(msg_iov, msg.msg_iovlen);
     free(msg_iov_fake);
-    return err;
+    return fasync_wrote(sock_fd, err, 0);
 }
 
 int_t sys_sendmsg_guest(fd_t sock_fd, guest_addr_t msghdr_addr, int_t flags) {

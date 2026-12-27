@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include "kernel/errno.h"
 #include "kernel/log.h"
 #include "kernel/random.h"
@@ -175,6 +177,8 @@ struct dev_ops random_dev = {
 static struct list kmsg_fds = LIST_INITIALIZER(kmsg_fds);
 static lock_t kmsg_fds_lock = LOCK_INITIALIZER;
 
+static void kmsg_waker_start(void);
+
 static int kmsg_open(int UNUSED(major), int UNUSED(minor), struct fd *fd) {
     // As syslog(2) (kernel/log.c); writing to it is another matter.
     if ((fd->flags & O_ACCMODE_) != O_WRONLY_ && sysctl_get(&sysctl_dmesg_restrict) &&
@@ -189,6 +193,7 @@ static int kmsg_open(int UNUSED(major), int UNUSED(minor), struct fd *fd) {
     uint64_t at = 0;
     fd->kmsg.seq = ish_log_line_seek(&at);
     fd->offset = (unsigned long) at;
+    kmsg_waker_start();
     lock(&kmsg_fds_lock, 0);
     list_add(&kmsg_fds, &fd->kmsg.link);
     unlock(&kmsg_fds_lock);
@@ -203,20 +208,58 @@ static int kmsg_close(struct fd *fd) {
     return 0;
 }
 
-void kmsg_notify_readers(void) {
-    // ish_vprintk calls this with log_lock released, so nothing here can be
-    // waiting on it. poll_wakeup's FIXME path logs, though, which would come
-    // straight back in and try to take a poll_lock this thread already holds.
-    static __thread bool notifying = false;
-    if (notifying)
-        return;
-    notifying = true;
+static void kmsg_wake_readers(void) {
     lock(&kmsg_fds_lock, 0);
     struct fd *fd;
     list_for_each_entry(&kmsg_fds, fd, kmsg.link)
         poll_wakeup(fd, POLL_READ);
     unlock(&kmsg_fds_lock);
-    notifying = false;
+}
+
+// A line is logged by whoever has something to say, with any lock held, and a
+// poll that is woken has its own: waking it from there could wait for a poll that
+// waits, in what another of its descriptors answers, for that very lock. So a
+// thread that holds nothing does it. It is there once /dev/kmsg was opened.
+static pthread_mutex_t kmsg_news_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t kmsg_news_cond = PTHREAD_COND_INITIALIZER;
+static bool kmsg_news;
+static _Atomic bool kmsg_waker;
+
+static void *kmsg_waker_thread(void *unused) {
+    (void) unused;
+#if __APPLE__
+    pthread_setname_np("kmsg");
+#else
+    pthread_setname_np(pthread_self(), "kmsg");
+#endif
+    for (;;) {
+        pthread_mutex_lock(&kmsg_news_lock);
+        while (!kmsg_news)
+            pthread_cond_wait(&kmsg_news_cond, &kmsg_news_lock);
+        kmsg_news = false;
+        pthread_mutex_unlock(&kmsg_news_lock);
+        kmsg_wake_readers();
+    }
+    return NULL;
+}
+
+static void kmsg_waker_start(void) {
+    if (atomic_exchange(&kmsg_waker, true))
+        return;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, kmsg_waker_thread, NULL) == 0)
+        pthread_detach(thread);
+    else
+        atomic_store(&kmsg_waker, false);
+}
+
+void kmsg_notify_readers(void) {
+    if (!atomic_load_explicit(&kmsg_waker, memory_order_relaxed))
+        return;
+    pthread_mutex_lock(&kmsg_news_lock);
+    kmsg_news = true;
+    pthread_cond_signal(&kmsg_news_cond);
+    pthread_mutex_unlock(&kmsg_news_lock);
 }
 
 // The kernel log as a byte stream, which is what /proc/kmsg serves
@@ -589,6 +632,8 @@ static ssize_t kmsg_write(struct fd *UNUSED(fd), const void *buf, size_t bufsize
     if (n > 0)
         // Never as the format string itself: the text is the guest's.
         ish_printk("%.*s\n", (int) n, msg + skip);
+    // Its writer holds nothing, and whoever polls next is to find it told.
+    kmsg_wake_readers();
     return (ssize_t) bufsize;
 }
 

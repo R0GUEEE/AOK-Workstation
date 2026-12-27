@@ -610,6 +610,27 @@ static int race_main(void) {
     _exit(failures == 0 ? 0 : 1);
 }
 
+// /proc/stat's cpu line and cpuN lines: user, system, idle. And the uptime.
+static struct machine {
+    int n;
+    unsigned long long used[65][3];
+    double uptime;
+} machine_before;
+static void read_machine(struct machine *m) {
+    char line[512], name[32];
+    unsigned long long nice;
+    m->n = 0;
+    FILE *f = fopen("/proc/stat", "r");
+    while (f != NULL && m->n < 65 && fgets(line, sizeof(line), f) != NULL) {
+        unsigned long long *u = m->used[m->n];
+        if (strncmp(line, "cpu", 3) == 0 && sscanf(line, "%31s %llu %llu %llu %llu", name, &u[0], &nice, &u[1], &u[2]) == 5)
+            m->n++;
+    }
+    if (f != NULL)
+        fclose(f);
+    m->uptime = now(CLOCK_BOOTTIME);
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "after";
     if (strcmp(mode, "race") == 0) {
@@ -662,6 +683,7 @@ int main(int argc, char **argv) {
     waitpid(reaped, NULL, 0);
     struct rusage before_children;
     getrusage(RUSAGE_CHILDREN, &before_children);
+    read_machine(&machine_before);
     pthread_create(&th, NULL, spinner, NULL);
 
     // ---- alarm(), the reported case: a child using SIGALRM as a timeout.
@@ -1197,6 +1219,22 @@ int main(int argc, char **argv) {
     check("cpu-zombie", zw == unreaped && WIFEXITED(zst) &&
                         tv_d(u.ru_utime) + tv_d(u.ru_stime) >= BURN_CHILD,
           "wait4 -> %d, %.3f s used", (int) zw, tv_d(u.ru_utime) + tv_d(u.ru_stime));
+    // The machine's own totals, in which the child that had ended is too. No
+    // line of them goes back, and what was not used is idle and no more: the
+    // time the restore gave back is not idle time.
+    struct machine m;
+    read_machine(&m);
+    int back = m.n != machine_before.n || m.n < 2 ? 0 : -1;
+    for (int i = 0; back < 0 && i < m.n; i++)
+        for (int j = 0; j < 3; j++)
+            if (m.used[i][j] < machine_before.used[i][j])
+                back = i;
+    double total = (double) (m.used[0][0] + m.used[0][1] + m.used[0][2]) / 100, cpus = (m.n - 1) * m.uptime;
+    check("cpu-machine", back < 0 && m.used[0][0] + m.used[0][1] >= (unsigned long long) (2 * BURN_CHILD * 100) &&
+                         total > cpus - 1 && total < cpus + 1,
+          "%d lines, line %d went back; %llu user, %llu system and %llu idle, and had %llu, %llu and %llu; "
+          "%.1f s in all, of %.1f", m.n, back, m.used[0][0], m.used[0][1], m.used[0][2], machine_before.used[0][0],
+          machine_before.used[0][1], machine_before.used[0][2], total, cpus);
     double main_cpu = now(CLOCK_THREAD_CPUTIME_ID), all_cpu = now(CLOCK_PROCESS_CPUTIME_ID);
     check("cpu-ended-thread", all_cpu >= main_cpu + burned_thread() + BURN_CHILD,
           "the process used %.3f s: this thread %.3f, the burner %.3f, one that has ended %.1f",

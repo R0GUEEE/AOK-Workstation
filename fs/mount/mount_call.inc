@@ -687,7 +687,9 @@ dword_t sys_mount_guest(guest_addr_t source_addr, guest_addr_t point_addr, guest
     }
     if (fs == NULL) {
         unlock(&mounts_lock);
-        return _EINVAL;
+        // mount(8) says "unknown filesystem type" to the second, and "wrong fs
+        // type, bad option, ..." to the first.
+        return type_addr == 0 ? _EINVAL : _ENODEV;
     }
 
     err = do_mount(fs, source, point, data, flags & MS_FLAGS);

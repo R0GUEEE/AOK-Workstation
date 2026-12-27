@@ -9,6 +9,7 @@
 #include "kernel/notify.h"
 #include "fs/poll.h"
 #include "fs/fd.h"
+#include "fs/fasync.h"
 #include "fs/inode.h"
 #include "fs/devices.h"
 #include "fs/tty.h"
@@ -484,6 +485,8 @@ void fdtable_do_cloexec(struct fdtable *table) {
 
 #define F_SETOWN_ 8
 #define F_GETOWN_ 9
+#define F_SETSIG_ 10
+#define F_GETSIG_ 11
 #define F_SETOWN_EX_ 15
 #define F_GETLEASE_ 1025
 #define F_DUPFD_QUERY_ 1027
@@ -507,9 +510,9 @@ struct f_owner_ex_ {
 // target exists: who > 0 must be a live pid, who < 0 must be a live process
 // group (kill_group uses the same pid_get() check for -pgid). who == 0 clears
 // the owner and is always accepted. Returns 0 on success, _ESRCH otherwise.
-static int fd_setown(struct fd *fd, pid_t_ who) {
+int fd_setown(struct fd *fd, pid_t_ who, bool tid) {
     if (who == 0) {
-        fd->owner = 0;
+        fd_setown_global(fd, 0, false);
         return 0;
     }
     complex_lockt(&pids_lock, 0);
@@ -521,8 +524,20 @@ static int fd_setown(struct fd *fd, pid_t_ who) {
         return _ESRCH;
     // Kept as the machine's number (kernel/pid_ns.h): whoever asks later
     // may be in another pid namespace.
-    fd->owner = who > 0 ? current_pid_global(who) : -current_pid_global(-who);
+    fd_setown_global(fd, who > 0 ? current_pid_global(who) : -current_pid_global(-who), tid);
     return 0;
+}
+
+void fd_setown_global(struct fd *fd, pid_t_ who, bool tid) {
+    fd->owner = who;
+    fd->async.owner_tid = tid;
+    fd->async.owner_uid = current->uid;
+    fd->async.owner_euid = current->euid;
+    fasync_owner_changed(fd);
+}
+
+pid_t_ fd_getown(struct fd *fd) {
+    return fd->owner >= 0 ? current_pid_shown(fd->owner) : -current_pid_shown(-fd->owner);
 }
 
 #define F_GETLK_ 5
@@ -667,7 +682,8 @@ int fd_getflags(struct fd *fd) {
     // Linux drops the creation flags once the open is done (do_dentry_open),
     // and O_CLOEXEC is a descriptor flag (F_GETFD), never a status flag.
     // (O_NOATIME is kept here alone; no filesystem's getflags has it.)
-    return (flags & ~(O_CREAT_ | O_EXCL_ | O_NOCTTY_ | O_TRUNC_ | O_CLOEXEC_)) | (fd->flags & O_NOATIME_);
+    return (flags & ~(O_CREAT_ | O_EXCL_ | O_NOCTTY_ | O_TRUNC_ | O_CLOEXEC_)) | (fd->flags & O_NOATIME_) |
+        (fd->async.on ? O_ASYNC_ : 0);
 }
 
 int fd_setflags(struct fd *fd, int flags) {
@@ -764,6 +780,11 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
                 if ((int) ret < 0)
                     break;
             }
+            // As Linux's setfl: a file with no signals to send says yes, and
+            // F_GETFL then that it is not so.
+            if (!(arg & O_ASYNC_) != !fd->async.on && fasync_supported(fd) &&
+                    (int) (ret = fasync_set(fd, f, arg & O_ASYNC_)) < 0)
+                break;
             ret = fd_setflags(fd, arg);
             if ((int) ret >= 0)
                 fd->flags = (fd->flags & ~O_NOATIME_) | (arg & O_NOATIME_);
@@ -771,14 +792,28 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
 
         case F_GETOWN_:
             STRACE("fcntl(%d, F_GETOWN)", f);
-            ret = (dword_t) (fd->owner >= 0 ? current_pid_shown(fd->owner) : -current_pid_shown(-fd->owner));
+            ret = (dword_t) fd_getown(fd);
             break;
         case F_SETOWN_: {
             pid_t_ who = (pid_t_) arg;
             STRACE("fcntl(%d, F_SETOWN, %d)", f, who);
-            ret = fd_setown(fd, who);
+            ret = fd_setown(fd, who, false);
             break;
         }
+        // Which signal says the file has something, 0 being SIGIO and no word of
+        // which file.
+        case F_GETSIG_:
+            STRACE("fcntl(%d, F_GETSIG)", f);
+            ret = (dword_t) fd->async.sig;
+            break;
+        case F_SETSIG_:
+            STRACE("fcntl(%d, F_SETSIG, %d)", f, arg);
+            ret = _EINVAL;
+            if ((dword_t) arg < NUM_SIGS) {
+                fd->async.sig = (int) arg;
+                ret = 0;
+            }
+            break;
 
         // glibc implements fcntl(fd, F_GETOWN) by issuing F_GETOWN_EX with a
         // pointer to struct f_owner_ex (to avoid the signed-pid ambiguity of
@@ -788,14 +823,14 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
         case F_GETOWN_EX_: {
             STRACE("fcntl(%d, F_GETOWN_EX)", f);
             struct f_owner_ex_ owner_ex;
-            pid_t_ who = fd->owner >= 0 ? current_pid_shown(fd->owner) : -current_pid_shown(-fd->owner);
+            pid_t_ who = fd_getown(fd);
             if (who < 0) {
                 owner_ex.type = F_OWNER_PGRP_;
                 owner_ex.pid = -who;
             } else {
                 // who == 0 (no owner) reports as F_OWNER_TID with pid 0, like
                 // Linux; who > 0 is a pid owner.
-                owner_ex.type = who > 0 ? F_OWNER_PID_ : F_OWNER_TID_;
+                owner_ex.type = who > 0 && !fd->async.owner_tid ? F_OWNER_PID_ : F_OWNER_TID_;
                 owner_ex.pid = who;
             }
             if (user_write(arg, &owner_ex, sizeof(owner_ex))) {
@@ -825,7 +860,7 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
                     ret = _EINVAL;
                     goto owner_ex_done;
             }
-            ret = fd_setown(fd, who);
+            ret = fd_setown(fd, who, owner_ex.type == F_OWNER_TID_);
         owner_ex_done:
             break;
         }
