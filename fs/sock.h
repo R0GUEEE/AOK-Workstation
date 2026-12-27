@@ -331,6 +331,7 @@ static inline int sock_type_to_real(int type, int protocol) {
 // MSG_NOSIGNAL anyway. What it controls is whether the GUEST gets the signal,
 // which is decided when the host errno is mapped -- see errno_map_flags().
 #define MSG_NOSIGNAL_ 0x4000
+#define MSG_MORE_ 0x8000
 // recvmsg only: mark every fd received through SCM_RIGHTS close-on-exec. It
 // exists because there is no race-free way to do it afterwards -- an exec
 // between the recvmsg and the fcntl leaks the descriptor.

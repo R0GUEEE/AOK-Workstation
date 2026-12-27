@@ -287,4 +287,8 @@ void ptrace_trap_stop_if_pending(void);
 // is held.
 bool ptrace_attach_fork_child(struct task *child, struct task *tracee);
 
+// The system call a task is in, from its registers: its number, with its
+// arguments and the two pointers. For /proc/<pid>/syscall.
+qword_t ptrace_syscall_now(const struct task *task, qword_t args[6], qword_t *ip, qword_t *sp);
+
 #endif /* KERNEL_PTRACE_H */

@@ -17,6 +17,10 @@ struct pipe_ahead;
 // After the host open of `fd`: if it is a FIFO, count this description as a
 // reader, a writer or both, by `accmode` (the guest's O_ACCMODE_ bits).
 void host_fifo_attach(struct fd *fd, int accmode);
+// For an open that waits: until the other end is there, or has been and gone,
+// which completes an open on Linux too. Whoever opens it is attached already.
+// EINTR for a signal or a freeze.
+int host_fifo_wait_peer(struct fd *fd);
 // From the close: uncount it, and wake whoever's state that changed.
 void host_fifo_detach(struct fd *fd);
 // Whether `fd` is a tracked host FIFO.

@@ -8,7 +8,7 @@
 // retransmission limit) and for one that speaks only when something happens
 // that cannot happen here (SO_RXQ_OVFL counts what was dropped, IP_RECVFRAGSIZE
 // speaks of fragments). It is wrong for a promise: a program that turned
-// UDP_SEGMENT on would go on to hand over 64 KB as one datagram, one with
+// UDP_ENCAP on would go on to hand over what it wants wrapped, one with
 // IP_MINTTL would believe itself guarded. Those are NOT_ON: there to be read,
 // and to be turned off, and ENOPROTOOPT to turn on, which is what a Linux
 // without them says and every program handles.
@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include "fs/sock/sock_internal.h"
 #include "kernel/time.h"
+
+enum { UDP_CORK_ = 1, UDP_SEGMENT_ = 103 };
 
 // Sockets an option is there on.
 #define T4 1        // IPv4 stream
@@ -136,11 +138,11 @@ static const struct opt_row table[] = {
     {IPPROTO_TCP, 45, TCP_, RANGE, .width = 4, .def = 200000, .lo = 4001, .hi = 200000},     // TCP_RTO_MIN_US
     {IPPROTO_TCP, 46, TCP_, RANGE, .width = 4, .def = 200000, .lo = 4001, .hi = 200000},     // TCP_DELACK_MAX_US
 
-    {IPPROTO_UDP, 1, UDP_, NOT_ON, .width = 4},                      // UDP_CORK
+    {IPPROTO_UDP, UDP_CORK_, UDP_, FLAG, .width = 4},
     {IPPROTO_UDP, 100, UDP_, NOT_ON, .width = 4},                    // UDP_ENCAP
     {IPPROTO_UDP, 101, UDP_, FLAG, .width = 4},                      // UDP_NO_CHECK6_TX
     {IPPROTO_UDP, 102, UDP_, FLAG, .width = 4},                      // UDP_NO_CHECK6_RX
-    {IPPROTO_UDP, 103, UDP_, NOT_ON, .width = 4},                    // UDP_SEGMENT
+    {IPPROTO_UDP, UDP_SEGMENT_, UDP_, RANGE, .width = 4, .lo = 0, .hi = 65535},
     {IPPROTO_UDP, 104, UDP_, FLAG, .width = 4},                      // UDP_GRO: may join, need not
 
     {IPPROTO_IPV6, 2, V6_, NOT_ON, .width = 4},                      // IPV6_2292PKTINFO
@@ -225,6 +227,8 @@ static void note_wanted_locked(struct fd *sock, dword_t level, dword_t option, i
         {SOL_SOCKET_, SO_TIMESTAMPNS_, SOCK_WANTS_STAMPNS},
         {SOL_SOCKET_, SO_TIMESTAMP_NEW_, SOCK_WANTS_STAMP_NEW},
         {SOL_SOCKET_, SO_TIMESTAMPNS_NEW_, SOCK_WANTS_STAMPNS_NEW},
+        {IPPROTO_UDP, UDP_SEGMENT_, SOCK_WANTS_SEGMENT},
+        {IPPROTO_UDP, UDP_CORK_, SOCK_WANTS_CORK},
     };
     for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
         if (wanted[i].level != level || wanted[i].option != option)
@@ -310,10 +314,13 @@ void sockopt_kept_free(struct fd *sock) {
 // What a socket's options have the host do, once they are set: on the way in,
 // and again on the host socket a checkpoint restore made.
 void sockopt_host_apply(struct fd *sock, dword_t level, dword_t option, int64_t value) {
-    if (sock->real_fd < 0 || sock->socket.net_emul || sock->socket.net_emul_icmp)
+    if (sock->real_fd < 0 || sock->socket.net_emul_icmp || (sock->socket.net_emul && level != IPPROTO_UDP))
         return;
     int host = 0;
-    if (level == IPPROTO_TCP && option == TCP_NOTSENT_LOWAT_) {
+    if (level == IPPROTO_UDP && option == UDP_CORK_) {
+        if (value == 0)
+            udp_uncork(sock);
+    } else if (level == IPPROTO_TCP && option == TCP_NOTSENT_LOWAT_) {
 #ifdef TCP_NOTSENT_LOWAT
         // To Linux 0 is the system's own limit, which is none, and so is
         // anything over 2 GB.
@@ -641,7 +648,7 @@ bool sockopt_table_get(struct fd *sock, dword_t level, dword_t option,
         goto say_int;
     }
     if (level == IPPROTO_TCP && option == TCP_KEEPCNT_ && (kind & TCP_)) {
-        v = 9; // the host's own is another
+        v = sysctl_get(&sysctl_tcp_keepalive_probes); // the host's own is another
         (void) sockopt_kept_value(sock, level, option, &v);
         goto say_int;
     }

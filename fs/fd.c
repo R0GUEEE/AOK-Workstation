@@ -53,12 +53,15 @@ bool fd_pwrite_appends(const struct fd *fd) {
     return (fd->flags & O_APPEND_) != 0;
 }
 
+_Atomic long open_files = 0;
+
 struct fd *fd_create(const struct fd_ops *ops) {
     struct fd *fd = malloc(sizeof(struct fd));
     if (fd == NULL)
         return NULL;
     *fd = (struct fd) {};
     fd->ops = ops;
+    atomic_fetch_add_explicit(&open_files, 1, memory_order_relaxed);
     fd->refcount = 1;
     fd->flags = 0;
     fd->mount = NULL;
@@ -138,6 +141,7 @@ int fd_close(struct fd *fd) {
             mount_release(fd->bind_mount);
         if (fd->owned_mount != 0)
             mount_tree_dissolve(fd->owned_mount);
+        atomic_fetch_sub_explicit(&open_files, 1, memory_order_relaxed);
         free(fd);
 //        fd = NULL; // KLUGE?
     }
@@ -476,6 +480,10 @@ void fdtable_do_cloexec(struct fdtable *table) {
 #define F_SETOWN_ 8
 #define F_GETOWN_ 9
 #define F_SETOWN_EX_ 15
+#define F_GETLEASE_ 1025
+#define F_DUPFD_QUERY_ 1027
+#define F_SETPIPE_SZ_ 1031
+#define F_GETPIPE_SZ_ 1032
 #define F_GETOWN_EX_ 16
 
 // struct f_owner_ex.type values (arch-independent; int fields).
@@ -653,7 +661,8 @@ int fd_getflags(struct fd *fd) {
         return flags;
     // Linux drops the creation flags once the open is done (do_dentry_open),
     // and O_CLOEXEC is a descriptor flag (F_GETFD), never a status flag.
-    return flags & ~(O_CREAT_ | O_EXCL_ | O_NOCTTY_ | O_TRUNC_ | O_CLOEXEC_);
+    // (O_NOATIME is kept here alone; no filesystem's getflags has it.)
+    return (flags & ~(O_CREAT_ | O_EXCL_ | O_NOCTTY_ | O_TRUNC_ | O_CLOEXEC_)) | (fd->flags & O_NOATIME_);
 }
 
 int fd_setflags(struct fd *fd, int flags) {
@@ -735,8 +744,22 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
             break;
         case F_SETFL_:
             STRACE("fcntl(%d, F_SETFL, %#x)", f, arg);
-            ret = (arg ^ (dword_t) fd_getflags(fd)) & O_APPEND_ && file_flags(fd->mount, NULL, fd) & FILE_APPEND_ ?
-                _EPERM : fd_setflags(fd, arg);
+            if ((arg ^ (dword_t) fd_getflags(fd)) & O_APPEND_ && file_flags(fd->mount, NULL, fd) & FILE_APPEND_) {
+                ret = _EPERM;
+                break;
+            }
+            // Turned on, it is its owner's to ask, as at the open.
+            if ((arg & O_NOATIME_) && !(fd->flags & O_NOATIME_) && fd->mount != NULL) {
+                struct statbuf stat;
+                ret = fd->mount->fs->fstat(fd, &stat);
+                if ((int) ret >= 0 && current->fsuid != stat.uid && !capable_wrt_inode(&stat, CAP_FOWNER_))
+                    ret = _EPERM;
+                if ((int) ret < 0)
+                    break;
+            }
+            ret = fd_setflags(fd, arg);
+            if ((int) ret >= 0)
+                fd->flags = (fd->flags & ~O_NOATIME_) | (arg & O_NOATIME_);
             break;
 
         case F_GETOWN_:
@@ -966,6 +989,29 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
                 }
                 ret = fcntl_setlk(fd, &flock, cmd == F_OFD_SETLKW_, true);
             }
+            break;
+
+        case F_GETLEASE_:
+            // Nobody can have taken one: F_SETLEASE is refused, as on a
+            // filesystem without them.
+            STRACE("fcntl(%d, F_GETLEASE)", f);
+            ret = F_UNLCK_;
+            break;
+        case F_DUPFD_QUERY_: {
+            STRACE("fcntl(%d, F_DUPFD_QUERY, %d)", f, (int) arg);
+            struct fd *other = f_get_retain((fd_t) arg);
+            ret = other == NULL ? _EBADF : other == fd;
+            if (other != NULL)
+                fd_close(other);
+            break;
+        }
+        case F_SETPIPE_SZ_:
+            STRACE("fcntl(%d, F_SETPIPE_SZ, %d)", f, (int) arg);
+            ret = (dword_t) pipe_set_capacity(fd, (dword_t) arg);
+            break;
+        case F_GETPIPE_SZ_:
+            STRACE("fcntl(%d, F_GETPIPE_SZ)", f);
+            ret = (dword_t) pipe_capacity(fd);
             break;
 
         case F_ADD_SEALS_:

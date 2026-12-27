@@ -6,6 +6,8 @@
 #include "kernel/errno.h"
 #include "kernel/log.h"
 #include "kernel/random.h"
+#include "kernel/sysctl.h"
+#include "kernel/task.h"
 #include "fs/poll.h"
 #include "fs/mem.h"
 #include "fs/dev.h"
@@ -174,6 +176,10 @@ static struct list kmsg_fds = LIST_INITIALIZER(kmsg_fds);
 static lock_t kmsg_fds_lock = LOCK_INITIALIZER;
 
 static int kmsg_open(int UNUSED(major), int UNUSED(minor), struct fd *fd) {
+    // As syslog(2) (kernel/log.c); writing to it is another matter.
+    if ((fd->flags & O_ACCMODE_) != O_WRONLY_ && sysctl_get(&sysctl_dmesg_restrict) &&
+            !current_capable(CAP_SYSLOG_) && !current_capable(CAP_SYS_ADMIN_))
+        return _EPERM;
     // Start at the oldest line still buffered rather than at "now": a fresh
     // open of /dev/kmsg reads the buffer from its start on Linux too
     // (devkmsg_open seeks to the first valid record, the same place SEEK_SET

@@ -172,6 +172,8 @@ dword_t file_flags(struct mount *mount, const char *path, struct fd *fd);
 dword_t file_flags_at(struct fd *at, const char *path, bool follow); // for a path
 void file_flags_note(void); // one is there now
 bool file_flags_in_use(void);
+// What a new file takes of its directory's.
+dword_t file_flags_inherited(dword_t dir_flags);
 // A restore puts files back that have them.
 void file_flags_pause(bool pause);
 int generic_accessat(struct fd *dirfd, const char *path, int mode);
@@ -219,6 +221,8 @@ int generic_mkdirat(struct fd *at, const char *path, mode_t_ mode);
 int access_check(struct statbuf *stat, int check);
 // The same for a file that may have an ACL: it is `fd`, or `path` on `mount`.
 // access_check goes by the mode bits alone, and is for what has only those.
+// The directory a file is in, given its path in its mount.
+int mount_parent_stat(struct mount *mount, const char *path, struct statbuf *stat);
 int access_check_file(struct statbuf *stat, int check, struct mount *mount, const char *path, struct fd *fd);
 // ...and for one known by the name it was stat'ed with (fs/generic.c).
 int access_check_at(struct statbuf *stat, int check, struct fd *at, const char *path, bool follow);
@@ -616,6 +620,8 @@ bool mount_param_flag(const char *info, const char *flag);
 // And one nobody is told of, whose descriptor's use nobody is either: made to
 // be what fanotify hands a program with an event (Linux's FMODE_NONOTIFY).
 #define O_NONOTIFY_ (1 << 28)
+// And one of a FIFO that is there, whose open waits for the other end.
+#define O_FIFO_WAIT_ (1 << 27)
 #define O_RDONLY_ 0
 #define O_WRONLY_ (1 << 0)
 #define O_RDWR_ (1 << 1)
@@ -631,6 +637,7 @@ bool mount_param_flag(const char *info, const char *flag);
 #define O_LARGEFILE_ (1 << 15)
 #define O_DIRECTORY_ (1 << 16)
 #define O_NOFOLLOW_ (1 << 17)
+#define O_NOATIME_ (1 << 18)    // a tmpfs keeps to it; elsewhere the host sets the time
 #define O_CLOEXEC_ (1 << 19)
 // O_PATH: same value (010000000) on i386, amd64, and asm-generic (arm64/
 // riscv64), so no per-ABI translation is needed. Combined with O_NOFOLLOW on

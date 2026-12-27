@@ -2,7 +2,9 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include "kernel/pid_ns.h"
+#include "kernel/anonfd_ckpt.h"
 #include "kernel/calls.h"
+#include "kernel/sysctl.h"
 #include "kernel/fs.h"
 #include "fs/proc.h"
 #include "fs/path.h"
@@ -91,6 +93,9 @@ bool proc_entry_may_read(struct proc_entry *entry) {
 }
 
 static int proc_lookup(const char *path, struct proc_entry *entry);
+static int proc_getpath(struct fd *fd, char *buf);
+static bool proc_sysctl_refuses(struct proc_entry *entry, int flags);
+static bool proc_in_sys(struct proc_entry *entry);
 
 bool proc_permits_own(struct mount *mount, const char *path, struct fd *fd) {
     if (fd != NULL)
@@ -171,13 +176,113 @@ extern const struct fd_ops procfs_fdops;
 static struct list mountinfo_fds = LIST_INITIALIZER(mountinfo_fds);
 static lock_t mountinfo_fds_lock = LOCK_INITIALIZER;
 
-static struct fd *proc_open(struct mount *UNUSED(mount), const char *path, int UNUSED(flags), int UNUSED(mode)) {
+// The /proc/sys files that have been written, for a saved session: what each
+// says when it is saved is written to it again when it is restored. The names
+// a UTS namespace has and the binfmt_misc handlers are saved as what they are.
+#define SYSCTL_WRITTEN_MAX 256
+static char *sysctl_written[SYSCTL_WRITTEN_MAX];
+static unsigned sysctl_written_count;
+static lock_t sysctl_written_lock = LOCK_INITIALIZER;
+
+static void sysctl_note_written(const char *path) {
+    if (strncmp(path, "/sys/fs/binfmt_misc/", 20) == 0 || strcmp(path, "/sys/kernel/hostname") == 0 ||
+            strcmp(path, "/sys/kernel/domainname") == 0)
+        return;
+    lock(&sysctl_written_lock, 0);
+    unsigned i = 0;
+    while (i < sysctl_written_count && strcmp(sysctl_written[i], path) != 0)
+        i++;
+    if (i == sysctl_written_count && i < SYSCTL_WRITTEN_MAX) {
+        sysctl_written[i] = strdup(path);
+        if (sysctl_written[i] != NULL)
+            sysctl_written_count++;
+    }
+    unlock(&sysctl_written_lock);
+}
+
+int sysctl_ckpt_save(char **data, size_t *size) {
+    struct ckpt_blob blob = {0};
+    int err = 0;
+    lock(&sysctl_written_lock, 0);
+    for (unsigned i = 0; err == 0 && i < sysctl_written_count; i++) {
+        struct proc_entry entry = {0};
+        if (proc_lookup(sysctl_written[i], &entry) < 0)
+            continue;
+        proc_entry_bind(&entry);
+        struct proc_data text = {.data = malloc(4096), .capacity = 4096};
+        // (One that is only written, like drop_caches, is not a setting.)
+        if (text.data == NULL)
+            err = _ENOMEM;
+        else if (!proc_sysctl_refuses(&entry, O_RDONLY_) && entry.meta->show != NULL &&
+                entry.meta->show(&entry, &text) == 0) {
+            uint32_t len = (uint32_t) text.size;
+            ckpt_blob_put(&blob, sysctl_written[i], strlen(sysctl_written[i]) + 1);
+            ckpt_blob_put(&blob, &len, sizeof(len));
+            ckpt_blob_put(&blob, text.data, len);
+        }
+        free(text.data);
+        proc_entry_cleanup(&entry);
+    }
+    unlock(&sysctl_written_lock);
+    if (err == 0 && blob.failed)
+        err = _ENOMEM;
+    if (err < 0) {
+        free(blob.buf);
+        return err;
+    }
+    *data = blob.buf;
+    *size = blob.len;
+    return 0;
+}
+
+int sysctl_ckpt_restore(char *data, size_t size) {
+    while (size > 0) {
+        size_t n = strnlen(data, size) + 1;
+        uint32_t len;
+        if (n + sizeof(len) > size)
+            return _EINVAL;
+        memcpy(&len, data + n, sizeof(len));
+        if (len > size - n - sizeof(len))
+            return _EINVAL;
+        struct proc_entry entry = {0};
+        if (proc_lookup(data, &entry) == 0) {
+            proc_entry_bind(&entry);
+            struct proc_data text = {.data = data + n + sizeof(len), .size = len, .capacity = len};
+            if (proc_in_sys(&entry) && entry.meta->update != NULL && entry.meta->update(&entry, &text) >= 0)
+                sysctl_note_written(data);
+            proc_entry_cleanup(&entry);
+        }
+        data += n + sizeof(len) + len;
+        size -= n + sizeof(len) + len;
+    }
+    return 0;
+}
+
+// Linux's sysctl_perm: what a key's mode leaves out is refused to root as well,
+// so a write to /proc/sys/kernel/ostype is EACCES and not a write that is lost.
+static bool proc_in_sys(struct proc_entry *entry) {
+    const struct proc_dir_entry *top = entry->meta;
+    while (top->parent != NULL && top->parent != &proc_root)
+        top = top->parent;
+    return top->name != NULL && strcmp(top->name, "sys") == 0;
+}
+static bool proc_sysctl_refuses(struct proc_entry *entry, int flags) {
+    if (flags & O_PATH_ || S_ISDIR(proc_entry_mode(entry)) || !proc_in_sys(entry))
+        return false;
+    mode_t_ mode = proc_entry_mode(entry);
+    if (entry->meta->getmode != NULL)
+        mode = entry->meta->getmode(entry);
+    unsigned accmode = flags & O_ACCMODE_;
+    return (accmode != O_WRONLY_ && !(mode & 0400)) || (accmode != O_RDONLY_ && !(mode & 0200));
+}
+
+static struct fd *proc_open(struct mount *UNUSED(mount), const char *path, int flags, int UNUSED(mode)) {
     struct proc_entry entry = {0};
     int err = proc_lookup(path, &entry);
     if (err < 0)
         return ERR_PTR(err);
     proc_entry_bind(&entry);
-    if (entry.meta->ptrace_read && !proc_entry_may_read(&entry)) {
+    if ((entry.meta->ptrace_read && !proc_entry_may_read(&entry)) || proc_sysctl_refuses(&entry, flags)) {
         proc_entry_cleanup(&entry);
         return ERR_PTR(_EACCES);
     }
@@ -453,6 +558,9 @@ static ssize_t proc_pwrite(struct fd *fd, const void *buf, size_t bufsize, off_t
     int err = fd->proc.entry.meta->update(&fd->proc.entry, &data);
     if (err < 0)
         return err;
+    char path[MAX_PATH];
+    if (proc_in_sys(&fd->proc.entry) && proc_getpath(fd, path) == 0)
+        sysctl_note_written(path);
 
     // The write changed what this file says, so whatever rendering a read
     // pass on this same fd was holding is now history. Drop it rather than

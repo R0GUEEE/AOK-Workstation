@@ -4,7 +4,9 @@
 //
 // The four Linux's tmpfs has: immutable, append-only, no-dump and no-atime. The
 // first two are kept to wherever a file or a directory is changed (file_flags in
-// kernel/fs.h, and who asks it); the others are kept and said back. Any other is
+// kernel/fs.h, and who asks it); the others are passed on by a directory to
+// what is made in it, and on a tmpfs no-atime stops the time of the last read from
+// being kept (elsewhere the host keeps it). Any other is
 // EOPNOTSUPP, as from a Linux filesystem without it. They are an extended
 // attribute of the file's own, so they go where its attributes do: into a saved
 // session, an exported filesystem and an overlay's upper layer.
@@ -24,6 +26,12 @@ bool file_flags_in_use(void) {
 }
 void file_flags_pause(bool pause) {
     atomic_store_explicit(&file_flags_paused, pause, memory_order_relaxed);
+}
+
+dword_t file_flags_inherited(dword_t dir_flags) {
+    if (atomic_load_explicit(&file_flags_paused, memory_order_relaxed))
+        return 0; // a restore gives each file its own
+    return dir_flags & (FILE_NODUMP_ | FILE_NOATIME_);
 }
 
 static bool file_flags_mount(struct mount *mount) {

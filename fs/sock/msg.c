@@ -180,11 +180,6 @@ struct guest_msghdr_marshaled {
     int_t msg_flags;
 };
 
-struct guest_cmsghdr_marshaled {
-    size_t len;
-    int_t level;
-    int_t type;
-};
 
 static size_t guest_mmsghdr_size(enum guest_abi abi) {
     return abi == GUEST_ABI_AMD64 ? sizeof(struct amd64_mmsghdr_) : sizeof(struct i386_mmsghdr_);
@@ -266,7 +261,7 @@ static int write_guest_msghdr(guest_addr_t msghdr_addr, enum guest_abi abi, cons
     return user_write(msghdr_addr, &raw, sizeof(raw)) ? _EFAULT : 0;
 }
 
-static size_t guest_cmsg_hdr_size(enum guest_abi abi) {
+size_t guest_cmsg_hdr_size(enum guest_abi abi) {
     return abi == GUEST_ABI_AMD64 ? sizeof(struct amd64_cmsghdr_) : sizeof(struct i386_cmsghdr_);
 }
 
@@ -276,7 +271,7 @@ static size_t guest_cmsg_space(enum guest_abi abi, size_t data_len) {
     return (cmsg_len + align - 1) & ~(align - 1);
 }
 
-static bool guest_cmsg_parse(enum guest_abi abi, const uint8_t *buffer, size_t capacity,
+bool guest_cmsg_parse(enum guest_abi abi, const uint8_t *buffer, size_t capacity,
         size_t *offset, struct guest_cmsghdr_marshaled *cmsg, const uint8_t **data,
         size_t *data_len) {
     size_t hdr_size = guest_cmsg_hdr_size(abi);
@@ -388,6 +383,9 @@ static int sock_cmsg_type_to_fake(int level, int type) {
             case IP_TTL: return IP_TTL_;
             case IP_RECVTTL: return IP_TTL_;
             case IP_TOS: return IP_TOS_;
+#if defined(__APPLE__)
+            case IP_RECVTOS: return IP_TOS_; // what one arrives as there
+#endif
             case IP_RECVERR_: return IP_RECVERR_;
 #ifdef IP_PKTINFO
             // Darwin numbers this 26; Linux delivers it as cmsg type 8
@@ -768,6 +766,18 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
         goto out_free_iov;
     }
 
+    if (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) {
+        struct inet_send_ctl ctl;
+        err = inet_send_ctl_parse(sock, abi, msg_control, msg_fake.msg_controllen, msg.msg_name, &ctl);
+        if (err < 0)
+            goto out_free_iov;
+        if (inet_dgram_send_wanted(sock, flags, &ctl)) {
+            err = inet_dgram_send(sock, msg.msg_iov, (size_t) msg.msg_iovlen, msg.msg_name, msg.msg_namelen,
+                    flags, &ctl);
+            goto out_free_iov;
+        }
+    }
+
     struct scm *scm = NULL;
     uint64_t dgram_scm_cookie = 0; // nonzero once a dgram parcel is registered
     // SCM_CREDENTIALS the sender chose, once checked: what a datagram's or a
@@ -902,6 +912,8 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
                 errno = EMSGSIZE;
             } else if (unix_seqpacket_send)
                 send_res = unix_seqpacket_sendmsg(sock, &msg, real_flags, dgram_scm_cookie, have_sent_cred ? &sent_cred : NULL);
+            else if (sock_is_udp(sock))
+                send_res = udp_host_sendmsg(sock, host_msg, real_flags);
             else
                 send_res = sendmsg(sock->real_fd, host_msg, real_flags);
             if (send_res >= 0) {

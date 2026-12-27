@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 #include "test_common.h"
 
@@ -254,6 +255,94 @@ static void who(void) {
     unlink("f");
 }
 
+// What is made in a directory takes its no-dump and no-atime, and not the others.
+static void inherited(void) {
+    res("mkdir", mkdir("d", 0755), 0);
+    res("+d +A, a directory", set_flags("d", NODUMP | NOATIME), 0);
+    plain("d/f"), mkdir("d/sub", 0755), plain("d/sub/f"), mkfifo("d/p", 0600);
+    test_check(get_flags("d/f") == (NODUMP | NOATIME), "%s: a new file took %x", where, get_flags("d/f"));
+    test_check(get_flags("d/sub") == (NODUMP | NOATIME), "%s: a new directory took %x", where, get_flags("d/sub"));
+    test_check(get_flags("d/sub/f") == (NODUMP | NOATIME), "%s: and what is in it %x", where, get_flags("d/sub/f"));
+    set_flags("d", APPEND | NODUMP);
+    plain("d/f2");
+    test_check(get_flags("d/f2") == NODUMP, "%s: from +a +d a new file took %x", where, get_flags("d/f2"));
+    // What is already there, and moved in, keeps its own.
+    set_flags("d", NODUMP);
+    plain("g");
+    res("rename in", rename("g", "d/g"), 0);
+    test_check(get_flags("d/g") == 0 && get_flags("d/f") == (NODUMP | NOATIME), "%s: moved in %x", where, get_flags("d/g"));
+    unlink("d/f"), unlink("d/f2"), unlink("d/g"), unlink("d/p"), unlink("d/sub/f"), rmdir("d/sub");
+    res("rmdir", rmdir("d"), 0);
+}
+
+// The time of the last read, after one of a file last read long ago.
+static int read_kept(int flags, int by_setfl) {
+    struct timespec old[2] = {{1000, 0}, {2000, 0}};
+    char c;
+    struct stat st = {};
+    utimensat(AT_FDCWD, "a", old, 0);
+    int fd = open("a", O_RDONLY | (by_setfl ? 0 : flags));
+    if (by_setfl)
+        fcntl(fd, F_SETFL, flags);
+    test_check((fcntl(fd, F_GETFL) & O_NOATIME) == (flags & O_NOATIME), "%s: F_GETFL %x", where, fcntl(fd, F_GETFL));
+    if (read(fd, &c, 1) != 1)
+        printf("nothing to read\n");
+    fstat(fd, &st);
+    close(fd);
+    return st.st_atime == 1000;
+}
+
+static void atimes(const char *dir) {
+    where = "atime";
+    if (chdir(dir) < 0)
+        return;
+    int fd = open("a", O_WRONLY | O_CREAT, 0644);
+    test_check(write(fd, "abc", 3) == 3, "write");
+    close(fd);
+    test_check(!read_kept(0, 0), "a read did not move the time");
+    test_check(read_kept(O_NOATIME, 0), "O_NOATIME did not hold it");
+    test_check(read_kept(O_NOATIME, 1), "F_SETFL O_NOATIME did not hold it");
+    set_flags("a", NOATIME);
+    test_check(read_kept(0, 0), "+A did not hold it");
+    set_flags("a", 0);
+    test_check(!read_kept(0, 0), "-A held it");
+    res("remount noatime", mount(NULL, dir, NULL, MS_REMOUNT | MS_NOATIME, NULL), 0);
+    test_check(read_kept(0, 0), "noatime did not hold it");
+    res("remount strictatime", mount(NULL, dir, NULL, MS_REMOUNT | MS_STRICTATIME, NULL), 0);
+    // relatime would leave this one, which is newer than the last change and of today.
+    struct timespec now[2] = {{time(NULL) - 100, 0}, {1000, 0}};
+    struct stat st = {};
+    char c;
+    utimensat(AT_FDCWD, "a", now, 0);
+    stat("a", &st);
+    now[0].tv_sec = st.st_ctime + 5, now[1].tv_sec = 1000;
+    utimensat(AT_FDCWD, "a", now, 0);
+    fd = open("a", O_RDONLY);
+    test_check(read(fd, &c, 1) == 1, "read");
+    fstat(fd, &st);
+    close(fd);
+    test_check(st.st_atime != now[0].tv_sec, "strictatime left it");
+    // O_NOATIME is the owner's to ask.
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        failures_total = 0;
+        if (setgid(1000) != 0 || setuid(1000) != 0)
+            _exit(3);
+        res("O_NOATIME, not the owner", op("a", O_RDONLY | O_NOATIME), EPERM);
+        fd = open("a", O_RDONLY);
+        res("F_SETFL O_NOATIME, not the owner", fcntl(fd, F_SETFL, O_NOATIME), EPERM);
+        fflush(stdout);
+        _exit(failures_total != 0);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    test_check(status == 0, "O_NOATIME by another: %#x", status);
+    unlink("a");
+    if (chdir("/") != 0)
+        return;
+}
+
 static int run(const char *name, const char *dir) {
     where = name;
     if (chdir(dir) < 0)
@@ -267,6 +356,7 @@ static int run(const char *name, const char *dir) {
         append_file();
         directories();
         who();
+        inherited();
     } else {
         test_logf("%s: no flags here\n", where);
     }
@@ -290,6 +380,7 @@ int main(int argc, char **argv) {
         chmod(top, 0755);
         if (mount("fkept", top, "tmpfs", 0, NULL) == 0) {
             ran += run("tmpfs", top);
+            atimes(top);
             // An overlay keeps them in its layers, and shows the ones there.
             char low[64], over[64], in[80], data[256];
             snprintf(low, sizeof(low), "%s/low", top), snprintf(over, sizeof(over), "%s/over", top);

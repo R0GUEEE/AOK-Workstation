@@ -485,6 +485,10 @@ struct task {
     // calls exit(EXIT_OOM_ADJUST) if this file is missing or rejects a
     // valid value) succeeds.
     int oom_score_adj;
+    // PR_SET_TIMERSLACK, in ns, and what setting it to 0 goes back to: what the
+    // creator's was when this was made. 0 here is Linux's 50 us. Kept for who
+    // asks; a wait is as late as the host makes it.
+    uint64_t timer_slack, default_timer_slack;
 
     // locked by pids_lock
     dword_t exit_code;
@@ -1128,6 +1132,8 @@ struct tgroup {
     // the default. Nothing here writes a core with it. Inherited, and kept
     // across an exec, as Linux's is.
     _Atomic unsigned coredump_filter_diff;
+    // PR_SET_THP_DISABLE. There are no huge pages to do without.
+    _Atomic bool thp_disabled;
     // The process's CPU time (user + system, ns) as last read, for a POSIX
     // timer on CLOCK_PROCESS_CPUTIME_ID: its clock source reads this, with no
     // lock, because the timer thread asks its clock with timer->lock held and
@@ -1371,6 +1377,9 @@ void guest_cpu_usage_total(uint64_t user_ns, uint64_t system_ns, struct cpu_usag
 // Reports 0/0 if the thread is gone or the host won't say (on non-Mach hosts
 // the user/system split isn't available and the total is reported as user
 // time). In nanoseconds, to the host's own precision (microseconds on Darwin).
+uint64_t task_timer_slack(const struct task *task);
+// 0 for the default.
+void task_set_timer_slack(struct task *task, uint64_t slack);
 void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *system_ns);
 // The calling host thread's own CPU clock, in nanoseconds (kernel/task.c).
 uint64_t host_thread_cpu_ns_self(void);

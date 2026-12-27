@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-775 C programs in `tests/manual/`, of which **716 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+779 C programs in `tests/manual/`, of which **719 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -95,6 +95,7 @@ does not say what it is for.
 | `checkpoint_reopen_flags.c` | — | checkpoint_reopen_flags.c -- a restore reopens descriptors; it must not replay the side effects of the open that made them. Driven by... |
 | `checkpoint_sealed.c` | — | checkpoint_sealed.c -- sealed memory (mseal) across a checkpoint. Driven by checkpoint_sealed.sh: it needs ISH_GUEST_CHECKPOINT=1, and its second... |
 | `checkpoint_seccomp/witness.c` | — | The process checkpoint_seccomp.sh saves and restores: sandboxed with a seccomp filter (getppid -> EPERM) that a second thread shares, and... |
+| `checkpoint_settings.c` | — | What was set under /proc/sys, and what prctl(2) set of a process that nothing else in an image says: they are the same after a checkpoint and a... |
 | `checkpoint_shared.c` | — | Memory that two mappings share is still shared after a checkpoint and a restore, and a file with no name left still has its contents. Run by... |
 | `checkpoint_sockpair.c` | — | checkpoint_sockpair.c -- local sockets across a checkpoint, the way udevd and dbus-daemon hold them. Driven by checkpoint_sockpair.sh, which sets... |
 | `checkpoint_sysv.c` | — | SysV semaphores and message queues after a checkpoint and a restore: the values, who has something to undo, the messages, and those who were... |
@@ -171,6 +172,7 @@ does not say what it is for.
 | `fd_conventions.c` | yes | Four interfaces that reported the wrong shape or the wrong reason. |
 | `fibbonaci.c` | — | Recursive Fibonacci of the number given: a small CPU-bound workload for timing the JIT. |
 | `fifo_open_creat_deadlock.c` | yes | Regression test: open(O_WRONLY\|O_CREAT) of an EXISTING FIFO racing the reader's open(O_RDONLY) must not deadlock the whole filesystem. |
+| `fifo_open_wait.c` | yes | What an open of a FIFO that waits for the other end waits for, and what ends it. |
 | `file_caps_exec.c` | yes | file_caps_exec.c -- file capabilities (security.capability) take effect at exec, the way Linux's cap_bprm_creds_from_file applies them. |
 | `file_flags.c` | yes | A file's flags, as lsattr and chattr use them: file_getattr and file_setattr (468, 469), and the ioctls FS_IOC_GETFLAGS, SETFLAGS, FSGETXATTR,... |
 | `file_flags_kept.c` | yes | chattr +i and +a: what Linux refuses to an immutable or an append-only file or directory, to root too, and what it still allows; who may set the... |
@@ -395,6 +397,7 @@ does not say what it is for.
 | `proc_read_writeonly.c` | yes | proc_read_writeonly.c -- reading binfmt_misc's write-only `register` is EINVAL, not an app abort |
 | `proc_readdir_tgid.c` | yes | proc_readdir_tgid -- /proc lists processes, not threads. |
 | `proc_stat_monotonic.c` | yes | proc_stat_monotonic -- /proc/stat's CPU counters must never go backward, and must add up to the time that passed. |
+| `proc_sys_keys.c` | yes | The /proc/sys keys a kernel acts on, and the files of /proc/<pid> that say how a process is limited and charged. |
 | `proc_uptime_clock.c` | yes | proc_uptime_clock -- /proc/uptime runs on a monotonic clock with sub-second resolution, and agrees with btime and sysinfo(2). |
 | `process_conformance.c` | yes | process_conformance.c — self-checking regression lock for process/thread lifecycle Linux-conformance fixes found by the differential harness... |
 | `process_lifecycle.c` | yes | fork and exec bookkeeping: exit and signal statuses, WNOHANG, the signal mask a child inherits, and which handlers, ignores, masks, argv and... |
@@ -570,6 +573,7 @@ does not say what it is for.
 | `tty_line_discipline.c` | yes | Line-discipline editing and the non-canonical read timer. |
 | `tty_open_race.c` | yes | Processes that open the same unused terminal at the same moment must all get the SAME terminal. |
 | `udp_connect_port0.c` | yes | udp_connect_port0: a UDP socket may connect() to port 0, as Linux allows. |
+| `udp_send.c` | yes | Sends on a datagram socket that are more than one datagram handed over: UDP_SEGMENT, UDP_CORK and MSG_MORE, the control messages that say how one... |
 | `udp_suspend_rebuild.c` | — | A bound UDP socket through an iOS suspension (fs/sockrestart.c). iOS defuncts every TCP and UDP socket of a suspended app; a defunct UDP socket... |
 | `uid_drop_regress.c` | — | Dropping uid and gid as root sticks: setuid, seteuid, setgid and setegid cannot get the old ids back, with or without PR_SET_KEEPCAPS. |
 | `unaligned_page_edge.c` | yes | unaligned_page_edge.c -- loads and stores of 2, 4, 8 and 16 bytes at every offset around a page boundary read and write the right bytes, and one... |

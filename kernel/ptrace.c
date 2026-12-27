@@ -1417,6 +1417,8 @@ static dword_t ptrace_audit_arch(const struct task *task) {
     }
 }
 
+static void ptrace_syscall_pointers(const struct task *task, qword_t *ip, qword_t *sp);
+
 // Linux's syscall_get_arguments: the six argument registers of each ABI. At a
 // syscall-entry or seccomp stop none of them has been overwritten yet, arm64's
 // x0 and riscv64's a0 included.
@@ -1469,6 +1471,12 @@ static qword_t ptrace_syscall_nr_reg(const struct task *task) {
         case GUEST_ABI_I386:
         default: return cpu->eax;
     }
+}
+
+qword_t ptrace_syscall_now(const struct task *task, qword_t args[6], qword_t *ip, qword_t *sp) {
+    ptrace_syscall_args(task, args);
+    ptrace_syscall_pointers(task, ip, sp);
+    return ptrace_syscall_nr_reg(task);
 }
 
 // The result register, sign-extended from the ABI's width (a 32-bit guest's

@@ -456,8 +456,8 @@ The same reasoning produced several other fields:
   only from the mm, peak RSS is zero by then — which is exactly the value
   `wait4` and `getrusage(RUSAGE_CHILDREN)` report, and exactly the consumer
   (`time -v prog`) that cares most.
-- **`oom_score_adj`.** There is no OOM killer to adjust. The value is stored
-  because systemd's executor writes it, reads it back, and calls
+- **`oom_score_adj`.** The only thing it adjusts is which process a cgroup over
+  its `memory.max` loses. It is stored as well because systemd's executor writes it, reads it back, and calls
   `exit(EXIT_OOM_ADJUST)` if the file is missing or rejects a valid value.
 - **Kernel threads.** `pid_is_kthread` and `pid_kthread_at` synthesize entries
   with no task and no thread behind them — "just enough of `/proc` for `ps` to

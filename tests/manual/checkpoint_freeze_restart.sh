@@ -10,7 +10,7 @@
 # freezer left behind then did the same on every ABI to whichever call ran
 # first after the thaw.
 #
-# checkpoint_freeze_restart.c blocks one child in each of 31 syscalls and grades
+# checkpoint_freeze_restart.c blocks one child in each of 33 syscalls and grades
 # every one: right errno, not early, and the freeze really landed inside the
 # call (see its header). This drives it four ways per root:
 #   control      no checkpoint -- every case must already be right without one
@@ -36,7 +36,7 @@ trap 'rm -rf "$WORK"' EXIT
 PROBE=/tmp/checkpoint_freeze_restart
 # The calls the bug was reported against. Each must be present AND pass, so a
 # probe edited down to fewer cases cannot pass by no longer asking.
-NAMED="readv-udp write-unix recvfrom-udp nanosleep"
+NAMED="readv-udp write-unix recvfrom-udp nanosleep open-fifo-read open-fifo-write"
 failures=0
 
 # run_guarded OUT CMD... -- run with no stdin and a host-side watchdog (macOS has

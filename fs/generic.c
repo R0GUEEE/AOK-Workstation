@@ -15,6 +15,7 @@
 #include "kernel/notify.h"
 #include "kernel/posix_acl.h"
 #include "kernel/task.h"
+#include "kernel/sysctl.h"
 #include "kernel/user_ns.h"
 #include "kernel/errno.h"
 
@@ -872,6 +873,12 @@ static struct fd *generic_open_tmpfile(struct fd *at, const char *path_raw, int 
     return fd;
 }
 
+// may_open's for O_NOATIME: the owner may ask, and who may act as the owner.
+static int open_noatime(const struct statbuf *stat, int flags) {
+    return (flags & O_NOATIME_) && current->fsuid != stat->uid && !capable_wrt_inode(stat, CAP_FOWNER_) ?
+        _EPERM : 0;
+}
+
 // may_open's rule for an append-only file: opened to write, it is opened to append.
 static int open_append_only(struct mount *mount, const char *path, struct fd *fd, int flags) {
     if (!(flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_)) || !(file_flags(mount, path, fd) & FILE_APPEND_))
@@ -883,6 +890,28 @@ static int open_append_only(struct mount *mount, const char *path, struct fd *fd
 // mount the path is on, referenced, or NULL, unless a descriptor made here has
 // been given it already; generic_openat_norm gives it to the descriptor, or
 // drops it if the open failed.
+int mount_parent_stat(struct mount *mount, const char *path, struct statbuf *stat) {
+    char parent[MAX_PATH];
+    strcpy(parent, path);
+    // (The mount's root is "", whether or not the path keeps its first slash.)
+    char *slash = strrchr(parent, '/');
+    *(slash != NULL ? slash : parent) = '\0';
+    return mount->fs->stat(mount, parent, stat);
+}
+
+// Linux's may_create_in_sticky, with fs.protected_fifos and protected_regular
+// set: an O_CREAT that finds somebody else's file in a sticky directory others
+// may write to found one put there for it.
+static bool create_refused(struct mount *mount, const char *path, const struct statbuf *stat) {
+    long level = S_ISREG(stat->mode) ? sysctl_get(&sysctl_protected_regular) :
+        S_ISFIFO(stat->mode) ? sysctl_get(&sysctl_protected_fifos) : 0;
+    struct statbuf dir;
+    if (level == 0 || current->fsuid == stat->uid || mount_parent_stat(mount, path, &dir) < 0)
+        return false;
+    return (dir.mode & S_ISVTX_) && dir.uid != stat->uid &&
+        ((dir.mode & 0002) || (level >= 2 && (dir.mode & 0020)));
+}
+
 static struct fd *generic_openat_path(struct fd *at, const char *path_raw, int flags, int mode,
                                       int extra_norm, struct mount **bind) {
     // TODO really, really, seriously reconsider what I'm doing with the strings
@@ -1050,6 +1079,12 @@ static struct fd *generic_openat_path(struct fd *at, const char *path_raw, int f
             mount_release(mount);
             return ERR_PTR(_EISDIR);
         }
+        if ((flags & (O_CREAT_ | O_PATH_)) == O_CREAT_ && create_refused(mount, path, &stat)) {
+            if (!fs_blocks)
+                unlock(&inodes_lock);
+            mount_release(mount);
+            return ERR_PTR(_EACCES);
+        }
         // O_NOFOLLOW: a final symlink we deliberately did not resolve is an
         // error -- unless O_PATH is also set, in which case Linux opens the
         // symlink ITSELF (fstat sees S_IFLNK, readlinkat(fd, "") returns the
@@ -1116,6 +1151,8 @@ static struct fd *generic_openat_path(struct fd *at, const char *path_raw, int f
             err = access_check_file(&stat, accmode, mount, path, NULL);
             if (err >= 0 && S_ISREG(stat.mode))
                 err = open_append_only(mount, path, NULL, flags);
+            if (err >= 0)
+                err = open_noatime(&stat, flags);
             if (err < 0) {
                 if (!fs_blocks)
                     unlock(&inodes_lock);
@@ -1206,7 +1243,8 @@ static struct fd *generic_openat_path(struct fd *at, const char *path_raw, int f
     bool cut_later = (flags & O_TRUNC_) && !created && S_ISREG(stat.mode) && mount->fs->setattr != NULL &&
         atomic_load_explicit(&fanotify_asking, memory_order_relaxed) != 0;
     struct fd *fd = mount->fs->open(mount, path,
-            flags & ~(O_PATH_ | O_FOR_EXEC_ | O_NONOTIFY_ | (cut_later ? O_TRUNC_ : 0)), mode);
+            (flags & ~(O_PATH_ | O_FOR_EXEC_ | O_NONOTIFY_ | (cut_later ? O_TRUNC_ : 0))) |
+            (open_may_block && mount->fs == &fakefs ? O_FIFO_WAIT_ : 0), mode);
     if (open_may_block)
         lock(&inodes_lock, 0);
     if (IS_ERR(fd)) {
@@ -1506,6 +1544,8 @@ struct fd *generic_reopen_pathless(struct fd *fd, int flags, bool check_access) 
         err = access_check_file(&stat, accmode, fd->mount, NULL, fd);
         if (err >= 0)
             err = open_append_only(fd->mount, NULL, fd, flags);
+        if (err >= 0)
+            err = open_noatime(&stat, flags);
         if (err < 0)
             return ERR_PTR(err);
     }
@@ -1790,6 +1830,23 @@ int generic_link_pathless(struct fd *fd, struct fd *dst_at, const char *dst_raw)
     return err;
 }
 
+// Linux's may_linkat, with fs.protected_hardlinks set: a name for a file that
+// is not the caller's only if it is a plain one they may read and write, so
+// that nobody keeps a set-id program past its removal.
+static int link_source_check(struct mount *mount, const char *src, const char *dst) {
+    struct statbuf stat, there;
+    int err = mount->fs->stat(mount, src, &stat);
+    if (err < 0)
+        return err;
+    if (current->fsuid == stat.uid || capable_wrt_inode(&stat, CAP_FOWNER_))
+        return 0;
+    if (S_ISREG(stat.mode) && !(stat.mode & S_ISUID) &&
+            (stat.mode & (S_ISGID | S_IXGRP)) != (S_ISGID | S_IXGRP) &&
+            access_check_file(&stat, AC_R | AC_W, mount, src, NULL) >= 0)
+        return 0;
+    return mount->fs->stat(mount, dst, &there) >= 0 ? _EEXIST : _EPERM;
+}
+
 int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw, int src_norm) {
     // The file a /proc/<pid>/fd/N holds, when no name leads to it any more.
     if (src_norm & N_SYMLINK_FOLLOW) {
@@ -1847,6 +1904,8 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
         lock(&inodes_lock, 0); // TODO: don't do this
     if (mount != dst_mount)
         err = _EXDEV;
+    else if (sysctl_get(&sysctl_protected_hardlinks) && (err = link_source_check(mount, src, dst)) < 0)
+        ;
     else if (mount->fs->link == NULL || (file_flags(mount, src, NULL) & (FILE_IMMUTABLE_ | FILE_APPEND_)))
         err = _EPERM;
     else

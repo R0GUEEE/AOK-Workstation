@@ -1,6 +1,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "kernel/calls.h"
+#include "kernel/sysctl.h"
 #include "fs/path.h"
 
 // The mount the first `len` bytes of `path` -- a normalized global path, ""
@@ -17,6 +18,17 @@ static int path_prefix_mount_id(const char *path, size_t len) {
     int id = mount_id(mount);
     mount_release(mount);
     return id;
+}
+
+// Linux's may_follow_link, with fs.protected_symlinks set: the last link of a
+// path, in a sticky directory anybody may write to, is followed only if it is
+// the caller's or the directory's owner's.
+static int link_refused(struct mount *mount, const char *path) {
+    struct statbuf link, dir;
+    if (mount->fs->stat(mount, path, &link) < 0 || link.uid == current->fsuid ||
+            mount_parent_stat(mount, path, &dir) < 0)
+        return 0;
+    return (dir.mode & (S_ISVTX_ | 0002)) == (S_ISVTX_ | 0002) && dir.uid != link.uid ? _EACCES : 0;
 }
 
 static int __path_normalize(const char *root_path, const char *at_path, const char *path, char *out, int flags, int levels) {
@@ -199,7 +211,11 @@ static int __path_normalize(const char *root_path, const char *at_path, const ch
             if (mount->fs->readlink)
                 res = mount->fs->readlink(mount, possible_symlink, c, MAX_PATH - (c - out));
             if (res >= 0) {
+                int refused = *p == '\0' && sysctl_get(&sysctl_protected_symlinks) ?
+                    link_refused(mount, possible_symlink) : 0;
                 mount_release(mount);
+                if (refused < 0)
+                    return refused;
                 // RESOLVE_NO_SYMLINKS: the caller asked for a resolution with
                 // no symlink in it at all, so finding one is the answer, not
                 // something to follow.

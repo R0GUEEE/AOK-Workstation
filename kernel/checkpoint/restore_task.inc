@@ -603,6 +603,9 @@ static int ckpt_restore_task_(FILE *f, const struct ckpt_header *h,
     atomic_store(&current->group->undumpable, rec->undumpable != 0);
     atomic_store(&current->group->exec_in_user_ns, rec->exec_in_user_ns != 0);
     atomic_store(&current->group->coredump_filter_diff, rec->coredump_filter_diff);
+    atomic_store(&current->group->thp_disabled, rec->thp_disabled != 0);
+    current->timer_slack = rec->timer_slack;
+    current->default_timer_slack = rec->default_timer_slack;
     // As with undumpable, every thread's record carries the process's value.
     lock(&current->group->lock, 0);
     current->group->personality = rec->personality;
@@ -1431,7 +1434,7 @@ static int ckpt_restore_locked(const char *host_path) {
     notify_pause(true);
     file_flags_pause(true);
     struct cgroup_member *members = NULL;
-    char *sysv = NULL, *keys = NULL;
+    char *sysv = NULL, *keys = NULL, *settings = NULL;
     bool sysv_made = false;
     unsigned n_members = 0;
     // What the restore builds as it goes: the shared standard streams, the
@@ -1562,6 +1565,14 @@ static int ckpt_restore_locked(const char *host_path) {
     }
     keys = malloc((size_t) h.keys_size + 1);
     err = keys == NULL ? _ENOMEM : rd(f, keys, (size_t) h.keys_size);
+    if (err < 0)
+        goto out;
+    if (h.sysctl_size > CKPT_SYSV_MAX) {
+        err = _EINVAL;
+        goto out;
+    }
+    settings = malloc((size_t) h.sysctl_size + 1);
+    err = settings == NULL ? _ENOMEM : rd(f, settings, (size_t) h.sysctl_size);
     if (err < 0)
         goto out;
     if ((err = ckpt_tmpfs_restore(f, h.n_tmpfs)) < 0)
@@ -1774,6 +1785,8 @@ static int ckpt_restore_locked(const char *host_path) {
         goto out;
     if ((err = keys_ckpt_restore(keys, (size_t) h.keys_size, ckpt_task_of, &all)) < 0)
         goto out;
+    if ((err = sysctl_ckpt_restore(settings, (size_t) h.sysctl_size)) < 0)
+        goto out;
 
     landlock_ckpt_done();
     notify_pause(false);
@@ -1932,6 +1945,7 @@ out:
     free(members);
     free(sysv);
     free(keys);
+    free(settings);
     if (err < 0 && sysv_made)
         sysv_ckpt_discard();
     if (err < 0 && (nbuilt > 0 || ckpt_restore_mounted_n > 0))

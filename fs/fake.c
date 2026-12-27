@@ -24,6 +24,7 @@
 #include "kernel/xattr.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
+#include "fs/host_fifo.h"
 #include "fs/fake-path.h"
 #include "misc.h"
 
@@ -511,15 +512,18 @@ static void fakefs_acl_chmod(struct fakefs_db *fs, inode_t inode, mode_t_ mode) 
 // What a file about to be made at `path` takes from its directory's default
 // ACL, if it has one: its mode, narrowed here instead of by the umask, and
 // ACLs, which fakefs_acl_give stores once the inode is there.
+// And chattr's no-dump and no-atime.
 struct fakefs_new_acls {
     struct posix_acl *access, *dflt;
     size_t size;
+    dword_t flags;
 };
 
 static void fakefs_acl_inherit(struct fakefs_db *fs, const char *path, uint32_t *mode, struct fakefs_new_acls *new) {
     *new = (struct fakefs_new_acls) {};
     const char *slash = strrchr(path, '/');
-    if (slash == NULL || S_ISLNK(*mode) || !atomic_load(&fakefs_db_shared(fs)->xattr_acls_seen))
+    bool flags_seen = atomic_load(&fakefs_db_shared(fs)->xattr_flags_seen) && (S_ISREG(*mode) || S_ISDIR(*mode));
+    if (slash == NULL || S_ISLNK(*mode) || (!flags_seen && !atomic_load(&fakefs_db_shared(fs)->xattr_acls_seen)))
         return;
     char parent[MAX_PATH];
     size_t len = (size_t) (slash - path);
@@ -530,6 +534,9 @@ static void fakefs_acl_inherit(struct fakefs_db *fs, const char *path, uint32_t 
     inode_t inode = path_get_inode(fs, parent);
     if (inode == 0)
         return;
+    dword_t flags;
+    if (flags_seen && inode_xattr_get(fs, inode, XATTR_NAME_FILE_FLAGS_, &flags, sizeof(flags)) == sizeof(flags))
+        new->flags = file_flags_inherited(flags);
     struct posix_acl *acl = fakefs_inode_acl(fs, inode, XATTR_NAME_ACL_DEFAULT_, &new->size);
     if (acl == NULL)
         return;
@@ -552,6 +559,8 @@ static void fakefs_acl_give(struct fakefs_db *fs, inode_t inode, struct fakefs_n
         inode_xattr_put(fs, inode, XATTR_NAME_ACL_ACCESS_, new->access, new->size);
     if (inode != 0 && new->dflt != NULL)
         inode_xattr_put(fs, inode, XATTR_NAME_ACL_DEFAULT_, new->dflt, new->size);
+    if (inode != 0 && new->flags != 0)
+        inode_xattr_put(fs, inode, XATTR_NAME_FILE_FLAGS_, &new->flags, sizeof(new->flags));
     free(new->access);
     free(new->dflt);
 }
@@ -576,6 +585,17 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
     // actually serializes against those other syscalls; this ordering
     // just keeps fakefs_open internally consistent as well.
     int open_flags = flags;
+    // An open that waits for a FIFO's other end is there for that end to find
+    // as soon as the host has opened it, and the name may be gone right then:
+    // `mkfifo p; cmd > p & exec 3< p; rm p`. So what it is is read first.
+    struct ish_stat fifo_stat;
+    inode_t fifo_inode = 0;
+    if (flags & O_FIFO_WAIT_) {
+        db_begin_read(fs);
+        if (!path_read_stat(fs, path, &fifo_stat, &fifo_inode))
+            fifo_inode = 0;
+        db_commit(fs);
+    }
 retry:
     if (open_flags & O_CREAT_) {
         db_begin_write(fs);
@@ -636,10 +656,28 @@ retry:
         }
     }
     db_commit(fs);
+    if (fd->fake_inode == 0 && fd->host_fifo != NULL)
+        fd->fake_inode = fifo_inode;
     if (fd->fake_inode == 0) {
         // File exists on the real FS but has no fakefs metadata (pre-existing inconsistency).
         fd_close(fd);
         return ERR_PTR(_ENOENT);
+    }
+    if ((flags & O_FIFO_WAIT_) && fd->host_fifo != NULL) {
+        fd->mount = mount;
+        struct statbuf stat;
+        if (fd->fake_inode == fifo_inode && realfs.fstat(fd, &stat) == 0) {
+            fakefs_apply_stat_override(&stat, fifo_inode, &fifo_stat);
+            fd->stat = stat;
+        }
+        fakefs_snapshot_fd_stat(fd);
+        fd->mount = NULL;   // the caller's still
+        int err = host_fifo_wait_peer(fd);
+        if (err < 0) {
+            fd->internal = true;    // no open, so no close to tell of
+            fd_close(fd);
+            return ERR_PTR(err);
+        }
     }
     fakefs_snapshot_fd_stat(fd);
     fd->fake_open_path = strdup(path);

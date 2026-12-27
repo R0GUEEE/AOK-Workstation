@@ -389,6 +389,9 @@ int ptmx_open(struct fd *fd);
 struct tty *pty_open_fake(struct tty_driver *driver);
 // True when a guest process holds this pty's master; see fs/pty.c.
 bool pty_master_is_open(int num);
+// How many there are, and the most there can be.
+#define MAX_PTYS (1 << 12)
+unsigned pty_count(void);
 // Replay the guest's unlockpt() on a master rebuilt by the checkpoint.
 void pty_unlock_slave_of(struct tty *master);
 // The slave's owner and mode, through its master (fs/pty.c). false when the

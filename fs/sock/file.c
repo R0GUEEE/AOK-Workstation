@@ -701,6 +701,10 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
         if (drop)
             return (ssize_t) size;
     }
+    if (inet_dgram_send_wanted(fd, 0, NULL)) {
+        struct iovec iov = {.iov_base = (void *) buf, .iov_len = size};
+        return inet_dgram_send(fd, &iov, 1, emul_to ? &emul_dest : NULL, emul_dest_len, 0, NULL);
+    }
     if (unix_dgram_too_long(fd, size))
         return _EMSGSIZE;
     ssize_t res = 0;
@@ -713,7 +717,7 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
     struct socket_io_wait wait = {};
     bool peer_gone_dropped = false;
     socket_force_host_nonblock(fd);
-    bool unix_seqpacket = sock_is_unix_seqpacket(fd);
+    bool unix_seqpacket = sock_is_unix_seqpacket(fd), udp = sock_is_udp(fd);
     TASK_MAY_BLOCK {
         while (1) {
             errno = 0;
@@ -723,8 +727,13 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
                 struct iovec whole = {.iov_base = (void *) buf, .iov_len = size};
                 struct msghdr one = {.msg_iov = &whole, .msg_iovlen = 1};
                 res = unix_seqpacket_sendmsg(fd, &one, 0, 0, NULL);
-            } else if (emul_to) {
-                res = sendto(fd->real_fd, buf, size, 0, (void *) &emul_dest, emul_dest_len);
+            } else if (udp) {
+                struct iovec whole = {.iov_base = (void *) buf, .iov_len = size};
+                struct msghdr one = {
+                    .msg_name = emul_to ? (void *) &emul_dest : NULL, .msg_namelen = emul_to ? emul_dest_len : 0,
+                    .msg_iov = &whole, .msg_iovlen = 1,
+                };
+                res = udp_host_sendmsg(fd, &one, 0);
             } else {
                 res = write(fd->real_fd, (const char *) buf + sent, size - sent);
             }
@@ -1041,6 +1050,20 @@ static int sock_ioctl(struct fd *fd, int cmd, void *arg) {
         *(dword_t *) arg = (dword_t) queued;
         return 0;
     }
+#if defined(__APPLE__)
+    if (cmd == FIONREAD_ && fd->socket.type == SOCK_DGRAM_) {
+        // The size of the next datagram, where the host's FIONREAD counts all
+        // there are with their addresses.
+        int next = 0;
+        socklen_t len = sizeof(next);
+        if (getsockopt(fd->real_fd, SOL_SOCKET, SO_NREAD, &next, &len) < 0)
+            return errno_map();
+        if (sock_is_unix_dgram(fd))
+            next = next > (int) sizeof(struct unix_dgram_cred_hdr) ? next - (int) sizeof(struct unix_dgram_cred_hdr) : 0;
+        *(dword_t *) arg = (dword_t) next;
+        return 0;
+    }
+#endif
     return realfs_ioctl(fd, cmd, arg);
 }
 
@@ -1114,6 +1137,7 @@ static int sock_setflags(struct fd *fd, dword_t flags) {
 }
 
 static int sock_close(struct fd *fd) {
+    udp_cork_free(fd);
     sockrestart_end_listen(fd);
     if (fd->socket.domain == AF_LOCAL_ && (fd->socket.listening || fd->socket.type == SOCK_DGRAM_))
         unix_listener_unregister(fd);

@@ -34,8 +34,15 @@ limits, measured against Linux 6.18 option by option. The ones that promise
 something are not in the easy half. `SO_PASSPIDFD` has to put a pidfd of the
 sender in front of the reader, also when the sender is gone, so a message keeps
 who sent it and since when that process ran. An option whose promise cannot be
-kept (`UDP_SEGMENT`, `SO_ZEROCOPY`) is refused when it is turned on, because a
+kept (`UDP_ENCAP`, `SO_ZEROCOPY`) is refused when it is turned on, because a
 program that is told yes stops doing the work itself.
+
+Sending a datagram has a file to itself, `fs/sock/udp.c`. Linux lets one call
+carry many datagrams (`UDP_SEGMENT`, which QUIC servers send with) or many calls
+make one (`UDP_CORK`, `MSG_MORE`), and lets a message say where it comes from and
+how it is marked. Darwin has only the last, under its own numbers. It also
+refuses an address on a connected UDP socket, and any datagram over 9 KiB until
+the socket's send buffer is made larger.
 
 **Errnos.** Darwin returns errors Linux does not, in situations Linux handles
 differently. `sock_translate_err` is the mapping layer, and Section 19.4 is

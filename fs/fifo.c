@@ -29,6 +29,7 @@ struct fifo_file {
     // Writers ever attached, Linux's w_counter: a read end is hung up only
     // once a writer that came after its open has gone (fd->fifo_version).
     unsigned w_counter;
+    unsigned r_counter; // and readers, for a writer's open that waits for one
 
     // The fd list is iterated to wake pollers. It has its own lock so the wake
     // (which takes poll locks) never runs under ->lock; the two are never held
@@ -47,7 +48,7 @@ struct fifo_file *fifo_file_new(void) {
     fifo->buf = NULL;
     fifo->cap = fifo->size = fifo->start = 0;
     fifo->readers = fifo->writers = 0;
-    fifo->w_counter = 0;
+    fifo->w_counter = fifo->r_counter = 0;
     list_init(&fifo->fds);
     return fifo;
 }
@@ -91,8 +92,9 @@ int fifo_file_open(struct fifo_file *fifo, struct fd *fd) {
     }
     // See fifo_version: pinned only when no writer is there yet.
     fd->fifo_version = fifo->writers == 0 ? fifo->w_counter : fifo->w_counter - 1;
+    unsigned r_version = fifo->readers == 0 ? fifo->r_counter : fifo->r_counter - 1;
     if (reader)
-        fifo->readers++;
+        fifo->readers++, fifo->r_counter++;
     if (writer)
         fifo->writers++, fifo->w_counter++;
     notify(&fifo->cond); // a newly-arrived peer may complete a rendezvous
@@ -103,16 +105,17 @@ int fifo_file_open(struct fifo_file *fifo, struct fd *fd) {
     unlock(&fifo->fds_lock);
     fifo_file_wake_pollers(fifo, POLL_READ | POLL_WRITE);
 
-    // Rendezvous: a blocking open waits for the opposite end to appear. O_RDWR
-    // is its own peer and never blocks.
+    // Rendezvous: a blocking open waits for the opposite end to appear, and one
+    // that has closed again meanwhile will do, as on Linux. O_RDWR is its own
+    // peer and never blocks.
     int err = 0;
     if (!(fd->flags & O_NONBLOCK_)) {
         lock(&fifo->lock, 0);
         if (reader && !writer) {
-            while (fifo->writers == 0)
+            while (fifo->w_counter == fd->fifo_version)
                 if (wait_for_blocked(&fifo->cond, &fifo->lock, NULL)) { err = _EINTR; break; }
         } else if (writer && !reader) {
-            while (fifo->readers == 0)
+            while (fifo->r_counter == r_version)
                 if (wait_for_blocked(&fifo->cond, &fifo->lock, NULL)) { err = _EINTR; break; }
         }
         unlock(&fifo->lock);

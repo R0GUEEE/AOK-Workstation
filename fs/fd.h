@@ -263,6 +263,8 @@ struct fd {
             struct sockopt_kept *kept;
             uint16_t kept_count;
             uint16_t wants;
+            // Held back by UDP_CORK or MSG_MORE (fs/sock/udp.c).
+            struct udp_cork *udp_cork;
             bool ip_recverr;
             bool ipv6_recverr;
             int ipv6_recverr_fd;

@@ -111,6 +111,7 @@ static struct task *task_create_pid_(struct task *parent, pid_t_ want_pid) {
     // device-only bug that would not reproduce.
     task->maxrss_kb = 0;
     sched_reset_for_child(task);
+    task->default_timer_slack = task->timer_slack;
 
     // The rest of the same ledger, missed when maxrss was fixed. `*task =
     // *parent` above hands a child its parent's LIFETIME resource counters,

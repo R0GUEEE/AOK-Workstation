@@ -113,7 +113,6 @@ static int pty_return_eio(struct tty *UNUSED(tty)) {
     return _EIO;
 }
 
-#define MAX_PTYS (1 << 12)
 
 const struct tty_driver_ops pty_master_ops = {
     .init = pty_master_init,
@@ -209,6 +208,16 @@ bool pty_master_is_open(int num) {
     bool open = pty_master.ttys[num] != NULL;
     unlock(&ttys_lock);
     return open;
+}
+
+unsigned pty_count(void) {
+    unsigned count = 0;
+    lock(&ttys_lock, 0);
+    for (int i = 0; i < MAX_PTYS; i++)
+        if (pty_slave.ttys[i] != NULL)
+            count++;
+    unlock(&ttys_lock);
+    return count;
 }
 
 struct tty *pty_open_fake(struct tty_driver *driver) {

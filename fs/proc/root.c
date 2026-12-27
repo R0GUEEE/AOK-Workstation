@@ -1087,6 +1087,33 @@ const char *mount_fs_name(const struct mount *mount) {
     return mount_is_devtmpfs_in_place(mount) ? "devtmpfs" : mount->fs->name;
 }
 
+// Linux's show_vfsstat: what each is, less the counts only NFS has.
+int proc_show_mountstats(struct proc_entry *entry, struct proc_data *buf) {
+    char root_path[MAX_PATH + 1];
+    int err = proc_mounts_root(entry, root_path);
+    if (err < 0)
+        return err;
+    lock(&mounts_lock, 0);
+    size_t count = 0;
+    struct mount **listed = mounts_listed_locked_covered(&count, true);
+    for (size_t i = 0; listed != NULL && i < count; i++) {
+        char point[MAX_PATH + 1];
+        if (!proc_mount_point_in_root(mount_listed_point(listed[i]), root_path, point))
+            continue;
+        const char *source = mount_display_source(listed[i]);
+        proc_printf(buf, "device ");
+        proc_print_escaped(buf, source[0] == '\0' ? "/" : source);
+        proc_printf(buf, " mounted on ");
+        proc_print_escaped(buf, point);
+        proc_printf(buf, " with fstype %s\n", mount_fs_name(listed[i]));
+    }
+    unlock(&mounts_lock);
+    if (listed == NULL)
+        return _ENOMEM;
+    free(listed);
+    return 0;
+}
+
 int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf) {
     char root_path[MAX_PATH + 1];
     int err = proc_mounts_root(entry, root_path);

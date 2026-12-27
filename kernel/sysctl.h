@@ -1,0 +1,54 @@
+#ifndef KERNEL_SYSCTL_H
+#define KERNEL_SYSCTL_H
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "misc.h"
+
+// The /proc/sys keys something outside fs/proc/sys.c acts on. The rest are
+// numbers a program may read and set (fs/proc/sys.c, struct sys_key).
+typedef _Atomic long sysctl_t;
+static inline long sysctl_get(sysctl_t *key) {
+    return atomic_load_explicit(key, memory_order_relaxed);
+}
+
+extern sysctl_t sysctl_dmesg_restrict;       // kernel.
+extern sysctl_t sysctl_protected_symlinks;   // fs., as are these
+extern sysctl_t sysctl_protected_hardlinks;
+extern sysctl_t sysctl_protected_fifos;
+extern sysctl_t sysctl_protected_regular;
+extern sysctl_t sysctl_pipe_max_size;
+extern sysctl_t sysctl_bindv6only;           // net.ipv6.
+extern sysctl_t sysctl_tcp_keepalive_time;   // net.ipv4., as are these
+extern sysctl_t sysctl_tcp_keepalive_intvl;
+extern sysctl_t sysctl_tcp_keepalive_probes;
+
+// net.ipv4.tcp_congestion_control: what a new TCP socket has, one of
+// tcp_congestion_known's.
+const char *sysctl_tcp_congestion(void);
+bool tcp_congestion_known(const char *name);
+
+// net.ipv4.ping_group_range: whether the caller may make an ICMP socket
+// without being privileged.
+bool sysctl_ping_allowed(void);
+
+// The most a pipe holds: what F_SETPIPE_SZ may ask for, and the most
+// fs.pipe-max-size may be set to. A guest's pipe is a host pipe, and Darwin's
+// stops there.
+#define PIPE_CAPACITY_MAX 65536
+
+// user.max_*_namespaces: ENOSPC if a namespace of a kind in `flags` (CLONE_NEW*,
+// and time apart, whose flag clone(2) spells otherwise) is not to be made. How
+// many there are is not counted, so what is acted on is zero, which is how
+// they are turned off.
+int sysctl_ns_check(dword_t flags, bool new_time);
+
+// What has been written under /proc/sys, for a checkpoint (fs/proc.c). The first
+// allocates *data, NULL when nothing has been.
+int sysctl_ckpt_save(char **data, size_t *size);
+int sysctl_ckpt_restore(char *data, size_t size);
+
+// Descriptions open, for /proc/sys/fs/file-nr.
+extern _Atomic long open_files;
+
+#endif

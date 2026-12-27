@@ -16,6 +16,9 @@
 #include "platform/platform.h"
 #include <sys/utsname.h>
 #include "kernel/binfmt_misc.h"
+#include "kernel/sysctl.h"
+#include "fs/fd.h"
+#include "fs/tty.h"
 
 void get_current_hostname(char *hostname, size_t size);
 
@@ -48,24 +51,30 @@ static bool sys_show_sunrpc(struct proc_entry *UNUSED(entry), unsigned long *UNU
     return 0;
 }
 
-static bool sys_show_user(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
-}
-
-// iSH doesn't actually enforce any of these (no real memory-pressure
-// management, no routing/forwarding, no socket buffer accounting to speak
-// of), so they're read-write scalars backed by plain storage rather than
-// hooked up to real behavior. That's enough for software that only inspects
-// or requires a minimum value (e.g. Elasticsearch/OpenSearch's bootstrap
-// check on vm.max_map_count) rather than depending on the kernel enforcing it.
-struct sys_scalar {
+// A key that is a number, or a few. Most are read and set and nothing more:
+// there is no paging, no routing and no TCP of AOK's own for them to steer, and
+// what reads them only inspects a value or requires a least one (Elasticsearch
+// and vm.max_map_count). The ones AOK does act on live in kernel/sysctl.h and
+// are named by `at`. A key that would claim something AOK does not have
+// (perf_event_paranoid, which perf takes to mean perf_event_open exists) is
+// left out.
+#define SYS_KEY_VALUES 4
+struct sys_key {
     const char *name;
-    _Atomic long value;
-    // The range Linux's proc_dointvec_minmax enforces for this knob. A write
+    _Atomic long value[SYS_KEY_VALUES];
+    // How many numbers it is. 0 means one.
+    int count;
+    // The range Linux's proc_dointvec_minmax enforces for this key. A write
     // outside it is EINVAL and leaves the stored value alone. Left as {0,0}
-    // the knob takes any non-negative integer, which is what most of them do.
-    long min;
-    long max;
+    // the key takes any non-negative integer, which is what most of them do.
+    long min, max;
+    sysctl_t *at;
+    // 0644 if 0.
+    mode_t_ mode;
+    // Whether the numbers go together.
+    int (*check)(long *values);
+    int (*show)(struct proc_data *buf);
+    int (*update)(struct proc_data *data);
 };
 
 // Parse a sysctl write the way Linux does, into *out. Returns 0, or _EINVAL.
@@ -117,47 +126,140 @@ static int proc_sys_scalar_parse(struct proc_data *data, long min, long max, lon
     return 0;
 }
 
-// Shared body for the scalar tables below: validate, and only then store.
-static int proc_sys_scalar_update(struct sys_scalar *scalar, struct proc_data *data) {
+// What Linux's proc_dointvec does with a write: as many numbers as the key
+// has, and the ones not given stay as they were.
+static int sys_key_write(struct sys_key *key, struct proc_data *data) {
+    int count = key->count != 0 ? key->count : 1;
+    long values[SYS_KEY_VALUES];
+    for (int i = 0; i < count; i++)
+        values[i] = sysctl_get(&key->value[i]);
+    if (count == 1) {
+        int err = proc_sys_scalar_parse(data, key->min, key->max, &values[0]);
+        if (err < 0)
+            return err;
+    } else {
+        char text[128];
+        size_t n = data->size < sizeof(text) - 1 ? data->size : sizeof(text) - 1;
+        memcpy(text, data->data, n);
+        text[n] = '\0';
+        char *save = NULL;
+        char *word = strtok_r(text, " \t\r\n", &save);
+        if (word == NULL)
+            return _EINVAL;
+        for (int i = 0; i < count && word != NULL; i++, word = strtok_r(NULL, " \t\r\n", &save)) {
+            struct proc_data one = {.data = word, .size = strlen(word)};
+            int err = proc_sys_scalar_parse(&one, key->min, key->max, &values[i]);
+            if (err < 0)
+                return err;
+        }
+    }
+    if (key->check != NULL) {
+        int err = key->check(values);
+        if (err < 0)
+            return err;
+    }
+    if (key->at != NULL)
+        atomic_store_explicit(key->at, values[0], memory_order_relaxed);
+    else
+        for (int i = 0; i < count; i++)
+            atomic_store_explicit(&key->value[i], values[i], memory_order_relaxed);
+    return 0;
+}
+
+static int sys_key_update(struct sys_key *key, struct proc_data *data) {
+    // (Asked of the mode when it is opened, by anyone but root.)
+    if (!superuser())
+        return _EPERM;
+    return key->update != NULL ? key->update(data) : sys_key_write(key, data);
+}
+
+static int sys_key_show(struct sys_key *key, struct proc_data *buf) {
+    if (key->show != NULL)
+        return key->show(buf);
+    if (key->at != NULL) {
+        proc_printf(buf, "%ld\n", sysctl_get(key->at));
+        return 0;
+    }
+    int count = key->count != 0 ? key->count : 1;
+    for (int i = 0; i < count; i++)
+        proc_printf(buf, "%s%ld", i > 0 ? "\t" : "", sysctl_get(&key->value[i]));
+    proc_printf(buf, "\n");
+    return 0;
+}
+
+// A directory's keys, from the array ident_keys: ident_next() is its readdir,
+// for the indices from `base` up, and ident_entry is the entry each of them is.
+#define SYS_KEYS(ident) \
+    static void ident##_getname(struct proc_entry *entry, char *buf) { \
+        snprintf(buf, MAX_NAME, "%s", ident##_keys[entry->fd].name); \
+    } \
+    static mode_t_ ident##_getmode(struct proc_entry *entry) { \
+        mode_t_ mode = ident##_keys[entry->fd].mode; \
+        return mode != 0 ? mode : 0644; \
+    } \
+    static int ident##_show(struct proc_entry *entry, struct proc_data *buf) { \
+        return sys_key_show(&ident##_keys[entry->fd], buf); \
+    } \
+    static int ident##_update(struct proc_entry *entry, struct proc_data *data) { \
+        return sys_key_update(&ident##_keys[entry->fd], data); \
+    } \
+    static struct proc_dir_entry ident##_entry = {NULL, S_IFREG | 0644, .getmode = ident##_getmode, \
+        .getname = ident##_getname, .show = ident##_show, .update = ident##_update}; \
+    static bool ident##_next(unsigned long base, unsigned long *index, struct proc_entry *next_entry) { \
+        if (*index - base >= sizeof(ident##_keys) / sizeof(ident##_keys[0])) \
+            return false; \
+        *next_entry = (struct proc_entry) {&ident##_entry, .fd = (sdword_t) (*index - base)}; \
+        (*index)++; \
+        return true; \
+    }
+// One with nothing else in it.
+#define SYS_KEYS_DIR(ident) \
+    SYS_KEYS(ident) \
+    static bool ident##_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, \
+            struct proc_entry *next_entry) { \
+        return ident##_next(0, index, next_entry); \
+    }
+
+// Linux drops caches it can read again. What AOK keeps of files is the host's,
+// which drops it when it wants the memory.
+static int sys_update_vm_drop_caches(struct proc_data *data) {
     long value;
-    int err = proc_sys_scalar_parse(data, scalar->min, scalar->max, &value);
-    if (err < 0)
-        return err;
-    atomic_store_explicit(&scalar->value, value, memory_order_relaxed);
-    return 0;
+    return proc_sys_scalar_parse(data, 1, 4, &value);
+}
+static int sys_update_vm_compact_memory(struct proc_data *data) {
+    long value;
+    return proc_sys_scalar_parse(data, 1, 1, &value);
 }
 
-static struct sys_scalar proc_sys_vm_scalars[] = {
-    {.name = "dirty_background_ratio", .value = 10},
-    {.name = "dirty_ratio", .value = 20},
-    {.name = "max_map_count", .value = 262144},
-    {.name = "mmap_min_addr", .value = 65536},
-    {.name = "overcommit_memory", .value = 0},
-    {.name = "swappiness", .value = 60},
+static struct sys_key proc_sys_vm_keys[] = {
+    {.name = "admin_reserve_kbytes", .value = {8192}},
+    {.name = "compact_memory", .mode = 0200, .update = sys_update_vm_compact_memory},
+    {.name = "dirty_background_bytes", .value = {0}},
+    {.name = "dirty_background_ratio", .value = {10}, .max = 100},
+    {.name = "dirty_bytes", .value = {0}},
+    {.name = "dirty_expire_centisecs", .value = {3000}},
+    {.name = "dirty_ratio", .value = {20}, .max = 100},
+    {.name = "dirty_writeback_centisecs", .value = {500}},
+    {.name = "drop_caches", .mode = 0200, .update = sys_update_vm_drop_caches},
+    {.name = "laptop_mode", .value = {0}},
+    {.name = "max_map_count", .value = {262144}},
+    {.name = "min_free_kbytes", .value = {22528}},
+    {.name = "mmap_min_addr", .value = {65536}},
+    {.name = "nr_hugepages", .value = {0}, .mode = 0444},
+    {.name = "nr_overcommit_hugepages", .value = {0}, .mode = 0444},
+    {.name = "oom_dump_tasks", .value = {1}},
+    {.name = "oom_kill_allocating_task", .value = {0}},
+    {.name = "overcommit_kbytes", .value = {0}},
+    {.name = "overcommit_memory", .value = {0}, .max = 2},
+    {.name = "overcommit_ratio", .value = {50}},
+    {.name = "page-cluster", .value = {3}, .max = 31},
+    {.name = "panic_on_oom", .value = {0}, .max = 2},
+    {.name = "stat_interval", .value = {1}},
+    {.name = "swappiness", .value = {60}, .max = 200},
+    {.name = "user_reserve_kbytes", .value = {131072}},
+    {.name = "vfs_cache_pressure", .value = {100}},
 };
-#define PROC_SYS_VM_SCALARS_LEN (sizeof(proc_sys_vm_scalars) / sizeof(proc_sys_vm_scalars[0]))
-
-static struct proc_dir_entry proc_sys_vm_entry;
-
-static void proc_sys_vm_getname(struct proc_entry *entry, char *buf) {
-    snprintf(buf, 256, "%s", proc_sys_vm_scalars[entry->fd].name);
-}
-static int proc_sys_vm_show(struct proc_entry *entry, struct proc_data *buf) {
-    proc_printf(buf, "%ld\n", atomic_load_explicit(&proc_sys_vm_scalars[entry->fd].value, memory_order_relaxed));
-    return 0;
-}
-static int proc_sys_vm_update(struct proc_entry *entry, struct proc_data *data) {
-    return proc_sys_scalar_update(&proc_sys_vm_scalars[entry->fd], data);
-}
-static bool sys_show_vm(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
-    if (*index >= PROC_SYS_VM_SCALARS_LEN)
-        return false;
-    *next_entry = (struct proc_entry) {&proc_sys_vm_entry, .fd = (sdword_t) *index};
-    (*index)++;
-    return true;
-}
-static struct proc_dir_entry proc_sys_vm_entry = {NULL, S_IFREG | 0644,
-    .getname = proc_sys_vm_getname, .show = proc_sys_vm_show, .update = proc_sys_vm_update};
+SYS_KEYS_DIR(proc_sys_vm)
 
 // /proc/sys/fs/binfmt_misc.
 //
@@ -289,12 +391,10 @@ static int sys_update_fs_file_max(struct proc_entry *UNUSED(entry), struct proc_
     return 0;
 }
 
-static int sys_show_fs_file_max(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+static uint64_t fs_file_max(void) {
     long override = atomic_load_explicit(&fs_file_max_override, memory_order_relaxed);
-    if (override != 0) {
-        proc_printf(buf, "%ld\n", override);
-        return 0;
-    }
+    if (override != 0)
+        return (uint64_t) override;
     // Real kernels size this roughly proportional to installed memory; iSH
     // enforces no such ceiling, so this is a plausible value for software
     // that only inspects it rather than one derived from a real limit.
@@ -302,7 +402,11 @@ static int sys_show_fs_file_max(struct proc_entry *UNUSED(entry), struct proc_da
     uint64_t file_max = usage.total / 10240;
     if (file_max < 8192)
         file_max = 8192;
-    proc_printf(buf, "%"PRIu64"\n", file_max);
+    return file_max;
+}
+
+static int sys_show_fs_file_max(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "%"PRIu64"\n", fs_file_max());
     return 0;
 }
 
@@ -461,6 +565,48 @@ static struct proc_dir_entry proc_sys_fs_mqueue_entry = {NULL, S_IFREG | 0644,
     .getname = proc_sys_fs_mqueue_getname, .show = proc_sys_fs_mqueue_show,
     .update = proc_sys_fs_mqueue_update};
 
+sysctl_t sysctl_protected_symlinks = 0;
+sysctl_t sysctl_protected_hardlinks = 0;
+sysctl_t sysctl_protected_fifos = 0;
+sysctl_t sysctl_protected_regular = 0;
+sysctl_t sysctl_pipe_max_size = PIPE_CAPACITY_MAX;
+
+static int sys_show_fs_file_nr(struct proc_data *buf) {
+    // The middle one is descriptions allocated and not in use: 0 since 2.6.
+    proc_printf(buf, "%ld\t0\t%"PRIu64"\n", atomic_load_explicit(&open_files, memory_order_relaxed),
+            fs_file_max());
+    return 0;
+}
+
+// Linux rounds it up to a power of two pages. Past what a pipe can hold here it
+// is refused, where Linux would take it.
+static int sys_update_fs_pipe_max_size(struct proc_data *data) {
+    long value, size = 4096;
+    int err = proc_sys_scalar_parse(data, 0, PIPE_CAPACITY_MAX, &value);
+    if (err < 0)
+        return err;
+    while (size < value)
+        size *= 2;
+    atomic_store_explicit(&sysctl_pipe_max_size, size, memory_order_relaxed);
+    return 0;
+}
+
+static struct sys_key proc_sys_fs_keys[] = {
+    {.name = "file-nr", .mode = 0444, .show = sys_show_fs_file_nr},
+    {.name = "overflowgid", .value = {65534}, .mode = 0444},
+    {.name = "overflowuid", .value = {65534}, .mode = 0444},
+    {.name = "pipe-max-size", .at = &sysctl_pipe_max_size, .update = sys_update_fs_pipe_max_size},
+    // Nothing is held against them: 0 is no limit.
+    {.name = "pipe-user-pages-hard", .value = {0}, .mode = 0444},
+    {.name = "pipe-user-pages-soft", .value = {0}, .mode = 0444},
+    {.name = "protected_fifos", .at = &sysctl_protected_fifos, .max = 2},
+    {.name = "protected_hardlinks", .at = &sysctl_protected_hardlinks, .max = 1},
+    {.name = "protected_regular", .at = &sysctl_protected_regular, .max = 2},
+    {.name = "protected_symlinks", .at = &sysctl_protected_symlinks, .max = 1},
+    {.name = "suid_dumpable", .value = {0}, .max = 2},
+};
+SYS_KEYS(proc_sys_fs)
+
 static struct proc_dir_entry proc_sys_fs_entries[] = {
     {"binfmt_misc", S_IFDIR, .readdir = proc_binfmt_misc_readdir},
     {"fanotify", S_IFDIR, .readdir = proc_sys_fs_fanotify_readdir},
@@ -478,68 +624,216 @@ static bool proc_sys_fs_readdir(struct proc_entry *UNUSED(entry), unsigned long 
         (*index)++;
         return true;
     }
+    return proc_sys_fs_next(PROC_SYS_FS_LEN, index, next_entry);
+}
+
+static struct sys_key proc_sys_net_core_keys[] = {
+    {.name = "netdev_max_backlog", .value = {1000}},
+    {.name = "optmem_max", .value = {131072}},
+    {.name = "rmem_default", .value = {212992}, .min = 2304, .max = INT32_MAX},
+    {.name = "rmem_max", .value = {212992}},
+    {.name = "somaxconn", .value = {128}},
+    {.name = "wmem_default", .value = {212992}, .min = 4608, .max = INT32_MAX},
+    {.name = "wmem_max", .value = {212992}},
+};
+SYS_KEYS_DIR(proc_sys_net_core)
+
+sysctl_t sysctl_tcp_keepalive_time = 7200;
+sysctl_t sysctl_tcp_keepalive_intvl = 75;
+sysctl_t sysctl_tcp_keepalive_probes = 9;
+sysctl_t sysctl_bindv6only = 0;
+
+// What TCP_CONGESTION takes. The host has one algorithm of its own choosing,
+// and these are the two every Linux has.
+static const char *const tcp_congestion_names[] = {"reno", "cubic"};
+static _Atomic unsigned tcp_congestion_default = 1;
+
+const char *sysctl_tcp_congestion(void) {
+    return tcp_congestion_names[atomic_load_explicit(&tcp_congestion_default, memory_order_relaxed)];
+}
+static int tcp_congestion_find(const char *name) {
+    for (unsigned i = 0; i < sizeof(tcp_congestion_names) / sizeof(tcp_congestion_names[0]); i++)
+        if (strcmp(tcp_congestion_names[i], name) == 0)
+            return (int) i;
+    return -1;
+}
+bool tcp_congestion_known(const char *name) {
+    return tcp_congestion_find(name) >= 0;
+}
+static int sys_show_tcp_congestion(struct proc_data *buf) {
+    proc_printf(buf, "%s\n", sysctl_tcp_congestion());
+    return 0;
+}
+static int sys_update_tcp_congestion(struct proc_data *data) {
+    char name[16];
+    size_t n = data->size;
+    while (n > 0 && (data->data[n - 1] == '\n' || data->data[n - 1] == ' '))
+        n--;
+    if (n >= sizeof(name))
+        return _ENOENT;
+    memcpy(name, data->data, n);
+    name[n] = '\0';
+    int found = tcp_congestion_find(name);
+    if (found < 0)
+        return _ENOENT;
+    atomic_store_explicit(&tcp_congestion_default, (unsigned) found, memory_order_relaxed);
+    return 0;
+}
+static int sys_show_tcp_congestion_known(struct proc_data *buf) {
+    proc_printf(buf, "reno cubic\n");
+    return 0;
+}
+
+// The ports the host hands out, until something is written: nothing picks a
+// port here, but a program that wants one nobody will be given reads this.
+static _Atomic bool ip_local_port_range_written = false;
+static _Atomic long ip_local_port_range[2];
+static void ip_local_port_range_get(long *values) {
+    values[0] = 32768;
+    values[1] = 60999;
+    if (atomic_load(&ip_local_port_range_written)) {
+        values[0] = sysctl_get(&ip_local_port_range[0]);
+        values[1] = sysctl_get(&ip_local_port_range[1]);
+        return;
+    }
+#if defined(__APPLE__)
+    int port;
+    size_t size = sizeof(port);
+    if (sysctlbyname("net.inet.ip.portrange.first", &port, &size, NULL, 0) == 0)
+        values[0] = port;
+    size = sizeof(port);
+    if (sysctlbyname("net.inet.ip.portrange.last", &port, &size, NULL, 0) == 0)
+        values[1] = port;
+#else
+    FILE *host = fopen("/proc/sys/net/ipv4/ip_local_port_range", "re");
+    if (host != NULL) {
+        long low, high;
+        if (fscanf(host, "%ld %ld", &low, &high) == 2) {
+            values[0] = low;
+            values[1] = high;
+        }
+        fclose(host);
+    }
+#endif
+}
+static int sys_show_ip_local_port_range(struct proc_data *buf) {
+    long values[2];
+    ip_local_port_range_get(values);
+    proc_printf(buf, "%ld\t%ld\n", values[0], values[1]);
+    return 0;
+}
+static int ip_local_port_range_check(long *values) {
+    return values[0] > values[1] ? _EINVAL : 0;
+}
+static int sys_update_ip_local_port_range(struct proc_data *data) {
+    long values[2];
+    ip_local_port_range_get(values);
+    struct sys_key key = {.count = 2, .min = 1, .max = 65535, .check = ip_local_port_range_check};
+    for (int i = 0; i < 2; i++)
+        atomic_init(&key.value[i], values[i]);
+    int err = sys_key_write(&key, data);
+    if (err < 0)
+        return err;
+    for (int i = 0; i < 2; i++)
+        atomic_store(&ip_local_port_range[i], sysctl_get(&key.value[i]));
+    atomic_store(&ip_local_port_range_written, true);
+    return 0;
+}
+
+// Who may make an ICMP socket without privilege. AOK starts out letting
+// everybody, as distributions set it, and not nobody, the kernel's own default.
+static struct sys_key ping_group_range = {
+    .name = "ping_group_range", .value = {0, INT32_MAX}, .count = 2, .max = UINT32_MAX - 1,
+};
+static int sys_show_ping_group_range(struct proc_data *buf) {
+    return sys_key_show(&ping_group_range, buf);
+}
+static int sys_update_ping_group_range(struct proc_data *data) {
+    int err = sys_key_write(&ping_group_range, data);
+    // An empty range is written so.
+    if (err == 0 && sysctl_get(&ping_group_range.value[0]) > sysctl_get(&ping_group_range.value[1])) {
+        atomic_store(&ping_group_range.value[0], 1);
+        atomic_store(&ping_group_range.value[1], 0);
+    }
+    return err;
+}
+bool sysctl_ping_allowed(void) {
+    long low = sysctl_get(&ping_group_range.value[0]), high = sysctl_get(&ping_group_range.value[1]);
+    if (low == 0 && high >= INT32_MAX)
+        return true;
+    if (current->egid >= low && current->egid <= high)
+        return true;
+    for (unsigned i = 0; i < current->ngroups; i++)
+        if (current->groups[i] >= low && current->groups[i] <= high)
+            return true;
     return false;
 }
 
-static struct sys_scalar proc_sys_net_core_scalars[] = {
-    {.name = "rmem_max", .value = 212992},
-    {.name = "somaxconn", .value = 128},
-    {.name = "wmem_max", .value = 212992},
+static struct sys_key proc_sys_net_ipv4_keys[] = {
+    {.name = "icmp_echo_ignore_all", .value = {0}, .max = 1},
+    {.name = "icmp_echo_ignore_broadcasts", .value = {1}, .max = 1},
+    {.name = "ip_default_ttl", .value = {64}, .min = 1, .max = 255},
+    {.name = "ip_forward", .value = {0}},
+    {.name = "ip_local_port_range", .show = sys_show_ip_local_port_range, .update = sys_update_ip_local_port_range},
+    {.name = "ip_nonlocal_bind", .value = {0}, .max = 1},
+    {.name = "ping_group_range", .show = sys_show_ping_group_range, .update = sys_update_ping_group_range},
+    {.name = "tcp_allowed_congestion_control", .mode = 0444, .show = sys_show_tcp_congestion_known},
+    {.name = "tcp_available_congestion_control", .mode = 0444, .show = sys_show_tcp_congestion_known},
+    {.name = "tcp_congestion_control", .show = sys_show_tcp_congestion, .update = sys_update_tcp_congestion},
+    {.name = "tcp_ecn", .value = {2}, .max = 5},
+    {.name = "tcp_fastopen", .value = {1}},
+    {.name = "tcp_fin_timeout", .value = {60}},
+    {.name = "tcp_keepalive_intvl", .at = &sysctl_tcp_keepalive_intvl, .min = 1, .max = 32767},
+    {.name = "tcp_keepalive_probes", .at = &sysctl_tcp_keepalive_probes, .min = 1, .max = 127},
+    {.name = "tcp_keepalive_time", .at = &sysctl_tcp_keepalive_time, .min = 1, .max = 32767},
+    {.name = "tcp_max_syn_backlog", .value = {128}},
+    {.name = "tcp_mtu_probing", .value = {0}, .max = 2},
+    {.name = "tcp_retries1", .value = {3}, .max = 255},
+    {.name = "tcp_retries2", .value = {15}, .max = 255},
+    {.name = "tcp_rmem", .value = {4096, 131072, 6291456}, .count = 3, .min = 1, .max = INT32_MAX},
+    {.name = "tcp_sack", .value = {1}, .max = 1},
+    {.name = "tcp_slow_start_after_idle", .value = {1}, .max = 1},
+    {.name = "tcp_syn_retries", .value = {6}, .min = 1, .max = 127},
+    {.name = "tcp_synack_retries", .value = {5}, .max = 255},
+    {.name = "tcp_syncookies", .value = {1}, .max = 2},
+    {.name = "tcp_timestamps", .value = {1}, .max = 2},
+    {.name = "tcp_tw_reuse", .value = {2}, .max = 2},
+    {.name = "tcp_window_scaling", .value = {1}, .max = 1},
+    {.name = "tcp_wmem", .value = {4096, 131072, 4194304}, .count = 3, .min = 1, .max = INT32_MAX},
 };
-#define PROC_SYS_NET_CORE_SCALARS_LEN (sizeof(proc_sys_net_core_scalars) / sizeof(proc_sys_net_core_scalars[0]))
+SYS_KEYS_DIR(proc_sys_net_ipv4)
 
-static struct proc_dir_entry proc_sys_net_core_entry;
-
-static void proc_sys_net_core_getname(struct proc_entry *entry, char *buf) {
-    snprintf(buf, 256, "%s", proc_sys_net_core_scalars[entry->fd].name);
-}
-static int proc_sys_net_core_show(struct proc_entry *entry, struct proc_data *buf) {
-    proc_printf(buf, "%ld\n", atomic_load_explicit(&proc_sys_net_core_scalars[entry->fd].value, memory_order_relaxed));
-    return 0;
-}
-static int proc_sys_net_core_update(struct proc_entry *entry, struct proc_data *data) {
-    return proc_sys_scalar_update(&proc_sys_net_core_scalars[entry->fd], data);
-}
-static bool sys_show_net_core(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
-    if (*index >= PROC_SYS_NET_CORE_SCALARS_LEN)
-        return false;
-    *next_entry = (struct proc_entry) {&proc_sys_net_core_entry, .fd = (sdword_t) *index};
-    (*index)++;
-    return true;
-}
-static struct proc_dir_entry proc_sys_net_core_entry = {NULL, S_IFREG | 0644,
-    .getname = proc_sys_net_core_getname, .show = proc_sys_net_core_show, .update = proc_sys_net_core_update};
-
-static struct sys_scalar proc_sys_net_ipv4_scalars[] = {
-    {.name = "ip_default_ttl", .value = 64},
-    {.name = "ip_forward", .value = 0},
-    {.name = "tcp_syncookies", .value = 1},
+static struct sys_key proc_sys_net_ipv6_keys[] = {
+    {.name = "bindv6only", .at = &sysctl_bindv6only, .max = 1},
 };
-#define PROC_SYS_NET_IPV4_SCALARS_LEN (sizeof(proc_sys_net_ipv4_scalars) / sizeof(proc_sys_net_ipv4_scalars[0]))
+SYS_KEYS_DIR(proc_sys_net_ipv6)
 
-static struct proc_dir_entry proc_sys_net_ipv4_entry;
+// user.max_*_namespaces: how many one user may have made. Linux's default is
+// half the threads there may be.
+#define NS_LIMIT (MAX_PID / 2)
+enum { NS_CGROUP, NS_IPC, NS_MNT, NS_NET, NS_PID, NS_TIME, NS_USER, NS_UTS };
+static struct sys_key proc_sys_user_keys[] = {
+    [NS_CGROUP] = {.name = "max_cgroup_namespaces", .value = {NS_LIMIT}},
+    [NS_IPC] = {.name = "max_ipc_namespaces", .value = {NS_LIMIT}},
+    [NS_MNT] = {.name = "max_mnt_namespaces", .value = {NS_LIMIT}},
+    [NS_NET] = {.name = "max_net_namespaces", .value = {NS_LIMIT}},
+    [NS_PID] = {.name = "max_pid_namespaces", .value = {NS_LIMIT}},
+    [NS_TIME] = {.name = "max_time_namespaces", .value = {NS_LIMIT}},
+    [NS_USER] = {.name = "max_user_namespaces", .value = {NS_LIMIT}},
+    [NS_UTS] = {.name = "max_uts_namespaces", .value = {NS_LIMIT}},
+};
+SYS_KEYS_DIR(proc_sys_user)
 
-static void proc_sys_net_ipv4_getname(struct proc_entry *entry, char *buf) {
-    snprintf(buf, 256, "%s", proc_sys_net_ipv4_scalars[entry->fd].name);
-}
-static int proc_sys_net_ipv4_show(struct proc_entry *entry, struct proc_data *buf) {
-    proc_printf(buf, "%ld\n", atomic_load_explicit(&proc_sys_net_ipv4_scalars[entry->fd].value, memory_order_relaxed));
-    return 0;
-}
-static int proc_sys_net_ipv4_update(struct proc_entry *entry, struct proc_data *data) {
-    return proc_sys_scalar_update(&proc_sys_net_ipv4_scalars[entry->fd], data);
-}
-static bool sys_show_net_ipv4(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
-    if (*index >= PROC_SYS_NET_IPV4_SCALARS_LEN)
-        return false;
-    *next_entry = (struct proc_entry) {&proc_sys_net_ipv4_entry, .fd = (sdword_t) *index};
-    (*index)++;
-    return true;
-}
-static struct proc_dir_entry proc_sys_net_ipv4_entry = {NULL, S_IFREG | 0644,
-    .getname = proc_sys_net_ipv4_getname, .show = proc_sys_net_ipv4_show, .update = proc_sys_net_ipv4_update};
-
-static bool sys_show_net_ipv6(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
+int sysctl_ns_check(dword_t flags, bool new_time) {
+    static const struct { dword_t flag; int key; } kinds[] = {
+        {0x02000000, NS_CGROUP}, {0x08000000, NS_IPC}, {0x00020000, NS_MNT},
+        {0x40000000, NS_NET}, {0x20000000, NS_PID}, {0x10000000, NS_USER}, {0x04000000, NS_UTS},
+    };
+    if (new_time && sysctl_get(&proc_sys_user_keys[NS_TIME].value[0]) == 0)
+        return _ENOSPC;
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
+        if ((flags & kinds[i].flag) && sysctl_get(&proc_sys_user_keys[kinds[i].key].value[0]) == 0)
+            return _ENOSPC;
     return 0;
 }
 
@@ -558,7 +852,7 @@ static int sys_show_net_debug_exception_trace(struct proc_entry * UNUSED(entry),
 }
 
 struct proc_dir_entry proc_sys_debug[] = {
-    {"exception-trace", .show = sys_show_net_debug_exception_trace},
+    {.name = "exception-trace", .show = sys_show_net_debug_exception_trace},
 };
 
 #define PROC_SYS_DEBUG_LEN sizeof(proc_sys_debug)/sizeof(proc_sys_debug[0])
@@ -710,10 +1004,10 @@ static int sys_show_kernel_random_boot_id(struct proc_entry *UNUSED(entry), stru
 }
 
 struct proc_dir_entry proc_sys_kernel_random[] = {
-    {"boot_id", .show = sys_show_kernel_random_boot_id},
-    {"entropy_avail", .show = sys_show_kernel_random_entropy_avail},
-    {"poolsize", .show = sys_show_kernel_random_poolsize},
-    {"uuid", .show = sys_show_kernel_random_uuid},
+    {.name = "boot_id", .show = sys_show_kernel_random_boot_id},
+    {.name = "entropy_avail", .show = sys_show_kernel_random_entropy_avail},
+    {.name = "poolsize", .show = sys_show_kernel_random_poolsize},
+    {.name = "uuid", .show = sys_show_kernel_random_uuid},
 };
 
 #define PROC_SYS_KERNEL_RANDOM_LEN sizeof(proc_sys_kernel_random)/sizeof(proc_sys_kernel_random[0])
@@ -876,29 +1170,111 @@ static int sys_show_kernel_msgmni(struct proc_entry *UNUSED(entry), struct proc_
     return 0;
 }
 
+static int sys_show_kernel_ostype(struct proc_data *buf) {
+    proc_printf(buf, "Linux\n");
+    return 0;
+}
+static int sys_show_kernel_arch(struct proc_data *buf) {
+    struct uname uts;
+    do_uname(&uts);
+    proc_printf(buf, "%s\n", uts.arch);
+    return 0;
+}
+
+// What a core file is called, and what systemd-coredump and apport take over
+// by writing here. Kept; AOK writes no core files.
+#define CORE_PATTERN_MAX 128
+static char core_pattern[CORE_PATTERN_MAX] = "core";
+static lock_t core_pattern_lock = LOCK_INITIALIZER;
+static int sys_show_kernel_core_pattern(struct proc_data *buf) {
+    char text[CORE_PATTERN_MAX];
+    lock(&core_pattern_lock, 0);
+    memcpy(text, core_pattern, sizeof(text));
+    unlock(&core_pattern_lock);
+    proc_printf(buf, "%s\n", text);
+    return 0;
+}
+static int sys_update_kernel_core_pattern(struct proc_data *data) {
+    size_t n = data->size;
+    const char *newline = memchr(data->data, '\n', n);
+    if (newline != NULL)
+        n = (size_t) (newline - data->data);
+    if (n > CORE_PATTERN_MAX - 1)
+        n = CORE_PATTERN_MAX - 1;
+    lock(&core_pattern_lock, 0);
+    memcpy(core_pattern, data->data, n);
+    core_pattern[n] = '\0';
+    unlock(&core_pattern_lock);
+    return 0;
+}
+
+sysctl_t sysctl_dmesg_restrict = 0;
+
+static struct sys_key proc_sys_kernel_keys[] = {
+    {.name = "arch", .mode = 0444, .show = sys_show_kernel_arch},
+    {.name = "core_pattern", .show = sys_show_kernel_core_pattern, .update = sys_update_kernel_core_pattern},
+    {.name = "core_pipe_limit", .value = {0}},
+    {.name = "core_uses_pid", .value = {0}},
+    {.name = "dmesg_restrict", .at = &sysctl_dmesg_restrict, .max = 1},
+    {.name = "kptr_restrict", .value = {0}, .max = 2},
+    {.name = "ostype", .mode = 0444, .show = sys_show_kernel_ostype},
+    {.name = "panic", .value = {0}},
+    {.name = "panic_on_oops", .value = {0}},
+    {.name = "printk", .value = {7, 4, 1, 7}, .count = 4},
+    {.name = "printk_ratelimit", .value = {5}},
+    {.name = "printk_ratelimit_burst", .value = {10}},
+    {.name = "sched_rr_timeslice_ms", .value = {100}, .mode = 0444},
+    {.name = "sysrq", .value = {0}},
+    {.name = "tainted", .value = {0}, .mode = 0444},
+};
+SYS_KEYS(proc_sys_kernel)
+
+static int sys_show_pty_nr(struct proc_data *buf) {
+    proc_printf(buf, "%u\n", pty_count());
+    return 0;
+}
+static struct sys_key proc_sys_kernel_pty_keys[] = {
+    {.name = "max", .value = {MAX_PTYS}, .mode = 0444},
+    {.name = "nr", .mode = 0444, .show = sys_show_pty_nr},
+    {.name = "reserve", .value = {0}, .mode = 0444},
+};
+SYS_KEYS_DIR(proc_sys_kernel_pty)
+
+static int sys_show_seccomp_actions(struct proc_data *buf) {
+    // SECCOMP_GET_ACTION_AVAIL's (kernel/seccomp.c).
+    proc_printf(buf, "kill_process kill_thread trap errno trace log allow\n");
+    return 0;
+}
+static struct sys_key proc_sys_kernel_seccomp_keys[] = {
+    {.name = "actions_avail", .mode = 0444, .show = sys_show_seccomp_actions},
+};
+SYS_KEYS_DIR(proc_sys_kernel_seccomp)
+
 struct proc_dir_entry proc_sys_kernel[] = {
-    {"cap_last_cap", .show = sys_show_kernel_cap_last_cap},
+    {.name = "cap_last_cap", .show = sys_show_kernel_cap_last_cap},
     {"domainname", S_IFREG | 0644, .show = sys_show_kernel_domainname, .update = sys_update_kernel_domainname},
     {"hostname", S_IFREG | 0644, .show = sys_show_net_unix_hostname, .update = sys_update_kernel_hostname},
     {"keys", S_IFDIR, .readdir = proc_sys_kernel_keys_readdir},
-    {"msgmax", .show = sys_show_kernel_msgmax},
-    {"msgmnb", .show = sys_show_kernel_msgmnb},
-    {"msgmni", .show = sys_show_kernel_msgmni},
-    {"ngroups_max", .show = sys_show_kernel_ngroups_max},
-    {"osrelease", .show = sys_show_kernel_osrelease},
-    {"overflowgid", .show = sys_show_kernel_overflowid},
-    {"overflowuid", .show = sys_show_kernel_overflowid},
+    {.name = "msgmax", .show = sys_show_kernel_msgmax},
+    {.name = "msgmnb", .show = sys_show_kernel_msgmnb},
+    {.name = "msgmni", .show = sys_show_kernel_msgmni},
+    {.name = "ngroups_max", .show = sys_show_kernel_ngroups_max},
+    {.name = "osrelease", .show = sys_show_kernel_osrelease},
+    {.name = "overflowgid", .show = sys_show_kernel_overflowid},
+    {.name = "overflowuid", .show = sys_show_kernel_overflowid},
     {"pid_max", S_IFREG | 0644, .show = sys_show_kernel_pid_max, .update = sys_update_kernel_pid_max},
+    {"pty", S_IFDIR, .readdir = proc_sys_kernel_pty_readdir},
     {"random", S_IFDIR, .readdir = proc_sys_kernel_random_readdir},
     {"randomize_va_space", S_IFREG | 0644, .show = sys_show_kernel_randomize_va_space,
         .update = sys_update_kernel_randomize_va_space},
-    {"sem", .show = sys_show_kernel_sem},
-    {"shm_rmid_forced", .show = sys_show_kernel_shm_rmid_forced},
-    {"shmall", .show = sys_show_kernel_shmmax},
-    {"shmmax", .show = sys_show_kernel_shmmax},
-    {"shmmni", .show = sys_show_kernel_shmmni},
+    {"seccomp", S_IFDIR, .readdir = proc_sys_kernel_seccomp_readdir},
+    {.name = "sem", .show = sys_show_kernel_sem},
+    {.name = "shm_rmid_forced", .show = sys_show_kernel_shm_rmid_forced},
+    {.name = "shmall", .show = sys_show_kernel_shmmax},
+    {.name = "shmmax", .show = sys_show_kernel_shmmax},
+    {.name = "shmmni", .show = sys_show_kernel_shmmni},
     {"threads-max", S_IFREG | 0644, .show = sys_show_kernel_threads_max, .update = sys_update_kernel_threads_max},
-    {"version", .show = sys_show_net_version},
+    {.name = "version", .show = sys_show_net_version},
 };
 
 #define PROC_SYS_KERNEL_LEN sizeof(proc_sys_kernel)/sizeof(proc_sys_kernel[0])
@@ -909,14 +1285,13 @@ static bool proc_sys_kernel_readdir(struct proc_entry *UNUSED(entry), unsigned l
         (*index)++;
         return true;
     }
-    
-    return false;
+    return proc_sys_kernel_next(PROC_SYS_KERNEL_LEN, index, next_entry);
 }
 
 struct proc_dir_entry proc_sys_net[] = {
-    {"core", S_IFDIR, .readdir = sys_show_net_core},
-    {"ipv4", S_IFDIR, .readdir = sys_show_net_ipv4},
-    {"ipv6", S_IFDIR, .readdir = sys_show_net_ipv6},
+    {"core", S_IFDIR, .readdir = proc_sys_net_core_readdir},
+    {"ipv4", S_IFDIR, .readdir = proc_sys_net_ipv4_readdir},
+    {"ipv6", S_IFDIR, .readdir = proc_sys_net_ipv6_readdir},
     {"netfilter", S_IFDIR, .readdir = sys_show_net_netfilter},
     {"unix", S_IFDIR, .readdir = sys_show_net_unix},
 };
@@ -944,9 +1319,9 @@ struct proc_children proc_sys_children = PROC_CHILDREN({
     {"kernel", S_IFDIR, .readdir = &proc_sys_kernel_readdir},
     {"net", S_IFDIR, .readdir = &proc_sys_net_readdir},
     {"sunrpc", S_IFDIR, .readdir = sys_show_sunrpc},
-    {"user", S_IFDIR, .readdir = sys_show_user},
-    {"vm", S_IFDIR, .readdir = sys_show_vm},
-   //{"dev", .show = proc_show_dev},
+    {"user", S_IFDIR, .readdir = proc_sys_user_readdir},
+    {"vm", S_IFDIR, .readdir = proc_sys_vm_readdir},
+   //{.name = "dev", .show = proc_show_dev},
 });
 
 void proc_sys_init(struct proc_dir_entry *root_entry) {
@@ -968,6 +1343,7 @@ void proc_sys_init(struct proc_dir_entry *root_entry) {
     fs_dir = proc_children_find(&proc_sys_children, "fs");
     if (fs_dir != NULL) {
         proc_set_entries_parent(proc_sys_fs_entries, PROC_SYS_FS_LEN, fs_dir);
+        proc_sys_fs_entry.parent = fs_dir;
         proc_sys_fs_mqueue_entry.parent =
                 proc_find_entry(proc_sys_fs_entries, PROC_SYS_FS_LEN, "mqueue");
     }
@@ -977,8 +1353,13 @@ void proc_sys_init(struct proc_dir_entry *root_entry) {
         proc_set_entries_parent(proc_sys_kernel, PROC_SYS_KERNEL_LEN, kernel_dir);
         proc_set_entries_parent(proc_sys_kernel_random, PROC_SYS_KERNEL_RANDOM_LEN,
                 proc_find_entry(proc_sys_kernel, PROC_SYS_KERNEL_LEN, "random"));
+        proc_sys_kernel_entry.parent = kernel_dir;
+        proc_sys_kernel_pty_entry.parent = proc_find_entry(proc_sys_kernel, PROC_SYS_KERNEL_LEN, "pty");
+        proc_sys_kernel_seccomp_entry.parent =
+                proc_find_entry(proc_sys_kernel, PROC_SYS_KERNEL_LEN, "seccomp");
     }
 
+    proc_sys_user_entry.parent = proc_children_find(&proc_sys_children, "user");
     vm_dir = proc_children_find(&proc_sys_children, "vm");
     if (vm_dir != NULL)
         proc_sys_vm_entry.parent = vm_dir;
@@ -989,5 +1370,6 @@ void proc_sys_init(struct proc_dir_entry *root_entry) {
         proc_net.parent = net_dir;
         proc_sys_net_core_entry.parent = proc_find_entry(proc_sys_net, PROC_SYS_NET_LEN, "core");
         proc_sys_net_ipv4_entry.parent = proc_find_entry(proc_sys_net, PROC_SYS_NET_LEN, "ipv4");
+        proc_sys_net_ipv6_entry.parent = proc_find_entry(proc_sys_net, PROC_SYS_NET_LEN, "ipv6");
     }
 }

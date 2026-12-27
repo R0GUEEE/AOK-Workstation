@@ -31,6 +31,7 @@
 #include "util/wait_spin.h"
 #include "kernel/user_ns.h"
 #include "kernel/calls.h"
+#include "kernel/sysctl.h"
 #include "kernel/checkpoint.h"
 #include "kernel/native.h"
 #include "kernel/notify.h"
@@ -514,7 +515,6 @@ _Static_assert(sizeof(struct taskstats_) == 328, "taskstats v8 must be 328 bytes
 
 #define NET_NS_MAX_VIFS 64
 
-#define DEFAULT_TCP_CONGESTION "cubic"
 
 // Linux's socket-buffer conventions, as the guest observes them.
 // SOCK_MIN_RCVBUF/SOCK_MIN_SNDBUF are the floors sock_setsockopt applies
@@ -826,6 +826,40 @@ void unix_seqpacket_discard_queue(struct fd *sock);
 void unix_dgram_discard_queue(struct fd *sock);
 int sock_host_backlog(int domain, int backlog);
 void sock_init_emulation_defaults(struct fd *fd);
+// msg.c: a guest's control messages. The parse is false for one that is not whole.
+struct guest_cmsghdr_marshaled {
+    size_t len;
+    int_t level;
+    int_t type;
+};
+size_t guest_cmsg_hdr_size(enum guest_abi abi);
+bool guest_cmsg_parse(enum guest_abi abi, const uint8_t *buffer, size_t capacity,
+        size_t *offset, struct guest_cmsghdr_marshaled *cmsg, const uint8_t **data,
+        size_t *data_len);
+// fs/sock/udp.c: how one send on a datagram socket goes, from its control
+// messages: the host's, UDP_SEGMENT's size (-1: none given), an IPv4 time to
+// live (0: none given).
+struct inet_send_ctl {
+    _Alignas(struct cmsghdr) char control[160];
+    size_t len;
+    int segment;
+    int ttl;
+};
+int inet_send_ctl_parse(struct fd *sock, enum guest_abi abi, const uint8_t *control, size_t size,
+        const struct sockaddr_max_ *name, struct inet_send_ctl *ctl);
+// Whether a send is more than one datagram handed over as it is; then
+// inet_dgram_send does it, and its result is the call's.
+bool inet_dgram_send_wanted(struct fd *sock, int_t flags, const struct inet_send_ctl *ctl);
+int_t inet_dgram_send(struct fd *sock, const struct iovec *iov, size_t iov_count,
+        const struct sockaddr_max_ *name, uint_t name_len, int_t flags, const struct inet_send_ctl *ctl);
+bool sock_is_udp(const struct fd *sock);
+// sendmsg(2) on a UDP socket's host one, with what Linux does and it does not.
+ssize_t udp_host_sendmsg(struct fd *sock, const struct msghdr *msg, int flags);
+void udp_host_buffers_init(struct fd *sock);
+// The host's SO_SNDBUF for a guest's: never less than the largest datagram.
+int udp_host_sndbuf(int asked);
+void udp_uncork(struct fd *sock);
+void udp_cork_free(struct fd *sock);
 // fs/sock/opttab.c: the options kept in a table. The first two answer whether
 // `option` is one of the table's; then *res is the call's result.
 #define SOCKOPT_KEPT_MAX 64
@@ -846,9 +880,12 @@ enum sock_wants {
     SOCK_WANTS_STAMPNS = 1 << 8,
     SOCK_WANTS_STAMP_NEW = 1 << 9,
     SOCK_WANTS_STAMPNS_NEW = 1 << 10,
+    // Of a send, not a receive: UDP_SEGMENT and UDP_CORK.
+    SOCK_WANTS_SEGMENT = 1 << 11,
+    SOCK_WANTS_CORK = 1 << 12,
     SOCK_WANTS_ANY_STAMP = SOCK_WANTS_STAMP | SOCK_WANTS_STAMPNS | SOCK_WANTS_STAMP_NEW | SOCK_WANTS_STAMPNS_NEW,
     // (Packet information is the host's to add.)
-    SOCK_WANTS_EXTRA = ~(SOCK_WANTS_PKTINFO4 | SOCK_WANTS_PKTINFO6),
+    SOCK_WANTS_EXTRA = ~(SOCK_WANTS_PKTINFO4 | SOCK_WANTS_PKTINFO6 | SOCK_WANTS_SEGMENT | SOCK_WANTS_CORK),
 };
 bool sockopt_table_set(struct fd *sock, dword_t level, dword_t option,
         const char *value, dword_t value_len, int *res);

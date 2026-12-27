@@ -20,7 +20,12 @@
 #define PRCTL_GET_SECUREBITS_ 27
 #define PRCTL_SCHED_CORE_ 62
 #define PRCTL_SET_SECUREBITS_ 28
+#define PRCTL_GET_TIMING_ 13
+#define PRCTL_SET_TIMING_ 14
 #define PRCTL_SET_TIMERSLACK_ 29
+#define PRCTL_GET_TID_ADDRESS_ 40
+#define PRCTL_SET_THP_DISABLE_ 41
+#define PRCTL_GET_THP_DISABLE_ 42
 #define PRCTL_GET_TIMERSLACK_ 30
 #define PRCTL_SET_MM_ 35
 #define PRCTL_SET_CHILD_SUBREAPER_ 36
@@ -106,6 +111,13 @@ void riscv64_v_ctrl_exec(struct task *task) {
     dword_t c = task->riscv64_v_ctrl, next = (c >> 2) & 3, inherit = c & RV_V_CTRL_INHERIT;
     dword_t cur = next == 0 ? RV_V_CTRL_ON : next;
     task->riscv64_v_ctrl = cur | (inherit ? next << 2 : 0) | inherit;
+}
+
+uint64_t task_timer_slack(const struct task *task) {
+    return task->timer_slack != 0 ? task->timer_slack : PRCTL_DEFAULT_TIMERSLACK_NS_;
+}
+void task_set_timer_slack(struct task *task, uint64_t slack) {
+    task->timer_slack = slack != 0 ? slack : task->default_timer_slack;
 }
 
 int_t sys_prctl_guest(dword_t option, qword_t arg2, qword_t arg3, qword_t arg4, qword_t arg5) {
@@ -237,9 +249,35 @@ int_t sys_prctl_guest(dword_t option, qword_t arg2, qword_t arg3, qword_t arg4, 
             // threads, whatever is asked (6.18 on such a machine).
             return _ENODEV;
         case PRCTL_SET_TIMERSLACK_:
+            // (Linux reads it as a signed long, and anything not above 0 is the
+            // default.)
+            task_set_timer_slack(current, (sqword_t) arg2 > 0 ? arg2 : 0);
             return 0;
-        case PRCTL_GET_TIMERSLACK_:
-            return PRCTL_DEFAULT_TIMERSLACK_NS_;
+        case PRCTL_GET_TIMERSLACK_: {
+            uint64_t slack = task_timer_slack(current);
+            return slack > INT32_MAX ? INT32_MAX : (int_t) slack;
+        }
+        // How CPU time is measured: only the one way.
+        case PRCTL_GET_TIMING_:
+            return 0;
+        case PRCTL_SET_TIMING_:
+            return arg2 == 0 ? 0 : _EINVAL;
+        case PRCTL_SET_THP_DISABLE_:
+            if (arg3 != 0 || arg4 != 0 || arg5 != 0)
+                return _EINVAL;
+            atomic_store(&current->group->thp_disabled, arg2 != 0);
+            return 0;
+        case PRCTL_GET_THP_DISABLE_:
+            if (arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0)
+                return _EINVAL;
+            return atomic_load(&current->group->thp_disabled);
+        case PRCTL_GET_TID_ADDRESS_: {
+            guest_addr_t address = current->clear_tid;
+            dword_t address32 = (dword_t) address;
+            if (task_is_64bit(current) ? user_put((guest_addr_t) arg2, address) : user_put((guest_addr_t) arg2, address32))
+                return _EFAULT;
+            return 0;
+        }
         case PRCTL_SET_MM_: {
             // kernel/sys.c's prctl_set_mm(), for the four fields AOK keeps
             // (the ranges /proc/<pid>/cmdline and environ read). Its argument

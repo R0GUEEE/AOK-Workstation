@@ -38,6 +38,7 @@ fs_src = files(
     'sock/rtnetlink.c',
     'sock/opttab.c',
     'sock/sockopt.c',
+    'sock/udp.c',
     'sock/unix.c',
     'sock/wait.c',
     'net_vif.c',

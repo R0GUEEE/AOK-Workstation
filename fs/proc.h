@@ -168,6 +168,7 @@ void proc_mountinfo_notify_changed(void);
 // one case, a lazily unmounted bind: see generic_getpath_shown.
 ssize_t proc_readlink_shown(const char *path, char *buf, size_t bufsize);
 int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf);
+int proc_show_mountstats(struct proc_entry *entry, struct proc_data *buf);
 
 mode_t_ proc_entry_mode(struct proc_entry *entry);
 void proc_entry_getname(struct proc_entry *entry, char *buf);

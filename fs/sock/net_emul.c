@@ -931,6 +931,7 @@ struct fd *sock_fd_adopt(int sock_fd, int domain, int type, int protocol) {
         unix_seqpacket_host_init(fd);
         unix_host_buffers_init(fd);
     }
+    udp_host_buffers_init(fd);
     sock_debug_event("fd-create", fd, 0, 0);
     return fd;
 }

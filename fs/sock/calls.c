@@ -16,6 +16,32 @@ static fd_t sock_fd_create(int sock_fd, int domain, int type, int protocol) {
     return f_install(fd, type & ~SOCKET_TYPE_MASK);
 }
 
+// What /proc/sys/net has been set to that a new socket starts with
+// (kernel/sysctl.h), where it is not what the host's socket starts with.
+static void sock_apply_sysctls(int sock, int domain, int type, int protocol) {
+    if (domain == AF_INET6_ && sysctl_get(&sysctl_bindv6only)) {
+        int on = 1;
+        (void) setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+    }
+    if ((domain != AF_INET_ && domain != AF_INET6_) || (type & SOCKET_TYPE_MASK) != SOCK_STREAM_ ||
+            (protocol != 0 && protocol != IPPROTO_TCP))
+        return;
+#if defined(TCP_KEEPALIVE)
+    const int idle = TCP_KEEPALIVE;
+#else
+    const int idle = TCP_KEEPIDLE;
+#endif
+    int time = (int) sysctl_get(&sysctl_tcp_keepalive_time);
+    int intvl = (int) sysctl_get(&sysctl_tcp_keepalive_intvl);
+    int probes = (int) sysctl_get(&sysctl_tcp_keepalive_probes);
+    if (time != 7200)
+        (void) setsockopt(sock, IPPROTO_TCP, idle, &time, sizeof(time));
+    if (intvl != 75)
+        (void) setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    if (probes != 9)
+        (void) setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+}
+
 // Test hook: pretend the host denied AF_UNIX SOCK_SEQPACKET the way the iOS
 // app sandbox does (EPERM), so that refusal's path through the STREAM
 // fallback can be exercised on the CLI. (macOS itself refuses the type with
@@ -181,6 +207,9 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
         ((domain == AF_INET_ && protocol == IPPROTO_ICMP) || (domain == AF_INET6_ && protocol == IPPROTO_ICMPV6));
     if (net_icmp && plain_type == SOCK_DGRAM_)
         return _EACCES;
+    if (plain_type == SOCK_DGRAM_ && !sysctl_ping_allowed() &&
+            ((domain == AF_INET_ && protocol == IPPROTO_ICMP) || (domain == AF_INET6_ && protocol == IPPROTO_ICMPV6)))
+        return _EACCES;
     if (net_icmp && plain_type == SOCK_RAW_) {
         int pair[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) < 0)
@@ -248,6 +277,7 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
         fd->socket.net_emul = true;
         return f_install(fd, type & ~SOCKET_TYPE_MASK);
     }
+    sock_apply_sysctls(sock, (int) domain, (int) type, (int) protocol);
     return sock_fd_create(sock, domain, type, protocol);
 }
 
@@ -2492,6 +2522,14 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
         return err;
     }
 
+    if (inet_dgram_send_wanted(sock, (int_t) flags, NULL)) {
+        struct iovec iov = {.iov_base = buffer, .iov_len = len};
+        err = inet_dgram_send(sock, &iov, 1, sockaddr_addr != 0 ? &sockaddr : NULL, sockaddr_len,
+                (int_t) flags, NULL);
+        free(buffer);
+        return err;
+    }
+
     // AF_LOCAL datagrams carry the sender's guest creds in-band; see
     // struct unix_dgram_cred_hdr.
     bool unix_dgram = sock_is_unix_dgram(sock);
@@ -2519,6 +2557,7 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
     // is nonblocking so a fatal signal can reach this task, the loop is ours.
     // Only streams: a datagram send is all-or-nothing.
     bool send_all = socket_call_is_blocking(sock, real_flags) && socket_is_stream(sock);
+    bool udp = sock_is_udp(sock);
     size_t sent = 0;
     struct socket_io_wait wait = {};
     bool peer_gone_dropped = false;
@@ -2532,6 +2571,14 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
                 struct iovec whole = {.iov_base = buffer, .iov_len = len};
                 struct msghdr one = {.msg_iov = &whole, .msg_iovlen = 1};
                 res = unix_seqpacket_sendmsg(sock, &one, real_flags, 0, NULL);
+            } else if (udp) {
+                struct iovec whole = {.iov_base = buffer, .iov_len = len};
+                struct msghdr one = {
+                    .msg_name = sockaddr_addr != 0 ? (void *) &sockaddr : NULL,
+                    .msg_namelen = sockaddr_addr != 0 ? sockaddr_len : 0,
+                    .msg_iov = &whole, .msg_iovlen = 1,
+                };
+                res = udp_host_sendmsg(sock, &one, real_flags);
             } else if (sockaddr_addr == 0) {
                 res = send(sock->real_fd, buffer + sent, len - sent, real_flags);
             } else {

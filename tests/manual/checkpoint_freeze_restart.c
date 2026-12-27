@@ -42,6 +42,7 @@
 #include <sys/file.h>
 #include <sys/ipc.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -227,6 +228,8 @@ static void act_write_byte(void *arg) { write_all(*(int *) arg, "x", 1); }
 // early has exited by the deadline, its helper now belongs to init, and
 // getppid() would signal the probe itself.
 static void act_signal_case(void *arg) { kill(*(pid_t *) arg, SIGUSR1); }
+struct fifo_end { const char *path; int flags; };
+static void act_open(void *arg) { open(((struct fifo_end *) arg)->path, ((struct fifo_end *) arg)->flags); }
 static void act_sem_post(void *arg) {
     struct sembuf_ op = {0, 1, 0};
     syscall(SYS_semop, *(int *) arg, &op, 1);
@@ -390,10 +393,19 @@ static void run_case(int which) {
         lock_holder(path, 1); int fd = open(path, O_RDWR);
         BY_DEADLINE("flock", 0, 0, syscall(SYS_flock, fd, LOCK_EX));
         unlink(path); break; }
+    // An open of a FIFO, until the other end is there. The host's open(2) held these,
+    // which nothing but the signal ends: with that lost the save was refused.
+    case 31: case 32: { char path[64]; snprintf(path, sizeof(path), "/tmp/freeze-fifo.%d", (int) getpid());
+        struct fifo_end other = {path, which == 31 ? O_WRONLY : O_RDONLY};
+        int mine = which == 31 ? O_RDONLY : O_WRONLY;
+        mkfifo(path, 0600); helper_at_deadline(act_open, &other);
+        BY_DEADLINE(which == 31 ? "open-fifo-read" : "open-fifo-write", 0, 0,
+              syscall(SYS_openat, AT_FDCWD, path, mine, 0) >= 0 ? 0 : -1);
+        unlink(path); break; }
     }
     _exit(0);
 }
-#define NCASES 31
+#define NCASES 33
 
 // Cases 12, 14, 16 and 24 are syscalls x86_64 has and arm64 does not.
 static int case_available(int which) {

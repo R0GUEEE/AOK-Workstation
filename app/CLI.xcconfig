@@ -4,3 +4,8 @@ HEADER_SEARCH_PATHS = $(SRCROOT)
 PRODUCT_NAME = $(TARGET_NAME)
 SDKROOT = macosx
 SUPPORTED_PLATFORMS = macosx
+// What meson links `ish` with (the top-level meson.build), less libish and
+// libish_emu, which the target names. libfakefs has no target for the Mac, so it
+// is the one meson built beside them.
+OTHER_LDFLAGS = $(BUILT_PRODUCTS_DIR)/meson/libfakefs.a -lc++ -liconv -lsqlite3 -framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit -framework IOSurface -framework Metal -framework QuartzCore -framework Security
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) ISH_SOURCE_ROOT="\"$(SRCROOT)\""

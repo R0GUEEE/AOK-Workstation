@@ -1,3 +1,5 @@
+#include <ctype.h>
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -2084,7 +2086,9 @@ static bool proc_pid_task_dir_readdir(struct proc_entry *entry, unsigned long *i
     while (*index < proc_pid_children.count) {
         struct proc_dir_entry *candidate = &proc_pid_children.entries[*index];
         (*index)++;
-        if (strcmp(candidate->name, "task") == 0)
+        // (The other two are the whole process's, and Linux has them only there.)
+        if (strcmp(candidate->name, "task") == 0 || strcmp(candidate->name, "mountstats") == 0 ||
+                strcmp(candidate->name, "timerslack_ns") == 0)
             continue;
         *next_entry = (struct proc_entry) {candidate, .pid = entry->pid};
         return true;
@@ -2654,6 +2658,8 @@ static int proc_pid_root_readlink(struct proc_entry *entry, char *buf) {
 // public, with stat's addresses blanked for anyone else (proc_pid_stat_show).
 // Before this, any user could read root's memory map and list and open the
 // files of every process on the system.
+#include "fs/proc/pid_extra.inc"
+
 struct proc_children proc_pid_children = PROC_CHILDREN({
     // 0400 like Linux, not the 0444 default.
     {"auxv", S_IFREG | 0400, .show = proc_pid_auxv_show, .ptrace_read = true},
@@ -2672,6 +2678,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     // 0400 like Linux, not the 0444 default.
     {"gid_map", S_IFREG | 0644, .show = proc_pid_gid_map_show, .update = proc_pid_gid_map_update},
     {"io", S_IFREG | 0400, .show = proc_pid_io_show, .ptrace_read = true},
+    {"limits", .show = proc_pid_limits_show},
     {"maps", .show = proc_pid_maps_show, .ptrace_read = true},
     // 0600 like Linux, not the 0444 default: the mode is the first gate, and
     // the credential check in the handlers is the second.
@@ -2679,6 +2686,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
         .ptrace_read = true},
     {"mountinfo", .show = proc_show_mountinfo},
     {"mounts", .show = proc_show_mounts},
+    {"mountstats", S_IFREG | 0400, .show = proc_show_mountstats},
     {"net", S_IFDIR, .children = &proc_net_children, .readdir = proc_net_readdir},
     // 0511 like Linux: anyone may pass through, only the owner may list.
     {"ns", S_IFDIR | 0511, .readdir = proc_pid_ns_readdir},
@@ -2686,18 +2694,25 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     // score, and the update handler below has always worked -- only the
     // advertised mode said read-only, so anything that checked before writing
     // gave up without trying.
+    {"oom_adj", S_IFREG | 0644, .show = proc_pid_oom_adj_show, .update = proc_pid_oom_adj_update},
+    {"oom_score", .show = proc_pid_oom_score_show},
     {"oom_score_adj", S_IFREG | 0644, .show = proc_pid_oom_score_adj_show, .update = proc_pid_oom_score_adj_update},
+    {"personality", S_IFREG | 0400, .show = proc_pid_personality_show, .ptrace_read = true},
     {"root", S_IFLNK, .readlink = proc_pid_root_readlink, .ptrace_read = true},
     {"sched", .show = proc_pid_sched_show},
+    {"schedstat", .show = proc_pid_schedstat_show},
     {"setgroups", S_IFREG | 0644, .show = proc_pid_setgroups_show, .update = proc_pid_setgroups_update},
     {"smaps", .show = proc_pid_smaps_show, .ptrace_read = true},
     {"smaps_rollup", .show = proc_pid_smaps_rollup_show, .ptrace_read = true},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"status", .show = proc_pid_status_show},
+    {"syscall", S_IFREG | 0400, .show = proc_pid_syscall_show, .ptrace_read = true},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir},
     {"timens_offsets", S_IFREG | 0644, .show = proc_pid_timens_offsets_show, .update = proc_pid_timens_offsets_update},
+    {"timerslack_ns", S_IFREG | 0666, .show = proc_pid_timerslack_show, .update = proc_pid_timerslack_update},
     {"uid_map", S_IFREG | 0644, .show = proc_pid_uid_map_show, .update = proc_pid_uid_map_update},
+    {"wchan", .show = proc_pid_wchan_show},
 });
 
 struct proc_dir_entry proc_pid = {NULL, S_IFDIR,

@@ -353,6 +353,9 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
         .undumpable = atomic_load(&task->group->undumpable) ? 1 : 0,
         .exec_in_user_ns = atomic_load(&task->group->exec_in_user_ns) ? 1 : 0,
         .coredump_filter_diff = atomic_load(&task->group->coredump_filter_diff),
+        .thp_disabled = atomic_load(&task->group->thp_disabled) ? 1 : 0,
+        .timer_slack = task->timer_slack,
+        .default_timer_slack = task->default_timer_slack,
         .personality = task->group->personality,
         .ngroups = task->ngroups,
         .tgid = sh->tgid,
@@ -1291,6 +1294,19 @@ static int ckpt_save_locked(const char *host_path, unsigned flags) {
             h.keys_size = size;
         }
         free(keys);
+    }
+    if (err == 0 && w.err == 0) {
+        char *settings = NULL;
+        size_t size = 0;
+        int serr = sysctl_ckpt_save(&settings, &size);
+        if (serr < 0) {
+            ckpt_refuse("could not write the /proc/sys settings (%d)", -serr);
+            err = serr;
+        } else {
+            wr(&w, settings, size);
+            h.sysctl_size = size;
+        }
+        free(settings);
     }
     if (err == 0 && w.err == 0) {
         int terr = ckpt_tmpfs_save(&w, snap.tasks[0], &h.n_tmpfs);

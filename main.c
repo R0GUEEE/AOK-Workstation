@@ -772,7 +772,7 @@ static void test_guest_cmd_run(const char *test_cmd) {
     // transactions are in flight, confirm the drain reaches zero, then lift
     // it and confirm the guest still finishes. A deadlock or a lost wakeup
     // shows up as this never completing. See fs/fake-db.h.
-    pthread_t quiesce_thread;
+    pthread_t quiesce_thread = {0};
     bool quiesce_test = getenv("ISH_TEST_QUIESCE") != NULL;
     if (quiesce_test)
         pthread_create(&quiesce_thread, NULL, quiesce_test_thread, NULL);

@@ -1,7 +1,7 @@
 #include "fs/sock/sock_internal.h"
 
 void sock_init_emulation_defaults(struct fd *fd) {
-    strcpy(fd->socket.tcp_congestion, DEFAULT_TCP_CONGESTION);
+    strcpy(fd->socket.tcp_congestion, sysctl_tcp_congestion());
     fd->socket.ipv6_recverr_fd = -1;
     // Linux's net.core.rmem_default/wmem_default default.
     // SO_INCOMING_CPU is -1 until a packet arrives, which for AOK is always.
@@ -217,6 +217,8 @@ static int setsockopt_buffer_size(struct fd *sock, dword_t option, char *value, 
             unix_host_buffers(sock, doubled);
     } else {
         int host_val = (int) (v == 0 ? floor / 2 : v);
+        if (!rcv && sock_is_udp(sock))
+            host_val = udp_host_sndbuf(host_val);
         (void) setsockopt(sock->real_fd, SOL_SOCKET,
                           rcv ? SO_RCVBUF : SO_SNDBUF, &host_val, sizeof(host_val));
     }
@@ -370,8 +372,12 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         size_t congestion_len = strnlen(value, value_len);
         if (congestion_len == 0 || congestion_len >= sizeof(sock->socket.tcp_congestion))
             return _EINVAL;
-        memcpy(sock->socket.tcp_congestion, value, congestion_len);
-        sock->socket.tcp_congestion[congestion_len] = '\0';
+        char name[sizeof(sock->socket.tcp_congestion)];
+        memcpy(name, value, congestion_len);
+        name[congestion_len] = '\0';
+        if (!tcp_congestion_known(name))
+            return _ENOENT;
+        strcpy(sock->socket.tcp_congestion, name);
         return 0;
     }
     if (level == IPPROTO_TCP && option == TCP_DEFER_ACCEPT_) {

@@ -5,6 +5,7 @@
 #include "fs/fd.h"
 #include "fs/tty.h"
 #include "kernel/calls.h"
+#include "kernel/sysctl.h"
 #include "kernel/mm.h"
 #include "kernel/ptrace.h"
 #include "kernel/rseq.h"
@@ -762,6 +763,9 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
                     CLONE_NEWCGROUP_)) || new_time) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
+    int refused = sysctl_ns_check(flags, new_time);
+    if (refused < 0)
+        return refused;
     // A user namespace is a credential of the whole process and of nobody
     // else's view of the filesystem (copy_process).
     if ((flags & CLONE_NEWUSER_) && (flags & (CLONE_FS_ | CLONE_THREAD_)))
@@ -1342,6 +1346,9 @@ dword_t sys_unshare(dword_t flags) {
                     CLONE_NEWCGROUP_ | CLONE_NEWTIME_)) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
+    err = sysctl_ns_check(flags, (flags & CLONE_NEWTIME_) != 0);
+    if (err < 0)
+        return err;
 
     // Everything that can fail to allocate is allocated before anything
     // changes, so a failure leaves the caller as it was. The user namespace

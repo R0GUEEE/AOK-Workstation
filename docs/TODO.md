@@ -44,9 +44,9 @@ freeze (2026-09-25); their full text is in
 - **`/proc/<pid>/map_files` does not exist (2026-12-26).** Linux has a link there for each file mapping, named by its addresses; CRIU reads it. Two smaller differences from Linux in `maps`: a private mapping of `/dev/zero` has no name, and shared anonymous memory has inode number 0. Next step: none planned until something asks.
 - **What Landlock leaves out (2026-12-26).** Interface version 7, as Linux 6.18 has it, less the audit log: the flags about what to log are taken and there is no log. `xz` has been seen to use it; pacman has not been tried, and `fix-pacman.sh` in the root filesystem repository still turns its sandbox off, which builds up to 578 need. A rule keeps the inode data of an unmounted filesystem until the last program under it exits, where Linux drops the rule. A thread cannot restrict its whole process at once (version 8's flag). Next step: pacman in an Arch root, once there is one to try.
 - **`connect` with AF_UNSPEC on a connected TCP socket is EINVAL (2026-12-26).** Linux resets the connection and the socket can be used again; Darwin has no way to do that to a socket. Datagram sockets, and TCP ones with no connection, answer as Linux does (tests/manual/connect_unspec.c). No program is known to need it. Next step, if one does: a new host socket with the old one's options, put at the same descriptor.
-- **What the new calls do not do (2026-12-26).** Keyrings hold the types programs make (`keyring`, `user`, `logon`), not `asymmetric`, `encrypted` or `trusted`; a key that is not there is not asked of `/sbin/request-key`, so `request_key` with a callout says what Linux says where that program is not installed; and persistent keyrings, `KEYCTL_DH_COMPUTE`, public key operations and watches are EOPNOTSUPP. Another user namespace's keys are left out of a saved session. `chattr`'s flags are kept and enforced (immutable, append-only, no-dump, no-atime; tests/manual/file_flags_kept.c), but a new file does not take `d` or `A` from its directory, and `A` does not stop times being updated. `move_mount` has neither MOVE_MOUNT_BENEATH nor MOVE_MOUNT_SET_GROUP, and nothing can be mounted inside a clone that is nowhere yet. A shared futex wake also wakes a private waiter on the same word. i386's `statx` is still ENOSYS (an old dpkg problem on APFS, fs/stat.c), so an i386 program cannot get the unique mount id `statmount` wants.
+- **What the new calls do not do (2026-12-26).** Keyrings hold the types programs make (`keyring`, `user`, `logon`), not `asymmetric`, `encrypted` or `trusted`; a key that is not there is not asked of `/sbin/request-key`, so `request_key` with a callout says what Linux says where that program is not installed; and persistent keyrings, `KEYCTL_DH_COMPUTE`, public key operations and watches are EOPNOTSUPP. Another user namespace's keys are left out of a saved session. `chattr`'s flags are kept and enforced (immutable, append-only, no-dump, no-atime; tests/manual/file_flags_kept.c), a new file takes `d` and `A` from its directory, and on a tmpfs `A`, O_NOATIME and a mount's `noatime` and `strictatime` decide the time of the last read; on the root filesystem the host keeps that time, and Darwin has nothing that stops it. `move_mount` has neither MOVE_MOUNT_BENEATH nor MOVE_MOUNT_SET_GROUP, and nothing can be mounted inside a clone that is nowhere yet. A shared futex wake also wakes a private waiter on the same word. i386's `statx` is still ENOSYS (an old dpkg problem on APFS, fs/stat.c), so an i386 program cannot get the unique mount id `statmount` wants.
 - **SmallCLUE's `cp -a` leaves attributes and ACLs behind (2026-12-26).** On any filesystem: a file with an ACL or a `security.capability`, copied by `/usr/local/bin/cp -a` (which is ours wherever native-links.sh has run), has neither after. GNU's `/bin/cp -a` keeps both, on the same mount. `mv` between filesystems is likely the same, not tried. Next step: carry `listxattr`'s names across for `-a` and `--preserve=xattr`, as GNU does.
-- **What is left of the socket options (2026-12-26).** Every number at every level was asked of AOK and of Linux 6.18, on TCP, UDP, local and netlink sockets, and what was missing is in (fs/sock/opttab.c, tests/manual/sockopt_table.c). Refused when turned on, because taking them would promise something that does not happen: UDP_SEGMENT, UDP_CORK and UDP_ENCAP, IP_MINTTL and IPV6_MINHOPCOUNT, IP_CHECKSUM, IP options in a packet, TCP_SAVE_SYN, TCP_TX_DELAY, TCP_REPAIR, SO_ZEROCOPY, SO_TIMESTAMPING, SO_PEEK_OFF, IPv6's 2292 forms. Kept and said back, with nothing behind them: IP_FREEBIND (a bind to an address that is not ours still fails), IP_TRANSPARENT, SO_MAX_PACING_RATE, IPv4's TTL and TOS of an IPv6 socket. Not there: what came after 5.10 and nothing asks for (SO_RCVPRIORITY, SO_PASSRIGHTS, IP_LOCAL_PORT_RANGE). SO_PEERGROUPS gives the groups the process has now, Linux those it had when it connected. Next step, if a program wants one: UDP_SEGMENT, which QUIC servers use, by sending the pieces one at a time.
+- **What is left of the socket options (2026-12-26).** Every number at every level was asked of AOK and of Linux 6.18, on TCP, UDP, local and netlink sockets, and what was missing is in (fs/sock/opttab.c, tests/manual/sockopt_table.c). Refused when turned on, because taking them would promise something that does not happen: UDP_ENCAP, IP_MINTTL and IPV6_MINHOPCOUNT, IP_CHECKSUM, IP options in a packet, TCP_SAVE_SYN, TCP_TX_DELAY, TCP_REPAIR, SO_ZEROCOPY, SO_TIMESTAMPING, SO_PEEK_OFF, IPv6's 2292 forms. Kept and said back, with nothing behind them: IP_FREEBIND (a bind to an address that is not ours still fails), IP_TRANSPARENT, SO_MAX_PACING_RATE, IPv4's TTL and TOS of an IPv6 socket. Not there: what came after 5.10 and nothing asks for (SO_RCVPRIORITY, SO_PASSRIGHTS, IP_LOCAL_PORT_RANGE). SO_PEERGROUPS gives the groups the process has now, Linux those it had when it connected. UDP_SEGMENT, UDP_CORK, MSG_MORE and the control messages of a send are real since 2026-12-27 (fs/sock/udp.c, tests/manual/udp_send.c); the segments go one at a time, so they save the program's system calls and not the host's. UDP_GRO is taken and never joins datagrams, which Linux need not do either. Next step: none planned.
 - **What cgroup2 still lacks (2026-12-26).** `cgroup.freeze`, `cgroup.kill`, `cpu.max` with its burst, `memory.high`, `memory.max`, `memory.swap.max`, `pids.max` and `cgroup.max.*` are real now (kernel/cgroup.c, kernel/cgroup/cpu.inc, tests/manual/cgroup_freeze_kill.c, cgroup_cpu.c, cgroup_memory.c and cgroup_pids.c). Absent, because AOK could take the setting and not keep it: `cpu.weight` and `cpu.idle` (the host schedules the threads), `memory.low` and `memory.min`, the pressure files, every io file, threaded cgroups. A native program's own host threads are not counted or held by `cpu.max`. Not charged to `memory.max`: pages of files, files on a tmpfs, and what native programs allocate. `memory.peak` is the most that was seen, not the most there was. A timed futex wait, `sigtimedwait`, `semtimedop` or SO_RCVTIMEO wait starts its timeout again after a freeze. Rogue sent a patch against b97ce2fae with several of these (2026-12-25, `aok-kcl`, read and not run). `pids.max` was the part worth having, and is in, written here and measured against Linux 6.18. In what is left of it, /proc/pressure is always 0 and the io limits are stored and not enforced. Its overlayfs marks deletions the way container images do, not as Linux's overlayfs does, so ours stays.
 - **578 is released (2026-12-24): version 1.3.2, tag `builds/iSH-AOK_578` on d36c7ba66, and the build meant for the App Store's 1.3.2.** GitHub: the release workflow got a Mac runner and published it, pruning 572 and 573. App Store Connect: uploaded with fastlane pilot from a clean clone of the tag, attached to a new 1.3.2 version (manual release) with its What's New text; the maintainer submits it for review. Clean on the Mac gate, e2e, and the M4 iPad with each of the five roots booted.
 - **577 is released (2026-12-21): version 1.3.2, tag `builds/iSH-AOK_577` on e158a80e3. TestFlight: uploaded with fastlane pilot from a clean clone of the tag, VALID the same evening. GitHub: the release workflow never got a Mac runner, so the sideloading IPA was built on the Air with the workflow's steps and published with `gh release create`; 572's release kept (the maintainer's choice), so six numbered releases are up until the next prune.** Clean on the Mac gate (MBP5, all 15 passes, plus e2e on the Air) and on the A10X, each of the five roots booted. The A10X's Devuan6-riscv64 compiled the whole suite again (its compiler key had no cache entries: 1 h). Game kernel against 576, M2 medians: x87 PC=53 5.5x, PC=24 4.8x, extended 1.16x, i386 SSE 1.6x, amd64 SSE 1.3x. Left: ssbert's M2 numbers on 577 (#692).
@@ -1085,10 +1085,22 @@ thread-self,sysvipc/*}, /proc/sys/fs/inotify/*, procfs link counts, and
 status's Umask/SigIgn/SigCgt plus stat's starttime. What is left, measured
 against Linux 6.12:
 
-**`/proc/sys` is 29 keys against Linux's ~1355.** The audit called this out
-and it stays a deliberate non-implementation: the keys that exist are the ones
-something reads, and inventing the rest would mean 1300 files whose values are
-made up. Adding a key is cheap when a real consumer turns up.
+**`/proc/sys` has the keys programs and `sysctl.conf` files use, not Linux's
+~1355.** Since 2026-12-27 those are there and do what they say
+(`tests/manual/proc_sys_keys.c`); one is a table line in `fs/proc/sys.c`.
+Left out on purpose, because setting them would do nothing: `net.ipv6.conf.*`
+and the per-interface `net.ipv4.conf.*`, `kernel.yama`, `kernel.bpf*`,
+`kernel.perf_event_paranoid`. A program that finds none of these takes the
+kernel not to have the feature, which is right.
+
+**Not in `/proc/<pid>`:** `pagemap`, `clear_refs`, `timers`, `numa_maps`,
+`loginuid` and `sessionid` (no audit), `attr/` (no security module),
+`map_files`, `stack`.
+
+**`fcntl` has no signal-driven I/O and no leases.** Nothing sends SIGIO, so
+O_ASYNC is ignored, F_SETSIG and F_SETLEASE are EINVAL, and so
+are the F_SET_RW_HINT ones. `pipe2(O_DIRECT)`, a pipe of packets, is not there
+either. Samba asks for leases and does without.
 
 **A directory listed by a readdir callback reports nlink 2, not 2 + its
 subdirectories.** /proc itself and /proc/<pid> are built by callback rather
@@ -1152,7 +1164,8 @@ not offer it. What it does offer, measured:
 - `PIPE_BUF` is 512; capacity starts at 16K and grows to 64K on demand
 - `fstat(fd).st_size` on EITHER end reports the bytes currently buffered
 - `ioctl(FIONREAD)` works on the read end only; the write end answers 0
-- there is no `FIONSPACE`, and no `F_GETPIPE_SZ`/`F_SETPIPE_SZ`
+- there is no `FIONSPACE`, and no `F_GETPIPE_SZ`/`F_SETPIPE_SZ` (the guest's
+  answer 64 KiB, the most Darwin's pipe grows to)
 
 So the buffered count is available but the capacity is not, and free space is
 capacity minus buffered. A running estimate of capacity would be a lower
@@ -1736,40 +1749,6 @@ does not cover the desktop, plus a key command. Cmd+S matches shell mode and
 looks free there: DisplayRFBView forwards only Cmd+= + - 0 to the guest, and
 deliberately not Cmd+letter. Confirm it does not also reach the Wayland
 session before claiming it.
-
-### A task blocked OPENING a FIFO still cannot be frozen if its wake is lost
-
-**Established (2026-09-15).** The freezer's wakes (a `pthread_kill` and a
-cond notify) can be lost on a device. `ISH_CHECKPOINT_LOSE_WAKES=1` drops them
-on the CLI, so that failure can be reproduced on a Mac. Every cond-based wait
-in the kernel now checks for a freeze once a second (`wait_for` in
-util/sync.c). With the wakes dropped, a sweep of blocking shapes shows:
-- **Now freeze:** dash/busybox `wait` (rt_sigsuspend), bash `wait` and
-  `waitpid` (wait4), `flock`, a pipe read, and perl `pause`/`sigsuspend`.
-- **Still refuses:** `cat` opening a FIFO nobody has opened for writing:
-  "did not reach a syscall boundary (blocked in arm64 syscall 56)".
-
-A fakefs FIFO is a real host FIFO, and `realfs_open` calls the host `openat`
-without O_NONBLOCK. The task therefore sits in a HOST syscall that only the
-`pthread_kill` can interrupt. No wait slice helps, because the task is not in a
-cond wait.
-
-**Why it was not fixed with the rest.**
-- The writer half is simple: open O_WRONLY|O_NONBLOCK, and retry on ENXIO in
-  short slices that ask about signals and the freeze.
-- The reader half has no faithful emulation. A non-blocking O_RDONLY open
-  succeeds at once, and Darwin offers no way to ask whether a writer exists.
-  Inferring it from Darwin's spurious POLLHUP misses a writer that opens and
-  closes without writing. Linux wakes the blocked reader for that writer, so
-  the inference would change guest-visible behaviour.
-- Cancelling a blocked reader by briefly opening the write end is visible to
-  any other reader of the same FIFO, which would see a writer come and go.
-
-**Next step.** Do the writer half as above. For the reader, look for a Darwin
-query that reports the writer count, or accept the POLLHUP inference only
-where a lost write-and-close cannot happen. Until then this is a
-rarely-hit shape: a checkpoint has to land while a process sits in an unpaired
-FIFO open.
 
 ## Deferred on purpose
 
@@ -2420,26 +2399,6 @@ learns about.
 
 ## Build and test infrastructure
 
-### The `ish-cli` Xcode scheme does not compile
-
-**Established** (2026-11-17, found while building the CLI to check a tty
-change): `xcodebuild -scheme ish-cli` fails in target `ish-AOK` with
-`fs/dev.h:8:10: error: 'fs/fd.h' file not found`, from `main.c:13`. The target's
-header search paths hold only DerivedData and `.hmap` entries -- the repository
-root is not among them, so a quoted `#include "fs/fd.h"` written inside
-`fs/dev.h` resolves against `fs/` and finds nothing. Not a regression of any
-change in flight: `git show HEAD:main.c` compiled with that target's own
-response file fails identically.
-
-Nothing shipped depends on it -- the CLI everything actually uses is meson's
-`build/ish` (`ninja -C build ish`), which is what tier0, the guest regression
-suite and the local roots all run, and it builds clean. The scheme is a
-convenience that has quietly stopped working.
-
-**Next step:** add `$(SRCROOT)` to `HEADER_SEARCH_PATHS` for the `ish-AOK`
-target and see whether anything else in it has rotted meanwhile, or retire the
-scheme and say in the docs that the CLI is a meson build.
-
 ### Linux CI
 
 **Green again as of 2026-08-19**, both arms of the `[clang, gcc]` matrix.
@@ -2510,6 +2469,3 @@ From the 4-arch on-device run, 2026-08-19 (aarch64 booted 118/118 clean; i386
   when x86_64 ran **alone**, so it is the chroot plus the suite runner -- not
   contention and not architecture. Worth understanding before anyone reads them
   as product bugs.
-- `mount-root.sh` bind-mounts `/AOK/tools` but not `/AOK/tests`, so
-  `setup-regressions.sh` cannot find its sources inside a chroot without a
-  manual bind. Small gap worth closing if this becomes routine.

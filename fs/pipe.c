@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "kernel/calls.h"
+#include "kernel/sysctl.h"
 #include "fs/fd.h"
 #include "fs/pipe.h"
 #include "fs/real.h"
@@ -133,6 +135,34 @@ void pipe_ahead_destroy(struct pipe_ahead *ahead) {
     free(bytes);
 }
 
+int pipe_capacity(struct fd *fd) {
+    if (!S_ISFIFO(fd->type) || fd->flags & O_PATH_)
+        return _EBADF;
+#if defined(__APPLE__)
+    // A tmpfs's FIFO is AOK's own (fs/fifo.c) and holds what a pipe does. Any
+    // other is Darwin's, which makes a FIFO out of a pair of unix sockets.
+    struct stat stat;
+    if (fd->real_fd >= 0 && fstat(fd->real_fd, &stat) == 0 && stat.st_nlink > 0)
+        return 8192;
+#elif defined(F_GETPIPE_SZ)
+    if (fd->real_fd >= 0) {
+        int size = fcntl(fd->real_fd, F_GETPIPE_SZ);
+        if (size > 0)
+            return size;
+    }
+#endif
+    return PIPE_CAPACITY_MAX;
+}
+
+int pipe_set_capacity(struct fd *fd, unsigned size) {
+    int capacity = pipe_capacity(fd);
+    if (capacity < 0)
+        return capacity;
+    if (size > (1u << 31))
+        return _EINVAL;
+    return size > (unsigned) capacity ? _EPERM : capacity;
+}
+
 static struct fd *pipe_fd_new(int pipe_fd, qword_t shared_inode, bool write_end) {
     struct fd *fd = adhoc_fd_create(&realfs_fdops);
     if (fd == NULL)
@@ -217,7 +247,7 @@ int_t sys_pipe2(guest_addr_t pipe_addr, int_t flags) {
     int p[2];
     int err = pipe(p);
     if (err < 0)
-        return err;
+        return errno_map();
 
     int fp[2];
     qword_t shared_inode = adhoc_next_inode();

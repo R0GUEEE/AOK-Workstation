@@ -23,6 +23,14 @@ struct pipe_ahead {
     _Atomic(struct pipe_ahead_bytes *) bytes;
 };
 
+// F_GETPIPE_SZ and F_SETPIPE_SZ: how much a pipe or FIFO holds, or EBADF from
+// anything else. The host decides how much, so to ask for no more than that is
+// to be told what there is, and to ask for more is EPERM, as for a caller past
+// fs.pipe-max-size on Linux.
+struct fd;
+int pipe_capacity(struct fd *fd);
+int pipe_set_capacity(struct fd *fd, unsigned size);
+
 // read(2) on a host pipe that is set O_NONBLOCK: a count, or -1 with errno.
 ssize_t pipe_ahead_read(struct pipe_ahead *ahead, int real_fd, void *buf, size_t size);
 // The same, leaving the bytes to be read. *moved says whether any left the

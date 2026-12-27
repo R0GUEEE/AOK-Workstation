@@ -298,6 +298,7 @@ mount_flag_perms.c             run root
 sgid_inherit.c                 run root
 sockopt_conventions.c          run
 sockopt_table.c                run
+udp_send.c                     run
 tty_canon_queue.c              run
 timer_conventions.c            run
 timer_lateness.c               run
@@ -562,6 +563,7 @@ fakefs_type_race.c             run
 fakefs_casefold.c              run
 fakefs_inode_alias.c           run
 fifo_open_creat_deadlock.c     run
+fifo_open_wait.c               run
 proc_stat_monotonic.c          run
 proc_uptime_clock.c            run
 clock_boot_origin.c            run
@@ -574,6 +576,7 @@ proc_field_layout.c            run
 proc_cmdline_environ.c         run
 proc_read_snapshot.c           run
 proc_read_writeonly.c          run root
+proc_sys_keys.c                run root
 proc_pid_exit_race.c           run
 sock_conn_error.c              run
 sock_getfd_errno.c             run

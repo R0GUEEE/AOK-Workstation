@@ -697,8 +697,40 @@ static int open_flags_fake_from_real(int flags) {
     return fake_flags;
 }
 
+// A fakefs FIFO, by an open that waits for the other end: fakefs_open waits, where a
+// signal and a checkpoint's freeze are heard, and not the host's openat, which only a
+// pthread_kill ends (a save that lost it refused, naming the task). The host's FIFO is
+// opened at once, so what comes in while this end waits is not lost. Both ends are the
+// guest's own (fs/host_fifo.c), as they need not be on a realfs mount.
+static struct fd *realfs_open_fifo(struct mount *mount, const char *path, int flags) {
+    int real_flags = open_flags_real_from_fake(flags) | REALFS_O_NOFOLLOW, other = -1;
+    path = fix_path(path);
+    // A write end does not open with no read end there, so one is, for that long.
+    if ((flags & O_ACCMODE_) == O_WRONLY_) {
+        other = openat(mount->root_fd, path, O_RDWR | O_NONBLOCK | O_CLOEXEC | REALFS_O_NOFOLLOW);
+        if (other < 0)
+            return ERR_PTR(errno_map());
+    }
+    int fd_no = openat(mount->root_fd, path, real_flags | O_NONBLOCK);
+    int err = fd_no < 0 || fcntl(fd_no, F_SETFL, real_flags) < 0 ? errno_map() : 0;
+    if (other >= 0)
+        close(other);
+    struct fd *fd = err < 0 ? NULL : fd_create(&realfs_fdops);
+    if (fd == NULL) {
+        if (fd_no >= 0)
+            close(fd_no);
+        return ERR_PTR(err < 0 ? err : _ENOMEM);
+    }
+    fd->real_fd = fd_no;
+    fd->dir = NULL;
+    host_fifo_attach(fd, flags & O_ACCMODE_);
+    return fd;
+}
+
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
     int real_flags = open_flags_real_from_fake(flags);
+    if ((flags & O_FIFO_WAIT_) && (flags & O_ACCMODE_) != O_RDWR_ && current != NULL)
+        return realfs_open_fifo(mount, path, flags);
     // A FIFO here is a host FIFO, so opening one without O_NONBLOCK waits in
     // the host openat for the other end, and any SIGUSR1 ends that wait with
     // EINTR -- including the address-space barrier's poke, which reaches a

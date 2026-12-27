@@ -284,10 +284,20 @@ static void tmpfs_xattr_place(struct tmp_inode *inode, struct tmp_xattr *x) {
 
 DEFINE_REFCOUNT_STATIC(tmp_inode)
 
+// chattr's flags. Under the inode's lock.
+static dword_t tmpfs_flags(struct tmp_inode *inode) {
+    struct tmp_xattr *x = *tmpfs_xattr_find(inode, XATTR_NAME_FILE_FLAGS_);
+    dword_t flags = 0;
+    if (x != NULL && strcmp(x->name, XATTR_NAME_FILE_FLAGS_) == 0 && x->size == sizeof(flags))
+        memcpy(&flags, x->value, sizeof(flags));
+    return flags;
+}
+
 // A new inode for a file made in `parent`, with what it takes from there: in a
 // set-group-ID directory the directory's group, which a directory passes on
-// with the bit; and from a default ACL its mode, instead of the umask, and
-// ACLs. (fakefs_inherit_group and fakefs_acl_inherit are the same rules.)
+// with the bit; from a default ACL its mode, instead of the umask, and ACLs;
+// and chattr's no-dump and no-atime. (fakefs_inherit_group and
+// fakefs_acl_inherit are the same rules.)
 static struct tmp_inode *tmp_inode_new_in(struct tmp_inode *parent, mode_t_ mode) {
     lock(&parent->lock, 0);
     mode_t_ parent_mode = parent->stat.mode;
@@ -301,7 +311,15 @@ static struct tmp_inode *tmp_inode_new_in(struct tmp_inode *parent, mode_t_ mode
             dflt = tmp_xattr_new(XATTR_NAME_ACL_DEFAULT_, x->value, x->size);
         failed = acl == NULL || (S_ISDIR(mode) && dflt == NULL);
     }
+    dword_t flags = 0;
+    if (file_flags_in_use() && (S_ISREG(mode) || S_ISDIR(mode)))
+        flags = file_flags_inherited(tmpfs_flags(parent));
     unlock(&parent->lock);
+    struct tmp_xattr *flagged = NULL;
+    if (flags != 0) {
+        flagged = tmp_xattr_new(XATTR_NAME_FILE_FLAGS_, &flags, sizeof(flags));
+        failed = failed || flagged == NULL;
+    }
 
     bool keep = false;
     if (acl != NULL) {
@@ -328,6 +346,14 @@ static struct tmp_inode *tmp_inode_new_in(struct tmp_inode *parent, mode_t_ mode
             tmpfs_xattr_place(inode, dflt);
             dflt = NULL;
         }
+        if (flagged != NULL) {
+            tmpfs_xattr_place(inode, flagged);
+            flagged = NULL;
+        }
+    }
+    if (flagged != NULL) {
+        free(flagged->name);
+        free(flagged);
     }
     if (acl != NULL) {
         free(acl->name);
@@ -377,11 +403,15 @@ static void tmpfs_update_ctime(struct tmp_inode *inode) {
 // touched atime at all, so a reader could not tell a file that had just been
 // read from one nobody had opened since boot -- which is the one thing atime
 // is for, and what mutt, procmail and every "has this been read" check use.
-// Caller holds inode->lock.
+// Not at all if the open, the mount or the file says so (O_NOATIME, noatime,
+// chattr +A), and every time on a strictatime mount. Caller holds inode->lock.
 #define TMPFS_RELATIME_DAY 86400
-static void tmpfs_update_atime_relatime(struct tmp_inode *inode) {
+static void tmpfs_update_atime(struct tmp_inode *inode, struct fd *fd) {
+    if ((fd->flags & O_NOATIME_) || (fd->mount_flags & MS_NOATIME_) ||
+            (file_flags_in_use() && (tmpfs_flags(inode) & FILE_NOATIME_)))
+        return;
     struct timespec now = timespec_now(CLOCK_REALTIME);
-    if (inode->stat.atime > inode->stat.mtime &&
+    if (!(fd->mount_flags & MS_STRICTATIME_) && inode->stat.atime > inode->stat.mtime &&
             inode->stat.atime > inode->stat.ctime &&
             (int64_t) now.tv_sec < inode->stat.atime + TMPFS_RELATIME_DAY)
         return;
@@ -1829,7 +1859,7 @@ static ssize_t tmpfs_read(struct fd *fd, void *buf, size_t bufsize) {
     if (!S_ISREG(inode->stat.mode))
         goto out;
 
-    tmpfs_update_atime_relatime(inode);
+    tmpfs_update_atime(inode, fd);
 
     // Snapshot fd->offset once (see tmpfs_write): a concurrent lseek/pwrite on
     // a shared fd could otherwise move it between the clamp and the memcpy,
