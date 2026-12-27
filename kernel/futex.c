@@ -123,7 +123,10 @@ struct futex_wait {
     // leaves pi_queue) once FUTEX_UNLOCK_PI has made it the owner.
     dword_t tid;
     bool pi_owned;
-    struct futex_key key; // futex_waitv only
+    // FUTEX_WAIT_REQUEUE_PI only: waiting to be moved to the lock whose key is
+    // `key`, and set (under futex_lock) once it has been.
+    bool requeue_pi, requeued;
+    struct futex_key key; // futex_waitv and FUTEX_WAIT_REQUEUE_PI
 };
 
 // 0 = off, 1 = put the waiter on the heap, 2 = DECOY: do the same allocation
@@ -752,6 +755,22 @@ static bool futex_wait_is_live(struct futex_wait *wait, const char *where) {
     return false;
 }
 
+// How many FUTEX_WAIT_REQUEUE_PI waits are queued, under futex_lock.
+static unsigned futex_requeue_pi_waiting;
+
+// Whether any of futex's waiters is one of those, which only FUTEX_CMP_REQUEUE_PI
+// may wake: every other wake is EINVAL. Call with futex_lock held.
+static bool futex_waits_for_pi(struct futex *futex) {
+    struct futex_wait *wait;
+    if (futex_requeue_pi_waiting != 0) {
+        list_for_each_entry(&futex->queue, wait, queue) {
+            if (wait->magic == FUTEX_WAIT_MAGIC && wait->requeue_pi)
+                return true;
+        }
+    }
+    return false;
+}
+
 // Move up to `max` of futex's waiters, from the front of its queue, onto
 // target's; returns how many. Call with futex_lock held.
 //
@@ -811,6 +830,12 @@ static int futex_wakelike(int op, guest_addr_t uaddr, dword_t wake_max, dword_t 
     if (requeue && (futex2 = futex_get_unlocked(&key2)) == NULL) {
         futex_put(futex);
         return _ENOMEM;
+    }
+    if (futex_waits_for_pi(futex)) {
+        if (futex2 != NULL)
+            futex_put_unlocked(futex2);
+        futex_put(futex);
+        return _EINVAL;
     }
 
     // Advance the wake counter (under futex_lock) BEFORE walking the queue, so
@@ -963,6 +988,11 @@ static int futex_wake_op(guest_addr_t uaddr, dword_t op_flags, dword_t wake_max,
         futex_put(futex1);
         return _ENOMEM;
     }
+    if (futex_waits_for_pi(futex1) || futex_waits_for_pi(futex2)) {
+        futex_put_unlocked(futex2);
+        futex_put(futex1);
+        return _EINVAL;
+    }
 
     mem_read_lock_quiesce_aware(current->mem);
     bool may_fault;
@@ -1070,6 +1100,8 @@ static int futex_cmp_requeue(guest_addr_t uaddr1, dword_t op, dword_t val, guest
         err = _EFAULT;
     } else if (tmp != val3) {
         err = _EAGAIN;
+    } else if (futex_waits_for_pi(futex1)) {
+        err = _EINVAL;
     } else {
         struct futex_wait *wait, *tmp_wait;
         dword_t woken = 0;
@@ -1093,75 +1125,6 @@ static int futex_cmp_requeue(guest_addr_t uaddr1, dword_t op, dword_t val, guest
     return err;
 }
 
-// Get the priority of a thread
-int get_thread_priority(pthread_t thread) {
-    struct sched_param param;
-    int policy;
-    pthread_getschedparam(thread, &policy, &param);
-    return param.sched_priority;
-}
-
-// Set the priority of a thread
-void set_thread_priority(pthread_t thread, int priority) {
-    struct sched_param param;
-    int policy;
-    pthread_getschedparam(thread, &policy, &param);
-    param.sched_priority = priority;
-    pthread_setschedparam(thread, policy, &param);
-}
-
-static int futex_cmp_requeue_pi(guest_addr_t uaddr1, dword_t op, dword_t val, guest_addr_t uaddr2, dword_t val2,
-        dword_t UNUSED(val3)) {
-    struct futex_key key1, key2;
-    if (futex_key_of(uaddr1, op, &key1) < 0)
-        return _EFAULT;
-    if (futex_key_of(uaddr2, op, &key2) < 0)
-        return _EFAULT;
-    struct futex *futex1 = futex_get(&key1);
-    if (futex1 == NULL)
-        return _ENOMEM;
-    struct futex *futex2 = futex_get_unlocked(&key2);
-    if (futex2 == NULL) {
-        futex_put(futex1);
-        return _ENOMEM;
-    }
-    int err = 0;
-    dword_t tmp;
-
-    if (futex_load(uaddr1, &tmp)) {
-        err = _EFAULT;
-    } else if (tmp != val) {
-        err = _EAGAIN;
-    } else {
-        struct futex_wait *wait, *tmp_wait;
-        int current_priority = get_thread_priority(pthread_self());
-        int highest_waiting_priority = current_priority;
-
-        // Find the highest priority among waiting threads
-        list_for_each_entry_safe(&futex1->queue, wait, tmp_wait, queue) {
-            int wait_priority = get_thread_priority(wait->thread);
-            if (wait_priority > highest_waiting_priority) {
-                highest_waiting_priority = wait_priority;
-            }
-        }
-
-        // Inherit the highest priority if necessary
-        if (highest_waiting_priority > current_priority) {
-            set_thread_priority(pthread_self(), highest_waiting_priority);
-        }
-
-        err = (int) futex_requeue_waiters(futex1, futex2, val2);
-
-        // Restore original priority
-        set_thread_priority(pthread_self(), current_priority);
-    }
-
-    // futex2 first: futex_put releases futex_lock, which the other put needs.
-    futex_put_unlocked(futex2);
-    futex_put(futex1);
-    return err;
-}
-
 // ---------------------------------------------------------------------------
 // PI futexes: FUTEX_LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI.
 //
@@ -1176,9 +1139,10 @@ static int futex_cmp_requeue_pi(guest_addr_t uaddr1, dword_t op, dword_t val, gu
 // What is NOT here is the inheritance: iSH has no scheduler priority to
 // donate (realtime classes are refused, kernel/resource.c), so this is the
 // mutual exclusion and the ownership protocol, which is what programs depend
-// on. FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI, which nothing current
-// calls (glibc's condvars stopped using them in 2.25, musl never did), are
-// left as they were.
+// on. FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI are a condition
+// variable's half of it: a waiter goes from the condition's word straight to the
+// lock's queue, or is given the lock (glibc's condvars stopped using them in
+// 2.25, musl never did; realtime libraries have their own).
 // ---------------------------------------------------------------------------
 
 struct futex_word_cas {
@@ -1249,6 +1213,129 @@ static struct futex_wait *futex_pi_first_waiter(struct futex *futex, struct fute
     return NULL;
 }
 
+// The loop of every way to take a PI lock: `w` is on its futex, whose reference it
+// owns, and on its pi_queue already if `queued`. Call with futex_lock held; it and
+// the reference are gone on return.
+static int futex_pi_take(guest_addr_t uaddr, struct futex_wait *w, bool queued, const struct timespec *deadline,
+        bool trylock) {
+    struct futex *futex = w->futex;
+    dword_t tid = w->tid;
+    int err;
+    for (;;) {
+        if (w->pi_owned) {
+            err = 0;
+            break;
+        }
+        dword_t val;
+        if (futex_load(uaddr, &val)) {
+            err = _EFAULT;
+            break;
+        }
+        dword_t owner = val & FUTEX_TID_MASK_;
+        if (owner == 0) {
+            // Free -- or released by a robust owner's death, FUTEX_OWNER_DIED
+            // kept so the caller learns of it. A waiter that was queued keeps
+            // FUTEX_WAITERS, as Linux's hand-over does.
+            dword_t want = tid | (val & FUTEX_OWNER_DIED_);
+            if (queued || futex_pi_first_waiter(futex, w) != NULL)
+                want |= FUTEX_WAITERS_;
+            err = futex_cas(uaddr, val, want, NULL);
+            if (err == _EAGAIN)
+                continue;
+            break;
+        }
+        if (owner == tid) {
+            err = _EDEADLK;
+            break;
+        }
+        if (!(val & FUTEX_WAITERS_)) {
+            err = futex_cas(uaddr, val, val | FUTEX_WAITERS_, NULL);
+            if (err == _EAGAIN)
+                continue;
+            if (err < 0)
+                break;
+            val |= FUTEX_WAITERS_;
+        }
+        if (trylock) {
+            err = _EAGAIN;
+            break;
+        }
+
+        unlock(&futex_lock);
+        bool alive = futex_pi_owner_alive(owner);
+        lock(&futex_lock, 0);
+        if (w->pi_owned)
+            continue;
+        if (!alive) {
+            dword_t now;
+            if (futex_load(uaddr, &now)) {
+                err = _EFAULT;
+                break;
+            }
+            if (now != val)
+                continue;   // it changed hands while we looked
+            if (!queued && futex->pi_owner != owner) {
+                err = _ESRCH;
+                break;
+            }
+            // Linux marks the inheritor FUTEX_OWNER_DIED whether or not the
+            // lock was robust (__fixup_pi_state_owner), and keeps
+            // FUTEX_WAITERS (camd, 6.12).
+            err = futex_cas(uaddr, val, tid | FUTEX_OWNER_DIED_ | FUTEX_WAITERS_, NULL);
+            if (err == _EAGAIN)
+                continue;
+            break;
+        }
+
+        futex->pi_owner = owner;
+        if (!queued) {
+            list_add_tail(&futex->pi_queue, &w->queue);
+            queued = true;
+            futex_pi_waiting++;
+        }
+        // Sliced as futex_wait_masked's wait is: a cap re-checks the owner,
+        // which also covers an exit this missed.
+        struct timespec remaining = {.tv_sec = 0, .tv_nsec = 50000000};
+        bool capped = true;
+        if (deadline != NULL) {
+            struct timespec left = timespec_subtract(*deadline, timespec_now(CLOCK_MONOTONIC));
+            if (!timespec_positive(left)) {
+                err = _ETIMEDOUT;
+                break;
+            }
+            if (left.tv_sec == 0 && left.tv_nsec <= remaining.tv_nsec * 2) {
+                remaining = left;
+                capped = false;
+            }
+        }
+        int werr;
+        TASK_MAY_BLOCK {
+            lock(&current->waiting_cond_lock, 0);
+            current->waiting_interrupt_flag = &w->interrupted;
+            unlock(&current->waiting_cond_lock);
+            should_mark_wait_interrupted = true;
+            werr = capped ? wait_for_capped(&w->cond, &futex_lock, &remaining)
+                : wait_for(&w->cond, &futex_lock, &remaining);
+            should_mark_wait_interrupted = false;
+        }
+        if (w->pi_owned)
+            continue;
+        if (__atomic_load_n(&w->interrupted, __ATOMIC_ACQUIRE) || futex_wait_has_pending_signal()) {
+            err = _ERESTART_NOINTR;
+            break;
+        }
+        (void) werr;
+    }
+    if (queued) {
+        if (!w->pi_owned)
+            list_remove_safe(&w->queue);
+        futex_pi_waiting--;
+    }
+    w->magic = 0;
+    futex_put(futex);
+    return err;
+}
+
 // FUTEX_LOCK_PI and LOCK_PI2 (`timeout` relative, from the absolute one the
 // caller passed; NULL waits for good), and TRYLOCK_PI. As Linux: a free word
 // is taken, keeping FUTEX_OWNER_DIED so a robust caller learns of the dead
@@ -1276,121 +1363,171 @@ static int futex_lock_pi(guest_addr_t uaddr, dword_t op, const struct timespec *
     w.thread = pthread_self();
     w.bitset = ~0u;
     w.tid = tid;
-    bool queued = false;
-    int err;
-    for (;;) {
-        if (w.pi_owned) {
-            err = 0;
-            break;
-        }
-        dword_t val;
-        if (futex_load(uaddr, &val)) {
-            err = _EFAULT;
-            break;
-        }
-        dword_t owner = val & FUTEX_TID_MASK_;
-        if (owner == 0) {
-            // Free -- or released by a robust owner's death, FUTEX_OWNER_DIED
-            // kept so the caller learns of it. A waiter that was queued keeps
-            // FUTEX_WAITERS, as Linux's hand-over does.
-            dword_t want = tid | (val & FUTEX_OWNER_DIED_);
-            if (queued || futex_pi_first_waiter(futex, &w) != NULL)
-                want |= FUTEX_WAITERS_;
-            err = futex_cas(uaddr, val, want, NULL);
-            if (err == _EAGAIN)
-                continue;
-            break;
-        }
-        if (owner == tid) {
-            err = _EDEADLK;
-            break;
-        }
-        if (!(val & FUTEX_WAITERS_)) {
-            err = futex_cas(uaddr, val, val | FUTEX_WAITERS_, NULL);
-            if (err == _EAGAIN)
-                continue;
-            if (err < 0)
-                break;
-            val |= FUTEX_WAITERS_;
-        }
-        if (trylock) {
-            err = _EAGAIN;
-            break;
-        }
+    return futex_pi_take(uaddr, &w, false, timeout != NULL ? &deadline : NULL, trylock);
+}
+// FUTEX_WAIT_REQUEUE_PI: wait on `uaddr` until FUTEX_CMP_REQUEUE_PI, and come back
+// with the PI lock at `uaddr2`. The deadline is for both.
+static int futex_wait_requeue_pi(guest_addr_t uaddr, dword_t op, dword_t val, const struct timespec *timeout,
+        guest_addr_t uaddr2) {
+    struct futex_wait w = {.magic = FUTEX_WAIT_MAGIC, .cond = COND_INITIALIZER, .requeue_pi = true};
+    struct futex_key key;
+    if (futex_key_of(uaddr, op, &key) < 0 || futex_key_of(uaddr2, op, &w.key) < 0)
+        return _EFAULT;
+    if (futex_key_equal(&key, &w.key))
+        return _EINVAL;
+    struct timespec deadline = {};
+    if (timeout != NULL)
+        deadline = timespec_add(timespec_now(CLOCK_MONOTONIC), *timeout);
+    struct futex *futex = futex_get(&key);
+    if (futex == NULL)
+        return _ENOMEM;
+    w.futex = futex;
+    w.wake = &w.cond;
+    w.thread = pthread_self();
+    w.bitset = ~0u;
+    w.tid = (dword_t) task_pid_shown(current, current->pid);
 
-        unlock(&futex_lock);
-        bool alive = futex_pi_owner_alive(owner);
-        lock(&futex_lock, 0);
-        if (w.pi_owned)
-            continue;
-        if (!alive) {
-            dword_t now;
-            if (futex_load(uaddr, &now)) {
-                err = _EFAULT;
-                break;
-            }
-            if (now != val)
-                continue;   // it changed hands while we looked
-            if (!queued && futex->pi_owner != owner) {
-                err = _ESRCH;
-                break;
-            }
-            // Linux marks the inheritor FUTEX_OWNER_DIED whether or not the
-            // lock was robust (__fixup_pi_state_owner), and keeps
-            // FUTEX_WAITERS (camd, 6.12).
-            err = futex_cas(uaddr, val, tid | FUTEX_OWNER_DIED_ | FUTEX_WAITERS_, NULL);
-            if (err == _EAGAIN)
-                continue;
-            break;
-        }
-
-        futex->pi_owner = owner;
-        if (!queued) {
-            list_add_tail(&futex->pi_queue, &w.queue);
-            queued = true;
-            futex_pi_waiting++;
-        }
-        // Sliced as futex_wait_masked's wait is: a cap re-checks the owner,
-        // which also covers an exit this missed.
+    dword_t now;
+    int err = 0;
+    if (futex_load(uaddr, &now))
+        err = _EFAULT;
+    else if (now != val)
+        err = _EAGAIN;
+    if (err < 0) {
+        w.magic = 0;
+        futex_put(futex);
+        return err;
+    }
+    list_add_tail(&futex->queue, &w.queue);
+    futex_requeue_pi_waiting++;
+    while (!w.requeued) {
+        // Sliced as futex_pi_take's wait is.
         struct timespec remaining = {.tv_sec = 0, .tv_nsec = 50000000};
-        bool capped = true;
         if (timeout != NULL) {
             struct timespec left = timespec_subtract(deadline, timespec_now(CLOCK_MONOTONIC));
             if (!timespec_positive(left)) {
                 err = _ETIMEDOUT;
                 break;
             }
-            if (left.tv_sec == 0 && left.tv_nsec <= remaining.tv_nsec * 2) {
+            if (left.tv_sec == 0 && left.tv_nsec < remaining.tv_nsec)
                 remaining = left;
-                capped = false;
-            }
         }
-        int werr;
         TASK_MAY_BLOCK {
             lock(&current->waiting_cond_lock, 0);
             current->waiting_interrupt_flag = &w.interrupted;
             unlock(&current->waiting_cond_lock);
             should_mark_wait_interrupted = true;
-            werr = capped ? wait_for_capped(&w.cond, &futex_lock, &remaining)
-                : wait_for(&w.cond, &futex_lock, &remaining);
+            (void) wait_for_capped(&w.cond, &futex_lock, &remaining);
             should_mark_wait_interrupted = false;
         }
-        if (w.pi_owned)
-            continue;
-        if (__atomic_load_n(&w.interrupted, __ATOMIC_ACQUIRE) || futex_wait_has_pending_signal()) {
+        if (!w.requeued &&
+                (__atomic_load_n(&w.interrupted, __ATOMIC_ACQUIRE) || futex_wait_has_pending_signal())) {
             err = _ERESTART_NOINTR;
             break;
         }
-        (void) werr;
     }
-    if (queued) {
-        if (!w.pi_owned)
-            list_remove_safe(&w.queue);
-        futex_pi_waiting--;
+    futex_requeue_pi_waiting--;
+    if (err < 0) {
+        list_remove_safe(&w.queue);
+        w.magic = 0;
+        futex_put(futex);
+        return err;
     }
-    w.magic = 0;
-    futex_put(futex);
-    return err;
+    // On the lock's futex now, with its reference.
+    w.interrupted = false;
+    err = futex_pi_take(uaddr2, &w, !w.pi_owned, timeout != NULL ? &deadline : NULL, false);
+    // Not to be started again: the condition's word has changed by now. Linux
+    // says so in the way that call would.
+    return err == _ERESTART_NOINTR ? _EAGAIN : err;
+}
+
+// FUTEX_CMP_REQUEUE_PI: if *uaddr1 is still `val3`, the first waiter there gets the
+// PI lock at uaddr2 if it is free, and up to `max` more, or all if it is not, wait
+// for it. Returns how many of either.
+static int futex_cmp_requeue_pi(guest_addr_t uaddr1, dword_t op, guest_addr_t uaddr2, dword_t max, dword_t val3) {
+    struct futex_key key1, key2;
+    if (futex_key_of(uaddr1, op, &key1) < 0 || futex_key_of(uaddr2, op, &key2) < 0)
+        return _EFAULT;
+    if ((int) max < 0 || futex_key_equal(&key1, &key2))
+        return _EINVAL;
+    struct futex *futex1 = futex_get(&key1);
+    if (futex1 == NULL)
+        return _ENOMEM;
+    struct futex *futex2 = futex_get_unlocked(&key2);
+    if (futex2 == NULL) {
+        futex_put(futex1);
+        return _ENOMEM;
+    }
+    int err = 0;
+    dword_t word, count = 0, alive = 0;
+    if (futex_load(uaddr1, &word))
+        err = _EFAULT;
+    else if (word != val3)
+        err = _EAGAIN;
+    while (err == 0 && count <= max && !list_empty(&futex1->queue)) {
+        struct futex_wait *wait = list_first_entry(&futex1->queue, struct futex_wait, queue);
+        if (!futex_wait_is_live(wait, "requeue_pi")) {
+            list_remove(&wait->queue);
+            continue;
+        }
+        if (!wait->requeue_pi || !futex_key_equal(&wait->key, &key2)) {
+            err = _EINVAL;
+            break;
+        }
+        if (futex_load(uaddr2, &word)) {
+            err = _EFAULT;
+            break;
+        }
+        dword_t owner = word & FUTEX_TID_MASK_;
+        if (owner == wait->tid) {
+            err = _EDEADLK;
+            break;
+        }
+        if (owner != 0 && owner != alive && futex2->pi_owner != owner) {
+            // Not under futex_lock (futex_pi_owner_alive); look at it all again after.
+            unlock(&futex_lock);
+            bool there = futex_pi_owner_alive(owner);
+            lock(&futex_lock, 0);
+            if (!there)
+                err = _ESRCH;
+            alive = owner;
+            continue;
+        }
+        dword_t want = word | FUTEX_WAITERS_;
+        if (owner == 0) {
+            want = wait->tid | (word & FUTEX_OWNER_DIED_);
+            if (max > 0 || futex_pi_first_waiter(futex2, NULL) != NULL)
+                want |= FUTEX_WAITERS_;
+        }
+        int cas = word == want ? 0 : futex_cas(uaddr2, word, want, NULL);
+        if (cas == _EAGAIN)
+            continue;
+        if (cas < 0) {
+            err = cas;
+            break;
+        }
+        // The waiter's reference goes with it (futex_requeue_waiters).
+        list_remove(&wait->queue);
+        assert(futex1->refcount > 1);
+        futex1->refcount--;
+        futex2->refcount++;
+        wait->futex = futex2;
+        if (owner == 0) {
+            wait->pi_owned = true;
+            futex2->pi_owner = wait->tid;
+        } else {
+            futex2->pi_owner = owner;
+            list_add_tail(&futex2->pi_queue, &wait->queue);
+            futex_pi_waiting++;
+        }
+        wait->requeued = true;
+        notify(wait->wake);
+        count++;
+    }
+    // futex2 first: futex_put releases futex_lock, which the other put needs.
+    futex_put_unlocked(futex2);
+    futex_put(futex1);
+    return err < 0 ? err : (int) count;
 }
 
 // FUTEX_UNLOCK_PI: only the owner may (EPERM otherwise, which is also how
@@ -1470,6 +1607,8 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
         case FUTEX_REQUEUE_:
         case FUTEX_CMP_REQUEUE_:
         case FUTEX_WAKE_OP_:
+        case FUTEX_WAIT_REQUEUE_PI_:
+        case FUTEX_CMP_REQUEUE_PI_:
             if (uaddr2 % 4 != 0)
                 return _EINVAL;
             break;
@@ -1482,6 +1621,7 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
         case FUTEX_LOCK_PI_:
         case FUTEX_UNLOCK_PI_:
         case FUTEX_TRYLOCK_PI_:
+        case FUTEX_CMP_REQUEUE_PI_:
             if (op & FUTEX_CLOCK_REALTIME_)
                 return _ENOSYS;
             break;
@@ -1499,11 +1639,12 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
         if (!timespec_positive(timeout))
             timeout = (struct timespec) {0};
     }
-    if (((op & FUTEX_CMD_MASK_) == FUTEX_WAIT_ || (op & FUTEX_CMD_MASK_) == FUTEX_WAIT_BITSET_) && timeout_or_val2) {
+    bool absolute = (op & FUTEX_CMD_MASK_) == FUTEX_WAIT_BITSET_ || (op & FUTEX_CMD_MASK_) == FUTEX_WAIT_REQUEUE_PI_;
+    if (((op & FUTEX_CMD_MASK_) == FUTEX_WAIT_ || absolute) && timeout_or_val2) {
         int err = futex_read_timeout(timeout_or_val2, timeout_time64, &timeout);
         if (err < 0)
             return err;
-        if ((op & FUTEX_CMD_MASK_) == FUTEX_WAIT_BITSET_) {
+        if (absolute) {
             bool realtime = (op & FUTEX_CLOCK_REALTIME_) != 0;
             // The guest's own now, not the host's: this deadline came from the
             // guest's clock_gettime. glibc's pthread_cond_timedwait on
@@ -1583,12 +1724,13 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
                 return _EINVAL;
             return futex_wakelike(op, uaddr, val, 0, 0, val3);
         case FUTEX_WAIT_REQUEUE_PI_:
-            STRACE("Unimplemented futex(FUTEX_WAIT_REQUEUE_PI, %#x, %d, %#x)", uaddr, val, uaddr2);
-            FIXME("Unsupported futex FUTEX_WAIT_REQUEUE_PI(%#x, %d, %d, timeout=%#x, %#x, %d) (FUTEX_WAIT_REQUEUE_PI) from %s[%d]", uaddr, op, val, timeout_or_val2, uaddr2, val3, current->comm, current->pid);
-            return _ENOSYS;
+            STRACE("futex(FUTEX_WAIT_REQUEUE_PI, %#x, %d, timeout=%#x, %#x)", uaddr, val, timeout_or_val2, uaddr2);
+            return futex_wait_requeue_pi(uaddr, op, val, timeout_or_val2 ? &timeout : NULL, uaddr2);
         case FUTEX_CMP_REQUEUE_PI_:
-            STRACE("Unimplemented futex(FUTEX_CMP_REQUEUE_PI, %#x, %d, %#x)", uaddr, val, uaddr2);
-            return futex_cmp_requeue_pi(uaddr, op, val, uaddr2, timeout_or_val2, val3);
+            STRACE("futex(FUTEX_CMP_REQUEUE_PI, %#x, %d, %d, %#x, %d)", uaddr, val, timeout_or_val2, uaddr2, val3);
+            if (val != 1)   // the lock has one owner
+                return _EINVAL;
+            return futex_cmp_requeue_pi(uaddr, op, uaddr2, timeout_or_val2, val3);
     }
     STRACE("futex(%#x, %d, %d, timeout=%#x, %#x, %d) from %s[%d]", uaddr, op, val, timeout_or_val2, uaddr2, val3, current->comm, current->pid);
     FIXME("Unsupported futex(%#x, %d, %d, timeout=%#x, %#x, %d) from %s[%d]", uaddr, op, val, timeout_or_val2, uaddr2, val3, current->comm, current->pid);

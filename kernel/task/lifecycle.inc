@@ -320,6 +320,7 @@ static struct task *task_create_pid_(struct task *parent, pid_t_ want_pid) {
     // shares the pointer, and task_free_final drops this reference.
     seccomp_filter_retain(task->seccomp_filter);
     landlock_retain(task->landlock);
+    keys_task_new(task, parent);
     // The machine now exists, so its load average starts being sampled.
     if (parent == NULL)
         guest_loadavg_start();
@@ -408,6 +409,7 @@ static void task_free_final(struct task *task) {
     task->seccomp_filter = NULL;
     landlock_release(task->landlock);
     task->landlock = NULL;
+    keys_task_gone(task);
     sockrestart_task_gone(task);
     // A native program that ended with threads of its own still running --
     // it aborted, or exited from one of them -- has left host threads whose

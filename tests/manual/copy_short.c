@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "test_common.h"
 
@@ -187,6 +188,76 @@ static void test_read_only(void) {
     close_kind();
 }
 
+// recv, recvmsg and recvfrom, which come another way than read. A stream keeps what
+// did not fit; Linux may leave more of it than AOK, so what is checked is that
+// what was said to have come and what is left are all there was.
+static void test_recv(enum kind kind) {
+    static char back[THREE];
+    for (int how = 0; how < 3; how++) {
+        for (int room = 0; room <= 100; room += 100) {
+            if (open_kind(kind) != 0)
+                return;
+            write(out, big, 300);
+            char *to = mem + 2 * PAGE - room;
+            struct iovec iov[2] = {{mem, 0}, {to, 300}};
+            struct msghdr m = {.msg_iov = iov, .msg_iovlen = 2};
+            struct sockaddr_storage from;
+            socklen_t len = sizeof(from);
+            long got = how == 0 ? recv(in, to, 300, 0) : how == 1 ? recvmsg(in, &m, 0) :
+                recvfrom(in, to, 300, 0, (struct sockaddr *) &from, &len);
+            int err = errno;
+            long left = recv(in, back, sizeof(back), MSG_DONTWAIT);
+            errno = err;
+            check(room == 0 ? got == -1 && err == EFAULT : got == -1 || got <= room, "receive", kind, room, got, left);
+            check((got < 0 ? 0 : got) + left == 300, "receive loses nothing", kind, room, got, left);
+            close_kind();
+        }
+    }
+    if (kind != TCP)
+        return;
+    // MSG_TRUNC throws TCP data away, and needs no memory for it.
+    open_kind(kind);
+    write(out, big, 300);
+    long got = recv(in, nowhere, 200, MSG_TRUNC);
+    check(got == 200, "throw away", kind, 0, got, recv(in, back, sizeof(back), MSG_DONTWAIT));
+    close_kind();
+}
+
+// With no memory at all the call still waits for data, or says that there is none
+// or no more; EFAULT is for the copy.
+static void test_nowhere(enum kind kind) {
+    for (int how = 0; how < 3; how++) {
+        struct iovec iov[2] = {{mem, 0}, {nowhere, 300}};
+        struct msghdr m = {.msg_iov = iov, .msg_iovlen = 2};
+        open_kind(kind);
+#define GET(flags) (how == 0 ? recv(in, nowhere, 300, flags) : how == 1 ? recvmsg(in, &m, flags) : read(in, nowhere, 300))
+        if (how == 2)
+            fcntl(in, F_SETFL, O_NONBLOCK);
+        errno = 0;
+        long got = GET(MSG_DONTWAIT);
+        check(got == -1 && errno == EAGAIN, "nothing there and nowhere to put it", kind, how, got, 0);
+        fcntl(in, F_SETFL, 0);
+        pid_t pid = fork();
+        if (pid == 0) {
+            usleep(100000);
+            write(out, big, 300);
+            _exit(0);
+        }
+        errno = 0;
+        got = GET(0);
+        int err = errno;
+        long rest = recv(in, drop, sizeof(drop), MSG_DONTWAIT);
+        errno = err;
+        check(got == -1 && err == EFAULT && rest == 300, "waited for and nowhere to put it", kind, how, got, rest);
+        waitpid(pid, NULL, 0);
+        shutdown(out, SHUT_WR);
+        errno = 0;
+        got = GET(MSG_WAITALL);
+        check(got == 0, "at the end and nowhere to put it", kind, how, got, 0);
+        close_kind();
+    }
+}
+
 static void test_port_0(void) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -209,6 +280,8 @@ int main(int argc, char **argv) {
         close_kind();
         test_writes(TCP);
         test_reads(TCP);
+        test_recv(TCP);
+        test_nowhere(TCP);
         test_port_0();
     }
     for (enum kind kind = 0; kind < KINDS; kind++) {
@@ -217,6 +290,8 @@ int main(int argc, char **argv) {
         test_writes(kind);
         test_reads(kind);
     }
+    test_recv(STREAM);
+    test_nowhere(STREAM);
     test_read_only();
     return finish_suite("copy_short");
 }

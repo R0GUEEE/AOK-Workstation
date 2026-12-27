@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include "kernel/keys.h"
 #include "emu/cpu.h"
 #include "kernel/abi.h"
 #include "kernel/mm.h"
@@ -671,6 +672,11 @@ struct task {
     // native_standin_child.
     bool waiting_interruptible;
 
+    // Which system call this is, by the task's own count: what was learnt in one
+    // may be held for the rest of it (fuse_this_call). A native program's calls
+    // are not counted.
+    uint64_t syscall_serial;
+
     // The guest clock the sleep behind sleep_restart_deadline was on. Within
     // one process the deadline is simply kept, but a checkpoint image has to
     // carry it on the clock Linux would count it on -- a relative sleep on
@@ -745,6 +751,7 @@ struct task {
     // layer it replaces stays alive under the new one, so another thread may
     // follow the pointer it reads.
     struct landlock_domain *landlock;
+    struct task_keys keys;  // kernel/keys.h, under its lock
     // The capability bounding set (Linux's cap_bset): the most an exec may
     // take from a file's permitted capabilities (and all root gets from one),
     // and the ceiling on what capset may add to the inheritable set. A fork
@@ -954,7 +961,7 @@ void task_leave_session(struct task *task);
 // True when no member of this process group has a parent elsewhere in the same
 // session -- so nothing outside it could continue it after a stop. Requires
 // pids_lock.
-bool pgroup_is_orphaned(pid_t_ pgid, pid_t_ sid);
+bool pgrp_is_orphaned(pid_t_ pgid, pid_t_ sid, const struct tgroup *ignore);
 
 struct posix_timer {
     // For a CLOCK_THREAD_CPUTIME_ID timer: the thread whose CPU clock it

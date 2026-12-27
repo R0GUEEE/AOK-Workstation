@@ -243,6 +243,8 @@ struct exec_setid;
 static _Thread_local struct exec_setid *exec_plan_current;
 static void exec_gain_hide(const struct exec_setid *plan);
 static _Thread_local int exec_plan_error;
+// This thread's exec holds its filesystem context still (exec_shares_fs).
+static _Thread_local bool exec_holds_fs;
 static void exec_setid_plan_file(struct exec_setid *plan, struct fd *fd,
         const struct statbuf *stat);
 

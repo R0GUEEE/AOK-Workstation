@@ -54,7 +54,7 @@
 // to share, so it's a harmless no-op to accept, same as real Linux treats it
 // when CONFIG_BLOCK is off. Rejecting it (as "unimplemented") broke
 // stress-ng's clone stressor outright, not just noisy logging.
-#define IMPLEMENTED_FLAGS (CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
+#define IMPLEMENTED_FLAGS (CLONE_PTRACE_|CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
         CLONE_SETTLS_|CLONE_CHILD_SETTID_|CLONE_PARENT_SETTID_|CLONE_CHILD_CLEARTID_|CLONE_DETACHED_|CLONE_PARENT_|\
         CLONE_PIDFD_|CLONE_IO_|CLONE_NEWUTS_|CLONE_NEWIPC_|CLONE_NEWNS_|CLONE_NEWUSER_|CLONE_NEWPID_|\
         CLONE_NEWNET_|CLONE_NEWCGROUP_|CLONE_UNTRACED_)
@@ -203,7 +203,12 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
 
     err = _ENOMEM;
     if (flags & CLONE_FS_) {
-        task->fs->refcount++;
+        err = fs_info_share(task->fs);
+        if (err < 0) {
+            task->fs = NULL;
+            goto fail_free_files;
+        }
+        err = _ENOMEM;
     } else {
         task->fs = fs_info_copy(task->fs);
         if (task->fs == NULL)
@@ -235,6 +240,7 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
         struct pid_namespace *into = current->pid_ns_for_children != NULL ?
             current->pid_ns_for_children : current->pid_ns;
         if (flags & CLONE_THREAD_) {
+            keys_task_thread(task);
             task->pid_ns = pid_ns_retain(current->pid_ns);
         } else if (flags & CLONE_NEWPID_) {
             struct pid_namespace *ns = pid_ns_new(into, task->user_ns, &err);
@@ -551,6 +557,8 @@ fail_free_uts:
 fail_free_fs:
     lock(&task->general_lock, 0);
     struct fs_info *dead_fs = task->fs;
+    if (dead_fs != NULL)
+        fs_info_leave(dead_fs);
     task->fs = NULL;
     struct mnt_namespace *dead_mnt_early = task->mnt_ns;
     task->mnt_ns = NULL;
@@ -622,6 +630,8 @@ void task_never_ran_destroy(struct task *task) {
     unlock(&pids_lock);
     lock(&task->general_lock, 0);
     struct fs_info *dead_fs = task->fs;
+    if (dead_fs != NULL)
+        fs_info_leave(dead_fs);
     task->fs = NULL;
     struct uts_namespace *dead_uts = task->uts_ns;
     task->uts_ns = NULL;
@@ -694,7 +704,6 @@ void task_never_ran_destroy(struct task *task) {
 static void clone_flag_names(dword_t flags, char *buf, size_t bufsize) {
     static const struct { dword_t bit; const char *name; } table[] = {
         {CLONE_PIDFD_, "CLONE_PIDFD"},
-        {CLONE_PTRACE_, "CLONE_PTRACE"},
         {CLONE_PARENT_, "CLONE_PARENT"},
         {CLONE_NEWNS_, "CLONE_NEWNS"},
         {CLONE_NEWCGROUP_, "CLONE_NEWCGROUP"},
@@ -920,9 +929,14 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
             ptrace_event = PTRACE_EVENT_FORK_;
         }
 
-        if (current->ptrace.options & trace_option)
-            trace_child = ptrace_attach_fork_child(task, current);
+        if (!(current->ptrace.options & trace_option))
+            ptrace_event = 0;
     }
+    // CLONE_PTRACE asks for the child to be traced by whoever traces the caller,
+    // whatever was asked for of its forks; the tracer is then told of the child by
+    // its first stop, and of no event. Untraced, it says nothing.
+    if (ptrace_event != 0 || ((flags & CLONE_PTRACE_) && current->ptrace.traced))
+        trace_child = ptrace_attach_fork_child(task, current);
 
     // CLONE_CLEAR_SIGHAND: the child's dispositions start at SIG_DFL rather
     // than as a copy of the parent's. Done here, before the task runs, so no
@@ -995,7 +1009,7 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
         }
         return _EAGAIN;
     }
-    if (trace_child) {
+    if (trace_child && ptrace_event != 0) {
         struct siginfo_ info = {
             .sig = SIGTRAP_,
             .code = SI_KERNEL_,
@@ -1400,7 +1414,7 @@ dword_t sys_unshare(dword_t flags) {
         }
     }
 
-    if ((flags & CLONE_FS_) && current->fs->refcount != 1) {
+    if ((flags & CLONE_FS_) && current->fs->users != 1) {
         struct fs_info *old_fs = current->fs;
         struct fs_info *new_fs = fs_info_copy(old_fs);
         if (new_fs == NULL) {
@@ -1413,6 +1427,7 @@ dword_t sys_unshare(dword_t flags) {
             return _ENOMEM;
         }
         lock(&current->general_lock, 0);
+        fs_info_leave(old_fs);
         current->fs = new_fs;
         unlock(&current->general_lock);
         fs_info_release(old_fs);
@@ -1742,7 +1757,7 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
     if (flags & CLONE_NEWUSER_) {
         if (user == cred_ns)
             err = _EINVAL;
-        else if (!current_is_only_thread() || current->fs->refcount != 1)
+        else if (!current_is_only_thread() || current->fs->users != 1)
             err = _EINVAL;
         else if (!ns_capable(user, CAP_SYS_ADMIN_))
             err = _EPERM;
@@ -1762,7 +1777,7 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         // one (commit_nsset), leaving the process it is shared with in its
         // old mount namespace with a root in this one. CVE-2026-99844; the
         // 6.12.107 measured here still does it. Refused outright instead.
-        else if (current->fs->refcount != 1)
+        else if (current->fs->users != 1)
             err = _EINVAL;
     }
     if (err == 0 && (flags & CLONE_NEWUTS_) &&

@@ -1669,6 +1669,7 @@ static void ptrace_stop_common(int sig, const struct siginfo_ *info, bool syscal
         if (sig == SIGTRAP_)
             notice.child.status = 0;
     }
+    siginfo_child_times(&notice, current);
     tracer = ptrace_tracer(current);
     if (tracer != NULL) {
         task_ref_cnt_mod(tracer, 1);

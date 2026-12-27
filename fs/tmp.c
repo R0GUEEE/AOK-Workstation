@@ -52,6 +52,8 @@ struct tmpfs_sb {
     lock_t lock;
     uint64_t max_pages;     // 0: no limit
     uint64_t used_pages;
+    // A name beyond a file's first counts as one, as on Linux. 0: no limit.
+    uint64_t max_inodes;
     uint64_t used_inodes;
 };
 
@@ -163,23 +165,44 @@ static size_t tmpfs_fit_write(struct tmp_inode *inode, size_t off, size_t len) {
     return fit > off ? fit - off : 0;
 }
 
+// One more inode, or another name for one: ENOSPC past the mount's limit.
+static int tmpfs_take_inode(struct tmpfs_sb *sb) {
+    if (sb == NULL)
+        return 0;
+    lock(&sb->lock, 0);
+    int err = sb->max_inodes != 0 && sb->used_inodes >= sb->max_inodes ? _ENOSPC : 0;
+    if (err == 0)
+        sb->used_inodes++;
+    unlock(&sb->lock);
+    return err;
+}
+static void tmpfs_give_inode(struct tmpfs_sb *sb) {
+    if (sb == NULL)
+        return;
+    lock(&sb->lock, 0);
+    sb->used_inodes--;
+    unlock(&sb->lock);
+}
+
 // Every tmpfs's inode numbers come from here.
 static _Atomic ino_t next_inode = 1;
 
+// ERR_PTR(_ENOSPC) when the mount has as many as it may.
 static struct tmp_inode *tmp_inode_new(mode_t_ mode, struct tmpfs_sb *sb) {
     struct tmp_inode *node = malloc(sizeof(struct tmp_inode));
     if (node == NULL)
-        return NULL;
+        return ERR_PTR(_ENOMEM);
+    int err = tmpfs_take_inode(sb);
+    if (err < 0) {
+        free(node);
+        return ERR_PTR(err);
+    }
     refcount_init(node);
     lock_init(&node->lock, "tmp_inode_new\0");
     node->sb = sb;
     node->charged_pages = 0;
-    if (sb != NULL) {
+    if (sb != NULL)
         atomic_fetch_add(&sb->refs, 1);
-        lock(&sb->lock, 0);
-        sb->used_inodes++;
-        unlock(&sb->lock);
-    }
 
     node->stat = (struct statbuf) {};
     node->stat.inode = next_inode++;
@@ -208,14 +231,10 @@ static struct tmp_inode *tmp_inode_new(mode_t_ mode, struct tmpfs_sb *sb) {
     if (S_ISREG(mode)) {
         node->file_data = malloc(0);
         if (node->file_data == NULL) {
-            if (sb != NULL) {
-                lock(&sb->lock, 0);
-                sb->used_inodes--;
-                unlock(&sb->lock);
-                tmpfs_sb_release(sb);
-            }
+            tmpfs_give_inode(sb);
+            tmpfs_sb_release(sb);
             free(node);
-            return NULL;
+            return ERR_PTR(_ENOMEM);
         }
     }
     return node;
@@ -297,8 +316,8 @@ static struct tmp_inode *tmp_inode_new_in(struct tmp_inode *parent, mode_t_ mode
                 !current_in_group(parent_gid) && !current_capable(CAP_FSETID_))
             mode &= ~S_ISGID;
     }
-    struct tmp_inode *inode = failed ? NULL : tmp_inode_new(mode, parent->sb);
-    if (inode != NULL) {
+    struct tmp_inode *inode = failed ? ERR_PTR(_ENOMEM) : tmp_inode_new(mode, parent->sb);
+    if (!IS_ERR(inode)) {
         if (shared)
             inode->stat.gid = parent_gid;
         if (keep) {
@@ -324,9 +343,7 @@ static struct tmp_inode *tmp_inode_new_in(struct tmp_inode *parent, mode_t_ mode
 static void tmp_inode_cleanup(struct tmp_inode *inode) {
     if (inode->sb != NULL) {
         tmpfs_charge(inode, 0);
-        lock(&inode->sb->lock, 0);
-        inode->sb->used_inodes--;
-        unlock(&inode->sb->lock);
+        tmpfs_give_inode(inode->sb);
         tmpfs_sb_release(inode->sb);
         inode->sb = NULL;
     }
@@ -510,8 +527,8 @@ static int tmpfs_add_dev_node(struct tmp_dirent *dir, const char *name, mode_t_ 
         return err;
 
     struct tmp_inode *inode = tmp_inode_new((mode & S_IFMT) != 0 ? mode : (S_IFCHR | mode), dir->inode->sb);
-    if (inode == NULL)
-        return _ENOMEM;
+    if (IS_ERR(inode))
+        return PTR_ERR(inode);
     inode->stat.rdev = dev;
     inode->stat.uid = 0;
     inode->stat.gid = 0;
@@ -529,8 +546,8 @@ static int tmpfs_add_dev_subdir(struct tmp_dirent *dir, const char *name, mode_t
         return err;
 
     struct tmp_inode *inode = tmp_inode_new(S_IFDIR | mode, dir->inode->sb);
-    if (inode == NULL)
-        return _ENOMEM;
+    if (IS_ERR(inode))
+        return PTR_ERR(inode);
     inode->stat.uid = 0;
     inode->stat.gid = 0;
 
@@ -549,8 +566,8 @@ static int tmpfs_add_dev_symlink(struct tmp_dirent *dir, const char *name, const
         return err;
 
     struct tmp_inode *inode = tmp_inode_new(S_IFLNK | 0777, dir->inode->sb);
-    if (inode == NULL)
-        return _ENOMEM;
+    if (IS_ERR(inode))
+        return PTR_ERR(inode);
     // Same storage a tmpfs symlink uses: raw target bytes in file_data.
     size_t target_len = strlen(target);
     inode->file_data = malloc(target_len + 1);
@@ -771,7 +788,8 @@ static int tmpfs_dir_unlink(struct tmp_dirent *parent, const char *name, bool re
         dirent->inode->stat.nlink = 0;
         parent->inode->stat.nlink--;
     } else {
-        dirent->inode->stat.nlink--;
+        if (dirent->inode->stat.nlink-- > 1)
+            tmpfs_give_inode(dirent->inode->sb);
     }
     // The inode changed too -- it lost a name -- which a process holding it
     // open, or another link to it, sees in its ctime (Linux's shmem_unlink).
@@ -844,10 +862,12 @@ static bool tmpfs_parse_size(const char *s, size_t len, bool percent_ok, uint64_
     return true;
 }
 
-// One option of a mount's string, if it is size= or nr_blocks=: 1 with the
-// page limit it sets in *max_pages, 0 for any other option, _EINVAL for one
-// of these two that does not parse.
-static int tmpfs_limit_option(const char *opt, size_t len, uint64_t *max_pages) {
+// One option of a mount's string, if it is a limit: 1 for size= or nr_blocks=, with
+// what it sets in *max_pages; 2 for nr_inodes=, in *max_inodes; 0 for any other
+// option, _EINVAL for one of these that does not parse.
+static int tmpfs_limit_option(const char *opt, size_t len, uint64_t *max_pages, uint64_t *max_inodes) {
+    if (len > 10 && strncmp(opt, "nr_inodes=", 10) == 0)
+        return tmpfs_parse_size(opt + 10, len - 10, false, max_inodes) ? 2 : _EINVAL;
     if (len > 5 && strncmp(opt, "size=", 5) == 0) {
         uint64_t bytes;
         if (!tmpfs_parse_size(opt + 5, len - 5, true, &bytes))
@@ -876,8 +896,8 @@ static int tmpfs_mount(struct mount *mount) {
     // directory '/run/user/1000' is not owned by UID 1000"). With the
     // options ignored the dir stayed root-owned, so systemd --user exited
     // ("Trying to run as user instance, but $XDG_RUNTIME_DIR is not set")
-    // and every user@ start failed. Other options (size=, nr_inodes=,
-    // smackfsroot=, ...) remain accepted no-ops as before.
+    // and every user@ start failed. Other options (smackfsroot=, ...) remain
+    // accepted no-ops as before.
     // 01777 like Linux (verified: a fresh `mount -t tmpfs` gives 1777). 0777
     // made every tmpfs world-writable with NO sticky bit, so any guest user
     // could delete or replace another's files in it.
@@ -890,7 +910,8 @@ static int tmpfs_mount(struct mount *mount) {
     // bytes with an optional k/m/g/t/p/e suffix or a percentage of RAM,
     // rounded up to pages; nr_blocks= counts pages; 0 is no limit. Neither
     // given: half of RAM, the same figure statfs has always reported.
-    uint64_t max_pages = tmpfs_default_pages();
+    // nr_inodes= the same, and its default does not follow size=.
+    uint64_t max_pages = tmpfs_default_pages(), max_inodes = max_pages;
     const char *opt = mount->info;
     while (opt != NULL && *opt != '\0') {
         const char *end = strchr(opt, ',');
@@ -907,7 +928,7 @@ static int tmpfs_mount(struct mount *mount) {
             root_gid = current_make_kgid((uid_t_) strtoul(opt + 4, NULL, 10));
             if (root_gid == USER_NS_INVALID_ID)
                 return _EINVAL;
-        } else if (tmpfs_limit_option(opt, len, &max_pages) < 0)
+        } else if (tmpfs_limit_option(opt, len, &max_pages, &max_inodes) < 0)
             return _EINVAL;
         opt = end != NULL ? end + 1 : "";
     }
@@ -918,11 +939,12 @@ static int tmpfs_mount(struct mount *mount) {
     atomic_init(&sb->refs, 1); // the mount's; tmpfs_umount drops it
     lock_init(&sb->lock, "tmpfs_sb\0");
     sb->max_pages = max_pages;
+    sb->max_inodes = max_inodes;
 
     struct tmp_inode *root_inode = tmp_inode_new(root_mode, sb);
-    if (root_inode == NULL) {
+    if (IS_ERR(root_inode)) {
         tmpfs_sb_release(sb);
-        return _ENOMEM;
+        return PTR_ERR(root_inode);
     }
     root_inode->stat.uid = root_uid;
     root_inode->stat.gid = root_gid;
@@ -1007,8 +1029,8 @@ static struct fd *tmpfs_open(struct mount *mount, const char *path, int flags, i
             dirent = ERR_PTR(_EACCES);
         } else if (dirent == ERR_PTR(_ENOENT)) {
             struct tmp_inode *inode = tmp_inode_new_in(parent->inode, S_IFREG | mode);
-            if (inode == NULL) {
-                err = _ENOMEM;
+            if (IS_ERR(inode)) {
+                err = PTR_ERR(inode);
                 goto out_creat;
             }
             err = tmpfs_dir_link(parent, filename, inode, &dirent);
@@ -1020,7 +1042,8 @@ static struct fd *tmpfs_open(struct mount *mount, const char *path, int flags, i
 
 out_creat:
         if (err < 0) {
-            tmp_dirent_release(dirent);
+            if (!IS_ERR(dirent))
+                tmp_dirent_release(dirent);
             dirent = ERR_PTR(err);
         }
         unlock(&parent->lock);
@@ -1256,7 +1279,8 @@ static int tmpfs_rename(struct mount *mount, const char *src, const char *dst) {
             dst_dirent->inode->stat.nlink = 0;
             dst_parent->inode->stat.nlink--;
         } else {
-            dst_dirent->inode->stat.nlink--;
+            if (dst_dirent->inode->stat.nlink-- > 1)
+                tmpfs_give_inode(dst_dirent->inode->sb);
         }
         tmpfs_update_ctime(dst_dirent->inode);
         tmp_dirent_release(dst_dirent);
@@ -1460,9 +1484,10 @@ static int tmpfs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
         goto out;
 
     struct tmp_inode *inode = tmp_inode_new_in(parent->inode, S_IFDIR | mode);
-    err = _ENOMEM;
-    if (inode == NULL)
+    if (IS_ERR(inode)) {
+        err = PTR_ERR(inode);
         goto out;
+    }
     if (tmpfs_is_cgroup2_mount(mount)) {
         err = cgroup2_new_dir(parent, filename, inode);
         if (err < 0) {
@@ -1513,8 +1538,15 @@ static int tmpfs_link_inode(struct mount *mount, struct tmp_inode *inode, const 
     int err = tmpfs_dir_lookup_existence(parent, filename);
     if (err >= 0 && inode->stat.nlink == 0 && !inode->linkable)
         err = _ENOENT;
-    if (err >= 0)
+    // Its first name, if it has none, is the one that was counted with it.
+    bool another = inode->stat.nlink > 0;
+    if (err >= 0 && another)
+        err = tmpfs_take_inode(inode->sb);
+    if (err >= 0) {
         err = tmpfs_dir_link(parent, filename, inode, NULL);
+        if (err < 0 && another)
+            tmpfs_give_inode(inode->sb);
+    }
     if (err >= 0) {
         lock(&inode->lock, 0);
         inode->stat.nlink++;
@@ -1556,12 +1588,13 @@ struct fd *tmpfs_open_unnamed(struct mount *mount, const char *dir, int flags, i
     if (IS_ERR(parent))
         return ERR_PTR(PTR_ERR(parent));
     struct tmp_inode *inode = tmp_inode_new_in(parent->inode, S_IFREG | mode);
-    struct tmp_dirent *dirent = inode == NULL ? NULL : malloc(sizeof(struct tmp_dirent));
+    struct tmp_dirent *dirent = IS_ERR(inode) ? NULL : malloc(sizeof(struct tmp_dirent));
     if (dirent == NULL) {
-        if (inode != NULL)
+        int err = IS_ERR(inode) ? (int) PTR_ERR(inode) : _ENOMEM;
+        if (!IS_ERR(inode))
             tmp_inode_release(inode);
         tmp_dirent_release(parent);
-        return ERR_PTR(_ENOMEM);
+        return ERR_PTR(err);
     }
     inode->stat.nlink = 0;
     inode->linkable = !(flags & O_EXCL_);
@@ -1597,9 +1630,10 @@ static int tmpfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_
         goto out;
 
     struct tmp_inode *inode = tmp_inode_new_in(parent->inode, mode);
-    err = _ENOMEM;
-    if (inode == NULL)
+    if (IS_ERR(inode)) {
+        err = PTR_ERR(inode);
         goto out;
+    }
     inode->stat.rdev = dev;
 
     err = tmpfs_dir_link(parent, filename, inode, NULL);
@@ -1626,13 +1660,15 @@ static int tmpfs_symlink(struct mount *mount, const char *target, const char *li
         goto out;
 
     struct tmp_inode *inode = tmp_inode_new_in(parent->inode, S_IFLNK | 0777);
-    err = _ENOMEM;
-    if (inode == NULL)
+    if (IS_ERR(inode)) {
+        err = PTR_ERR(inode);
         goto out;
+    }
     // Store the link target in file_data (the union slot files use for content).
     size_t target_len = strlen(target);
     inode->file_data = malloc(target_len + 1);
     if (inode->file_data == NULL) {
+        err = _ENOMEM;
         tmp_inode_release(inode);
         goto out;
     }
@@ -2275,37 +2311,37 @@ static void tmpfs_count_tree(struct tmp_dirent *dir, uint64_t *pages, uint64_t *
     unlock(&dir->lock);
 }
 
-// mount -o remount,size=... (Linux's shmem_reconfigure): a new size= or
-// nr_blocks= applies at once, and /proc/mounts shows it. As on Linux it is
-// EINVAL below what the files already hold, and a mount made without any
-// limit (size=0) cannot be given one. Other options are left as they were.
+// mount -o remount,size=... (Linux's shmem_reconfigure): a new size=, nr_blocks= or
+// nr_inodes= applies at once, and /proc/mounts shows it. As on Linux it is EINVAL
+// below what the files already hold, and a mount made without a limit (size=0)
+// cannot be given one. Other options are left as they were.
 static int tmpfs_remount(struct mount *mount, const char *info) {
-    uint64_t max_pages = 0;
-    const char *limit = NULL;
-    size_t limit_len = 0;
+    uint64_t max[3] = {0, 0, 0};                    // by tmpfs_limit_option's number
+    const char *limit[3] = {NULL, NULL, NULL};
+    size_t limit_len[3] = {0, 0, 0};
     for (const char *opt = info; opt != NULL && *opt != '\0';) {
         const char *end = strchr(opt, ',');
         size_t len = end != NULL ? (size_t) (end - opt) : strlen(opt);
-        int kind = tmpfs_limit_option(opt, len, &max_pages);
+        int kind = tmpfs_limit_option(opt, len, &max[1], &max[2]);
         if (kind < 0)
             return kind;
         if (kind > 0) {
-            limit = opt;
-            limit_len = len;
+            limit[kind] = opt;
+            limit_len[kind] = len;
         }
         opt = end != NULL ? end + 1 : "";
     }
-    if (limit == NULL)
+    if (limit[1] == NULL && limit[2] == NULL)
         return 0;
     struct tmp_dirent *root = mount->data;
     struct tmpfs_sb *sb = root != NULL && root->inode != NULL ? root->inode->sb : NULL;
     if (sb == NULL)
         return 0;
 
-    // The mount's option string, with its size= and nr_blocks= replaced by
-    // the new one, built before anything changes so a failure changes nothing.
+    // The mount's option string, with those limits replaced by the new ones,
+    // built before anything changes so a failure changes nothing.
     const char *old_info = mount->info != NULL ? mount->info : "";
-    char *new_info = malloc(strlen(old_info) + limit_len + 2);
+    char *new_info = malloc(strlen(old_info) + limit_len[1] + limit_len[2] + 3);
     if (new_info == NULL)
         return _ENOMEM;
     size_t at = 0;
@@ -2313,24 +2349,35 @@ static int tmpfs_remount(struct mount *mount, const char *info) {
         const char *end = strchr(opt, ',');
         size_t len = end != NULL ? (size_t) (end - opt) : strlen(opt);
         uint64_t ignored;
-        if (len != 0 && tmpfs_limit_option(opt, len, &ignored) == 0) {
+        int kind = tmpfs_limit_option(opt, len, &ignored, &ignored);
+        if (len != 0 && (kind <= 0 || limit[kind] == NULL)) {
             memcpy(new_info + at, opt, len);
             at += len;
             new_info[at++] = ',';
         }
         opt = end != NULL ? end + 1 : "";
     }
-    memcpy(new_info + at, limit, limit_len);
-    new_info[at + limit_len] = '\0';
+    for (int kind = 1; kind <= 2; kind++) {
+        if (limit[kind] == NULL)
+            continue;
+        memcpy(new_info + at, limit[kind], limit_len[kind]);
+        at += limit_len[kind];
+        new_info[at++] = ',';
+    }
+    new_info[at - 1] = '\0';
 
     int err = 0;
     lock(&sb->lock, 0);
-    if (max_pages != 0 && sb->max_pages == 0)
-        err = _EINVAL;  // "Cannot retroactively limit size"
-    else if (max_pages != 0 && sb->used_pages > max_pages)
-        err = _EINVAL;  // "Too small a size for current use"
-    else
-        sb->max_pages = max_pages;
+    const uint64_t had[3] = {0, sb->max_pages, sb->max_inodes}, used[3] = {0, sb->used_pages, sb->used_inodes};
+    for (int kind = 1; kind <= 2; kind++) {
+        // "Cannot retroactively limit", and "Too small for current use".
+        if (limit[kind] != NULL && max[kind] != 0 && (had[kind] == 0 || used[kind] > max[kind]))
+            err = _EINVAL;
+    }
+    if (err == 0 && limit[1] != NULL)
+        sb->max_pages = max[1];
+    if (err == 0 && limit[2] != NULL)
+        sb->max_inodes = max[2];
     unlock(&sb->lock);
     if (err < 0) {
         free(new_info);
@@ -2344,17 +2391,17 @@ static int tmpfs_remount(struct mount *mount, const char *info) {
 
 static int tmpfs_statfs(struct mount *mount, struct statfsbuf *stat) {
     // Linux tmpfs reports the mount's size limit as f_blocks and what its
-    // files hold as the difference to f_bfree/f_bavail; the inode cap
-    // defaults to the same count as the block cap. Both from the mount's
+    // files hold as the difference to f_bfree/f_bavail, and the same of
+    // inodes. A limit that is none is 0. Both from the mount's
     // accounting (struct tmpfs_sb), which is what the limit is enforced on.
-    uint64_t total_pages = tmpfs_default_pages();
+    uint64_t total_pages = tmpfs_default_pages(), total_inodes = total_pages;
     uint64_t used_pages = 0, used_inodes = 1; // root inode
     struct tmp_dirent *root = mount->data;
     struct tmpfs_sb *sb = root != NULL && root->inode != NULL ? root->inode->sb : NULL;
     if (sb != NULL) {
         lock(&sb->lock, 0);
-        if (sb->max_pages != 0)
-            total_pages = sb->max_pages;
+        total_pages = sb->max_pages;
+        total_inodes = sb->max_inodes;
         used_pages = sb->used_pages;
         used_inodes = sb->used_inodes;
         unlock(&sb->lock);
@@ -2366,8 +2413,8 @@ static int tmpfs_statfs(struct mount *mount, struct statfsbuf *stat) {
     stat->frsize = TMPFS_BLOCK_SIZE;
     stat->blocks = total_pages;
     stat->bfree = stat->bavail = used_pages < total_pages ? total_pages - used_pages : 0;
-    stat->files = total_pages;
-    stat->ffree = used_inodes < total_pages ? total_pages - used_inodes : 0;
+    stat->files = total_inodes;
+    stat->ffree = used_inodes < total_inodes ? total_inodes - used_inodes : 0;
     stat->namelen = 255;
     return 0;
 }

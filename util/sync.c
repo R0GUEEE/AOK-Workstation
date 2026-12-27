@@ -534,7 +534,8 @@ int wait_for_blocked(cond_t *cond, lock_t *lock, struct timespec *timeout) {
     int err = wait_for(cond, lock, timeout);
     if (current != NULL)
         current->io_block = was_blocked;
-    if (err == _EINTR && !task_wake_signal_pending() && !checkpoint_freeze_pending())
+    // (Asked with the caller's lock named: it may be the sighand's own.)
+    if (err == _EINTR && !is_signal_pending(lock) && !checkpoint_freeze_pending())
         return 0;
     return err;
 }

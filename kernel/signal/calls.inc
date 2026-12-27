@@ -465,7 +465,7 @@ int_t sys_rt_sigsuspend_guest(guest_addr_t mask_addr, uint_t size) {
         lock(&current->sighand->lock, 0);
     }
     TASK_MAY_BLOCK {
-        while (wait_for(&current->pause, &current->sighand->lock, NULL) != _EINTR)
+        while (wait_for_blocked(&current->pause, &current->sighand->lock, NULL) != _EINTR)
             continue;
     }
     unlock(&current->sighand->lock);
@@ -482,7 +482,7 @@ int_t sys_rt_sigsuspend_guest(guest_addr_t mask_addr, uint_t size) {
 int_t sys_pause(void) {
     lock(&current->sighand->lock, 0);
     TASK_MAY_BLOCK {
-        while (wait_for(&current->pause, &current->sighand->lock, NULL) != _EINTR)
+        while (wait_for_blocked(&current->pause, &current->sighand->lock, NULL) != _EINTR)
             continue;
     }
     unlock(&current->sighand->lock);
@@ -536,20 +536,23 @@ static int_t sys_rt_sigtimedwait_common(guest_addr_t set_addr, guest_addr_t info
     assert(current->waiting == 0);
     current->waiting = set;
     int err = 0;
+    bool found = false;
     TASK_MAY_BLOCK {
+        // The signals waited for are blocked, so one that arrives does not count
+        // as an interruption: each wakeup looks for one.
         do {
-            err = wait_for(&current->pause, &current->sighand->lock, timeout_addr == 0 ? NULL : &timeout);
-        } while (err == 0);
+            err = wait_for_blocked(&current->pause, &current->sighand->lock, timeout_addr == 0 ? NULL : &timeout);
+            found = signal_take_next_locked(current, set, &info);
+        } while (err == 0 && !found);
     }
     current->waiting = 0;
 
-    // Whatever ended the wait, take what is there, as Linux's
+    // Whatever ended the wait, what was there has been taken, as Linux's
     // do_sigtimedwait dequeues once more after its timeout. A process signal
     // this thread was told to take as the timeout came would otherwise be
     // left queued with a thread that blocks it. The waited-for signals are
     // blocked again from here (Linux puts back real_blocked), so what the
     // thread cannot take any more goes to a sibling.
-    bool found = signal_take_next_locked(current, set, &info);
     group_pending_mask_changed_locked(task_wake_blocked(current) & ~set);
     unlock(&current->sighand->lock);
     signal_group_handoff();
@@ -870,7 +873,7 @@ retry:
 
     for (int i = 2; i < MAX_PID; i++) {
         struct task *task = pid_get_task_global(i);
-        if (task == NULL || task == current || !task_is_leader(task))
+        if (task == NULL || task->group == current->group || !task_is_leader(task))
             continue;
         // "Every process" is every process the caller can see, and not the
         // init of its pid namespace (kernel/pid_ns.h).

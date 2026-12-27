@@ -13,9 +13,9 @@ so a NULL check passes — editing it changes nothing.
 
 | table | entries | implemented | native dispatch | stubs |
 |---|--:|--:|--:|--:|
-| i386 | 416 | 407 | 0 | 9 |
-| amd64 | 343 | 328 | 6 | 9 |
-| arm64 / riscv64 | 325 | 281 | 7 | 37 |
+| i386 | 418 | 409 | 0 | 9 |
+| amd64 | 345 | 330 | 6 | 9 |
+| arm64 / riscv64 | 325 | 283 | 7 | 35 |
 
 riscv64 shares arm64's table: both are asm-generic ABIs with identical
 numbering (Chapter 7).
@@ -272,6 +272,8 @@ numbering (Chapter 7).
 | 281 | `sys_mq_notify` | implemented |  |
 | 282 | `sys_mq_getsetattr` | implemented |  |
 | 284 | `sys_waitid` | implemented |  |
+| 286 | `sys_add_key` | implemented |  |
+| 287 | `sys_request_key` | implemented |  |
 | 288 | `sys_keyctl` | implemented |  |
 | 289 | `sys_ioprio_set` | implemented |  |
 | 290 | `sys_ioprio_get` | implemented |  |
@@ -666,6 +668,8 @@ numbering (Chapter 7).
 | 244 | `sys_mq_notify` | implemented |  |
 | 245 | `sys_mq_getsetattr` | implemented |  |
 | 247 | `sys_waitid` | implemented |  |
+| 248 | `sys_add_key` | implemented |  |
+| 249 | `sys_request_key` | implemented |  |
 | 250 | `sys_keyctl` | implemented |  |
 | 251 | `sys_ioprio_set` | implemented |  |
 | 252 | `sys_ioprio_get` | implemented |  |
@@ -1010,9 +1014,9 @@ numbering (Chapter 7).
 | 214 | `sys_brk` | implemented |  |
 | 215 | `sys_munmap` | implemented |  |
 | 216 | `sys_mremap` | implemented |  |
-| 217 | `syscall_stub_silent` | stub (silent) | returns ENOSYS, not logged |
-| 218 | `syscall_stub` | stub | returns ENOSYS, logged |
-| 219 | `sys_keyctl` | implemented | keyctl -- matches i386 (288)/amd64 (250) |
+| 217 | `sys_add_key` | implemented |  |
+| 218 | `sys_request_key` | implemented |  |
+| 219 | `sys_keyctl` | implemented |  |
 | 220 | `sys_clone` | implemented |  |
 | 221 | `sys_execve` | implemented |  |
 | 222 | `sys_mmap_amd64` | implemented |  |

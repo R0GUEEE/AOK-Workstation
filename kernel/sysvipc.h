@@ -28,7 +28,7 @@ struct shm_ckpt {
     int32_t cpid, lpid;
     int64_t atime, dtime, ctime;
     uint32_t removed;
-    uint32_t reserved;
+    uint32_t locked;
 };
 struct shm_ckpt_region {
     uint64_t addr, pages;
@@ -109,4 +109,5 @@ static_assert(sizeof(struct ipc_perm_amd64_) == 48, "amd64 ipc_perm size");
 // content and the lock that guards it stay together. See kernel/sysvsem.c.
 struct proc_data;
 void proc_sysvipc_show_sem(struct proc_data *buf);
+void proc_sysvipc_show_shm(struct proc_data *buf);
 void proc_sysvipc_show_msg(struct proc_data *buf);

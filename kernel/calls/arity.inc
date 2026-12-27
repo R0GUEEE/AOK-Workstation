@@ -7,7 +7,7 @@ static unsigned amd64_syscall_legacy_arg_count(qword_t syscall_num) {
     // Corrected arg counts: these handlers read fewer/more args than the grouped
     // fall-through below would validate. An over-count makes the marshaller check
     // unused upper arg registers (which hold caller garbage) and SIGSYS; an
-    // under-count zero-fills a real arg. Same bug class as fchmod(91)/keyctl(250).
+    // under-count zero-fills a real arg. Same bug class as fchmod(91).
     case 200: // tkill(tid, sig) -- was grouped as 1, dropping the signal number
     case 324: // membarrier -- base ABI is (cmd, flags); the optional 3rd arg cpuid is
               // unset garbage in liburcu's 2-arg syscall(__NR_membarrier, cmd, flags)
@@ -125,7 +125,6 @@ static unsigned amd64_syscall_legacy_arg_count(qword_t syscall_num) {
     case 294: // inotify_init1
     case 225: // timer_getoverrun
     case 226: // timer_delete
-    case 250: // keyctl (sys_keyctl stub only switches on cmd; arg2-arg5 are ignored)
         return 1;
     case 4:   // stat
     case 5:   // fstat
@@ -381,10 +380,6 @@ static unsigned arm64_syscall_legacy_arg_count(qword_t syscall_num) {
     case 155: // getpgid
     case 156: // getsid
     case 166: // umask
-    case 219: // keyctl (sys_keyctl only switches on cmd; arg2-arg5 are ignored --
-              // arg2 is a pointer for KEYCTL_JOIN_SESSION_KEYRING/etc, so
-              // over-counting would validate a real 64-bit guest address the
-              // function never reads and SIGSYS login's pam_keyinit)
     case 230: // mlockall
         return 1;
     case 19:  // eventfd2
@@ -516,7 +511,6 @@ static bool syscall_legacy_args_are_scalars(enum guest_abi abi, qword_t syscall_
         case 198: // socket
         case 201: // listen
         case 210: // shutdown
-        case 219: // keyctl (sys_keyctl only switches on cmd; arg2-arg5 unread)
         case 230: // mlockall
         case 231: // munlockall
         case 258: // arm64's unused 258 (ENOSYS; riscv_hwprobe is native)
@@ -594,7 +588,6 @@ static bool syscall_legacy_args_are_scalars(enum guest_abi abi, qword_t syscall_
         case 226: // timer_delete
         case 231: // exit_group
         case 234: // tgkill
-        case 250: // keyctl (arg2-arg5 unread, as on arm64)
         case 251: // ioprio_set
         case 252: // ioprio_get
         case 253: // inotify_init

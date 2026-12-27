@@ -35,6 +35,7 @@
 #define IPC_STAT_    2
 #define IPC_INFO_    3
 #define SEM_STAT_    18
+#define SEM_INFO_    19
 #define SEM_STAT_ANY_ 20
 #define IPC_64_      0x100
 
@@ -50,6 +51,8 @@
 
 #define SEMMSL_ 32000   // max semaphores per set (Linux default)
 #define SEMVMX_ 32767   // max semaphore value
+#define SEMMNI_ 32000   // max sets
+#define SEMOPM_ 500     // max operations in one semop
 
 struct sem_entry {
     word_t val;
@@ -199,7 +202,6 @@ struct sembuf_ {
 };
 static_assert(sizeof(struct sembuf_) == 6, "sembuf size");
 
-#define SEMOPM_ 500
 
 // semop_common takes an optional deadline: NULL waits forever, otherwise the
 // wait ends at that CLOCK_MONOTONIC instant with EAGAIN. The deadline is
@@ -413,11 +415,35 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
 
-    if (cmd_base == IPC_INFO_)
-        return _EINVAL;
-
+    struct sem_set *set;
     lock(&ns->sem_lock, 0);
-    struct sem_set *set = sem_find_by_id(ns, semid);
+    if (cmd_base == IPC_INFO_ || cmd_base == SEM_INFO_) {
+        int_t sets = 0, sems = 0;
+        list_for_each_entry(&ns->sem_sets, set, slist) {
+            sets++;
+            sems += (int_t) set->nsems;
+        }
+        unlock(&ns->sem_lock);
+        // struct seminfo: its last two are the sizes of an undo and its largest
+        // value, or how many sets and semaphores there are.
+        bool use = cmd_base == SEM_INFO_;
+        const int_t info[10] = {SEMMNI_ * SEMMSL_, SEMMNI_, SEMMNI_ * SEMMSL_, SEMMNI_ * SEMMSL_, SEMMSL_,
+            SEMOPM_, SEMOPM_, use ? sets : 20, SEMVMX_, use ? sems : SEMVMX_};
+        return user_write(arg, info, sizeof(info)) ? _EFAULT : sets > 0 ? sets - 1 : 0;
+    }
+    // SEM_STAT and SEM_STAT_ANY are asked by place, not by id, for a program that
+    // goes through every set, and say which id is there.
+    const bool by_place = cmd_base == SEM_STAT_ || cmd_base == SEM_STAT_ANY_;
+    if (by_place) {
+        int at = semid;
+        struct sem_set *each;
+        set = NULL;
+        list_for_each_entry(&ns->sem_sets, each, slist)
+            if (at-- == 0)
+                set = each;
+    } else {
+        set = sem_find_by_id(ns, semid);
+    }
     if (set == NULL) {
         unlock(&ns->sem_lock);
         return _EINVAL;
@@ -610,6 +636,8 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
             if (user_write(arg, &info, sizeof(info)))
                 err = _EFAULT;
         }
+        if (err == 0 && by_place)
+            err = set->id;
         unlock(&ns->sem_lock);
         return err;
     }
@@ -678,15 +706,13 @@ int_t sys_semctl(int_t semid, int_t semnum, int_t cmd, addr_t arg) {
 // useless for finding a leak.
 void proc_sysvipc_show_sem(struct proc_data *buf) {
     struct ipc_namespace *ns = ipc_ns_current();
-    proc_printf(buf, "%10s %10s %-10s %10s %5s %5s %5s %5s %10s %10s\n",
-                "key", "semid", "perms", "nsems", "uid", "gid", "cuid", "cgid",
-                "otime", "ctime");
+    proc_printf(buf, "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n");
     lock(&ns->sem_lock, 0);
     struct sem_set *set;
     list_for_each_entry(&ns->sem_sets, set, slist) {
         if (set->removed)
             continue;
-        proc_printf(buf, "%10d %10d %-10o %10u %5u %5u %5u %5u %10lld %10lld\n",
+        proc_printf(buf, "%10d %10d  %4o %10u %5u %5u %5u %5u %10lld %10lld\n",
                     (int) set->key, set->id, set->mode & 0777, set->nsems,
                     current_uid_shown(set->uid), current_gid_shown(set->gid),
                     current_uid_shown(set->cuid), current_gid_shown(set->cgid),

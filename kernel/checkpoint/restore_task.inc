@@ -1219,6 +1219,11 @@ struct ckpt_built_tasks {
     unsigned nbuilt;
 };
 
+static struct task *ckpt_task_of(void *ctx, uint32_t pid) {
+    struct ckpt_built_tasks *all = ctx;
+    return ckpt_built(all->built, all->nbuilt, pid);
+}
+
 static struct tgroup *ckpt_group_of(void *ctx, uint32_t pid) {
     struct ckpt_built_tasks *all = ctx;
     struct task *task = ckpt_built(all->built, all->nbuilt, pid);
@@ -1294,7 +1299,7 @@ static struct task *ckpt_new_task(struct task *parent, pid_t_ pid,
         task->files = fdtable_new(3);
     }
     if (own->fs != NULL) {
-        own->fs->fs->refcount++;
+        fs_info_share(own->fs->fs); // (nothing is in an exec here)
         task->fs = own->fs->fs;
         return task;
     }
@@ -1426,7 +1431,7 @@ static int ckpt_restore_locked(const char *host_path) {
     notify_pause(true);
     file_flags_pause(true);
     struct cgroup_member *members = NULL;
-    char *sysv = NULL;
+    char *sysv = NULL, *keys = NULL;
     bool sysv_made = false;
     unsigned n_members = 0;
     // What the restore builds as it goes: the shared standard streams, the
@@ -1550,6 +1555,15 @@ static int ckpt_restore_locked(const char *host_path) {
     err = sysv == NULL ? _ENOMEM : rd(f, sysv, (size_t) h.sysv_size);
     if (err < 0)
         goto out;
+    // And the keyrings, which wait for the tasks that have them.
+    if (h.keys_size > CKPT_SYSV_MAX) {
+        err = _EINVAL;
+        goto out;
+    }
+    keys = malloc((size_t) h.keys_size + 1);
+    err = keys == NULL ? _ENOMEM : rd(f, keys, (size_t) h.keys_size);
+    if (err < 0)
+        goto out;
     if ((err = ckpt_tmpfs_restore(f, h.n_tmpfs)) < 0)
         goto out;
     ckpt_mounts_put_back(&mounts_in, true);
@@ -1655,6 +1669,7 @@ static int ckpt_restore_locked(const char *host_path) {
             struct mm *dead_mm = task->mm;
             struct fdtable *dead_files = task->files;
             struct fs_info *dead_fs = task->fs;
+            fs_info_leave(dead_fs);
             struct sighand *dead_sighand = task->sighand;
             task->mm = NULL;
             task->mem = NULL;
@@ -1756,6 +1771,8 @@ static int ckpt_restore_locked(const char *host_path) {
     struct ckpt_built_tasks all = {built, nbuilt};
     sysv_made = true;
     if ((err = sysv_ckpt_restore(sysv, (size_t) h.sysv_size, ckpt_group_of, &all)) < 0)
+        goto out;
+    if ((err = keys_ckpt_restore(keys, (size_t) h.keys_size, ckpt_task_of, &all)) < 0)
         goto out;
 
     landlock_ckpt_done();
@@ -1914,6 +1931,7 @@ out:
         cgroup_release(members[i].cgroup);
     free(members);
     free(sysv);
+    free(keys);
     if (err < 0 && sysv_made)
         sysv_ckpt_discard();
     if (err < 0 && (nbuilt > 0 || ckpt_restore_mounted_n > 0))

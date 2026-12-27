@@ -894,7 +894,7 @@ static int tty_check_change_locked(struct tty *tty, int sig) {
     if (is_current && fg_group != 0 && pgid != fg_group) {
         if (signal_is_ignored_or_blocked(sig))
             err = sig == SIGTTIN_ ? _EIO : 0;
-        else if (pgroup_is_orphaned(pgid, sid))
+        else if (pgrp_is_orphaned(pgid, sid, NULL))
             err = _EIO;
         else
             stop_pgid = pgid, err = _ERESTART;

@@ -38,13 +38,13 @@ freeze (2026-09-25); their full text is in
 - **What fanotify leaves out (2026-12-26).** It is in (kernel/fanotify.c), and 571 answers match Linux 6.18's (tests/manual/fanotify_events.c). FAN_REPORT_MNT, which tells of mounts and not of files, is refused. An event that waits to be read does not keep its mount busy, where on Linux `umount` is EBUSY until it is read and its descriptor closed; here only the descriptor counts. A change made from outside, by the Files app or by a Mac, is not told, and nor is one to a file on iosfs made by another app.
 - **A comment in SmallCLUE is out of date (2026-12-25).** `net_snapshot.c` (netLinuxName) still says AOK keeps the host's `lo0`.
 - **What overlayfs still lacks (2026-12-25).** It is in (fs/overlay.c, tests/manual/overlayfs.c and checkpoint_overlay.sh), with Linux's layout on disk, so layers can move between the two. Accepted and without effect: `index`, `metacopy`, `nfs_export`, `xino`, `volatile`, `fsync`. A bound Mac or iOS folder can be a lower layer, not the upper one. O_TMPFILE is EOPNOTSUPP on an overlay (fakefs and tmpfs have it since 2026-12-26). Seen while comparing, and true of every AOK filesystem: `trusted.*` attributes on a symlink are refused. A filesystem can be made read-only while a deleted file on it is still open, which Linux refuses (it does refuse one open for writing, tests/manual/remount_busy.c). Next step: none planned.
-- **System calls Linux has and AOK answers with ENOSYS (compared 2026-12-26).** Linux's tables are those of 7.4 (the newest number is 472, `fchroot`). Every number but the ones that end or stop the caller was called on AOK and on Linux 6.18 (arm64) or 6.12 (amd64, i386), with -1 for each argument. That finds what is absent, not what answers wrongly. The small ones that something asks for are in since 2026-12-26: `open_tree`, `open_tree_attr`, `fspick`, `statmount`, `listmount`, the four `*xattrat`, `file_getattr`/`file_setattr`, `futex_waitv` and `futex_wake`/`wait`/`requeue`, `process_vm_writev`, `process_mrelease`, `mseal`, `cachestat`, `io_pgetevents`, `fadvise64`, i386's old ones. Landlock (kernel/landlock.c) and fanotify (kernel/fanotify.c) are in too, since the same day. Left out of that group: `listns` and `fchroot` (newer than the 6.18 there is to compare with); `uselib`, `sysfs` and `remap_file_pages`, which nothing uses. The last two that 5.14 and before have are in since 2026-12-26: `quotactl_fd`, with the older `quotactl` (fs/quota.c: no AOK filesystem keeps quotas, so what they do is Linux's checking), and `memfd_secret` (kernel/memfd_secret.c). The smaller things those versions brought to calls AOK had are in too (tests/manual/linux_5_14_calls.c). *To decide:* whether AOK then says it is 5.14, the oldest kernel systemd does not call old ([distro_gap_plan.md](distro_gap_plan.md)). *Larger:* the keyrings (`add_key`, `request_key`, `keyctl`). *Large, and programs do without:* io_uring, bpf. *No use here:* loading modules, kexec, `perf_event_open`, `iopl`/`ioperm`, protection keys, shadow stacks, moving pages between memory nodes.
+- **System calls Linux has and AOK answers with ENOSYS (compared 2026-12-26).** Linux's tables are those of 7.4 (the newest number is 472, `fchroot`). Every number but the ones that end or stop the caller was called on AOK and on Linux 6.18 (arm64) or 6.12 (amd64, i386), with -1 for each argument. That finds what is absent, not what answers wrongly. The small ones that something asks for are in since 2026-12-26: `open_tree`, `open_tree_attr`, `fspick`, `statmount`, `listmount`, the four `*xattrat`, `file_getattr`/`file_setattr`, `futex_waitv` and `futex_wake`/`wait`/`requeue`, `process_vm_writev`, `process_mrelease`, `mseal`, `cachestat`, `io_pgetevents`, `fadvise64`, i386's old ones. Landlock (kernel/landlock.c) and fanotify (kernel/fanotify.c) are in too, since the same day. Left out of that group: `listns` and `fchroot` (newer than the 6.18 there is to compare with); `uselib`, `sysfs` and `remap_file_pages`, which nothing uses. The last two that 5.14 and before have are in since 2026-12-26: `quotactl_fd`, with the older `quotactl` (fs/quota.c: no AOK filesystem keeps quotas, so what they do is Linux's checking), and `memfd_secret` (kernel/memfd_secret.c). The smaller things those versions brought to calls AOK had are in too (tests/manual/linux_5_14_calls.c). *To decide:* whether AOK then says it is 5.14, the oldest kernel systemd does not call old ([distro_gap_plan.md](distro_gap_plan.md)). The keyrings (`add_key`, `request_key`, `keyctl`; kernel/keys.c) are in since 2026-12-27; what they leave out is under "What the new calls do not do". *Large, and programs do without:* io_uring, bpf. *No use here:* loading modules, kexec, `perf_event_open`, `iopl`/`ioperm`, protection keys, shadow stacks, moving pages between memory nodes.
 
 - **An amd64 guest on an x86-64 Linux host is interpreted, and slow (2026-12-27).** That host has no amd64 gadgets (`jit/gadgets-x86_64` is i386's), so a `gcc` of an empty program takes 30 s (camd, `~/aok-roots/alpine-amd64-test`), which an earlier note here took for a hang. Only the development build on such a host has it. An i386 guest there is translated.
 - **`/proc/<pid>/map_files` does not exist (2026-12-26).** Linux has a link there for each file mapping, named by its addresses; CRIU reads it. Two smaller differences from Linux in `maps`: a private mapping of `/dev/zero` has no name, and shared anonymous memory has inode number 0. Next step: none planned until something asks.
 - **What Landlock leaves out (2026-12-26).** Interface version 7, as Linux 6.18 has it, less the audit log: the flags about what to log are taken and there is no log. `xz` has been seen to use it; pacman has not been tried, and `fix-pacman.sh` in the root filesystem repository still turns its sandbox off, which builds up to 578 need. A rule keeps the inode data of an unmounted filesystem until the last program under it exits, where Linux drops the rule. A thread cannot restrict its whole process at once (version 8's flag). Next step: pacman in an Arch root, once there is one to try.
 - **`connect` with AF_UNSPEC on a connected TCP socket is EINVAL (2026-12-26).** Linux resets the connection and the socket can be used again; Darwin has no way to do that to a socket. Datagram sockets, and TCP ones with no connection, answer as Linux does (tests/manual/connect_unspec.c). No program is known to need it. Next step, if one does: a new host socket with the old one's options, put at the same descriptor.
-- **What the new calls do not do (2026-12-26).** `chattr`'s flags are kept and enforced (immutable, append-only, no-dump, no-atime; tests/manual/file_flags_kept.c), but a new file does not take `d` or `A` from its directory, and `A` does not stop times being updated. `move_mount` has neither MOVE_MOUNT_BENEATH nor MOVE_MOUNT_SET_GROUP, and nothing can be mounted inside a clone that is nowhere yet. A shared futex wake also wakes a private waiter on the same word. i386's `statx` is still ENOSYS (an old dpkg problem on APFS, fs/stat.c), so an i386 program cannot get the unique mount id `statmount` wants.
+- **What the new calls do not do (2026-12-26).** Keyrings hold the types programs make (`keyring`, `user`, `logon`), not `asymmetric`, `encrypted` or `trusted`; a key that is not there is not asked of `/sbin/request-key`, so `request_key` with a callout says what Linux says where that program is not installed; and persistent keyrings, `KEYCTL_DH_COMPUTE`, public key operations and watches are EOPNOTSUPP. Another user namespace's keys are left out of a saved session. `chattr`'s flags are kept and enforced (immutable, append-only, no-dump, no-atime; tests/manual/file_flags_kept.c), but a new file does not take `d` or `A` from its directory, and `A` does not stop times being updated. `move_mount` has neither MOVE_MOUNT_BENEATH nor MOVE_MOUNT_SET_GROUP, and nothing can be mounted inside a clone that is nowhere yet. A shared futex wake also wakes a private waiter on the same word. i386's `statx` is still ENOSYS (an old dpkg problem on APFS, fs/stat.c), so an i386 program cannot get the unique mount id `statmount` wants.
 - **SmallCLUE's `cp -a` leaves attributes and ACLs behind (2026-12-26).** On any filesystem: a file with an ACL or a `security.capability`, copied by `/usr/local/bin/cp -a` (which is ours wherever native-links.sh has run), has neither after. GNU's `/bin/cp -a` keeps both, on the same mount. `mv` between filesystems is likely the same, not tried. Next step: carry `listxattr`'s names across for `-a` and `--preserve=xattr`, as GNU does.
 - **What is left of the socket options (2026-12-26).** Every number at every level was asked of AOK and of Linux 6.18, on TCP, UDP, local and netlink sockets, and what was missing is in (fs/sock/opttab.c, tests/manual/sockopt_table.c). Refused when turned on, because taking them would promise something that does not happen: UDP_SEGMENT, UDP_CORK and UDP_ENCAP, IP_MINTTL and IPV6_MINHOPCOUNT, IP_CHECKSUM, IP options in a packet, TCP_SAVE_SYN, TCP_TX_DELAY, TCP_REPAIR, SO_ZEROCOPY, SO_TIMESTAMPING, SO_PEEK_OFF, IPv6's 2292 forms. Kept and said back, with nothing behind them: IP_FREEBIND (a bind to an address that is not ours still fails), IP_TRANSPARENT, SO_MAX_PACING_RATE, IPv4's TTL and TOS of an IPv6 socket. Not there: what came after 5.10 and nothing asks for (SO_RCVPRIORITY, SO_PASSRIGHTS, IP_LOCAL_PORT_RANGE). SO_PEERGROUPS gives the groups the process has now, Linux those it had when it connected. Next step, if a program wants one: UDP_SEGMENT, which QUIC servers use, by sending the pieces one at a time.
 - **What cgroup2 still lacks (2026-12-26).** `cgroup.freeze`, `cgroup.kill`, `cpu.max` with its burst, `memory.high`, `memory.max`, `memory.swap.max`, `pids.max` and `cgroup.max.*` are real now (kernel/cgroup.c, kernel/cgroup/cpu.inc, tests/manual/cgroup_freeze_kill.c, cgroup_cpu.c, cgroup_memory.c and cgroup_pids.c). Absent, because AOK could take the setting and not keep it: `cpu.weight` and `cpu.idle` (the host schedules the threads), `memory.low` and `memory.min`, the pressure files, every io file, threaded cgroups. A native program's own host threads are not counted or held by `cpu.max`. Not charged to `memory.max`: pages of files, files on a tmpfs, and what native programs allocate. `memory.peak` is the most that was seen, not the most there was. A timed futex wait, `sigtimedwait`, `semtimedop` or SO_RCVTIMEO wait starts its timeout again after a freeze. Rogue sent a patch against b97ce2fae with several of these (2026-12-25, `aok-kcl`, read and not run). `pids.max` was the part worth having, and is in, written here and measured against Linux 6.18. In what is left of it, /proc/pressure is always 0 and the io limits are stored and not enforced. Its overlayfs marks deletions the way container images do, not as Linux's overlayfs does, so ours stays.
@@ -142,7 +142,7 @@ freeze (2026-09-25); their full text is in
 - **waybar logs `basic_string::_M_create` at start-up (bip, Wayfire, 2026-10-03).** A caught C++ length_error, printed between "Using CSS file" and "Output detection done: HEADLESS-1 ()" in `waybar -l debug`; the bar, its modules and the Apps/wofi button all work. Find which call throws (lldb `break set -E c++` on the CLI, or `catch throw` in gdb on device): the empty output description is the first suspect, a /proc or /sys read with a size AOK reports differently the second. Check whether labwc's waybar logs it too.
 - **Bundle arm64 builds of the desktop's own programs, with their libraries (user, 2026-10-03).** /AOK/bundled (tools/build-bundled.sh, fs/aok-bundled.manifest) carries guest binaries built ahead of time, per distro release + CPU (devuan6-aarch64: the faster wf-panel) and per libc + CPU (the release guard and pixman shim), which setup scripts link instead of compiling. Idea: carry arm64 builds only -- arm64 is the fastest guest -- with the libraries they need, so no root has to compile anything; an x86_64 root could then run the arm64 build too, if a guest can exec an arm64 program from a non-arm64 root (check how AOK picks the emulator per exec, and what ld.so/libc the program finds). Today x86_64 roots build the faster wf-panel themselves or pick waybar. (The other half of this entry, a Wayland stack for the native root under /AOK/bundled, was done differently on 2026-11-22: the desktop runs from a second root, docs/native_wayland_plan.md.)
 - **Native mode's Wayland root: what the first version left (2026-11-22, docs/native_wayland_plan.md).** (1) The GPU path: setup-gpu.sh goes through the same hand-off and /dev is bound in, but nobody has run Venus/zink from the Wayland root. (2) No gate test runs a session: the CLI recipe (a native root, a Devuan arm64 desktop root at /AOK/roots/W through ISH_FAKE_MNT2, `setup-native-wayland.sh --root W --no-desktop`, then start-wayland.sh through su) is in the plan and was run by hand; the gate has no desktop root. (3) An account added to the native root later is not added to the Wayland root until setup-native-wayland.sh is run again (`--user`); Add User could do it. (4) Removing the Wayland root in Filesystems leaves /etc/aok-wayland-root naming it; the scripts say what to do, but nothing clears it.
-- **A native-dash background job held its caller's ssh session open (2026-10-02).** On bip, `setsid wf-panel > log 2>&1 < /dev/null &` inside a script run by `ssh host 'sh script'` (native dash) kept the ssh connection open after the script exited: the job's fork-handoff child (`script --aok-fork N`, now an exec stand-in for setsid) was still alive and evidently held the session's stdout pipe, though the job's own stdout was redirected. On Linux the connection closes when the script exits. Suspect fds the relaunched child inherits from the parent dash beyond 0-2 (its saved copies at 10+, or descriptors not marked close-on-exec). Repro: the above against any native-dash guest over ssh; `ls -l /proc/<child>/fd` shows which.
+- **Native zsh gave its own descriptors to what it started; fixed, and waiting to be pushed (2026-12-27).** `f() { daemon & }; f > log 2>&1 < /dev/null` left the daemon holding the shell's stdout, so an ssh session or a `$( )` waited for it to end (first seen on bip on 2026-10-02 and put down to native dash, which no longer does it). The fix is in deps/zsh, commit 4e39afeef on the local branch `pending-fds`, not pushed to emkey1/zsh. With it: a coprocess is reached from a subshell and from a program (`cat file >&p`). To land: push it, move the submodule, and take tests/manual/native_zsh_fork_state.sh from the local branch `pending-zsh-fds`.
 - **Distro roots lose the app terminal's utmp record to the guest's boot.** Found 2026-10-02 on the M4's Devuan6-arm64: util-linux login (the app's `login -- mke`, pid 3, pts/1) did write USER_PROCESS to utmp and wtmp at 16:38:50, and the guest's early boot reset utmp four seconds later (bootmisc truncates /var/run/utmp, and /run can be a fresh tmpfs), so `who` showed only the Wayland foot terminal. The app opens its terminal before the guest's early boot runs -- the same race start-wayland.sh repairs for /tmp (aok_repair_after_early_boot). Native roots are not affected (SmallCLUE's init keeps logins newer than the boot). Options: (a) once the early boot is over, restore live sessions to utmp from wtmp -- a USER_PROCESS since boot whose pid is alive and has no later DEAD_PROCESS on its line -- run by something that outlives early boot (a small native helper the app starts with the terminal, or a profile.d snippet AOK writes per boot that checks once and exits); (b) have the app's terminal login re-record itself after early boot. Whatever is chosen must write the guest's layout (utmp_rec.c's rules) and take the same fcntl lock glibc does.
 - **Xfce's desktop draws no backdrop (setup-xfce.sh, 2026-10-02).** On 2026-11-04 a backdrop did draw, on Alpine 3.24 in the CLI with ISH_DISPLAY_GPU=0, so check whether this is left on Devuan or on the GPU; a 562 tester's screenshot of the same session on a phone is black. In the Xfce 4.20 Wayland session (labwc --session xfce4-session, start-wayland.sh) xfdesktop draws its icons but no background at all: black behind them, on the M4 and in the CLI. Established: not the image -- an SVG (with librsvg2-common's loader registered), a JPEG (xfce-blue.jpg) and a solid colour (image-style 0, rgba1 set) all stay black, set live with xfconf-query; the settings are read (xfconf-query lists /backdrop/screen0/monitorHEADLESS-1/workspace0/... as set, single-workspace-mode true), and wlr-randr names the output HEADLESS-1 with "Make: (null)". xfdesktop never wrote monitor keys of its own, which suggests libxfce4windowing found no monitor it could match (null make/model on the headless output). Separately, Debian's xfdesktop defaults to /usr/share/backgrounds/xfce/xfce-x.svg, which Debian does not ship. Next: run xfdesktop with G_MESSAGES_DEBUG=all and XFDESKTOP_DEBUG, check what XfwScreen reports for monitors under labwc headless, and compare labwc on camd (real Linux) with the same headless output; if it is the null make/model, the headless backend's output description (or the app's wlr-randr call) may be where to give it one.
 - **Shortcuts Run Command: what the 2026-10-02 list left (1, 2 and 5 fixed for 563, de2f52f93).** (3) **"Run as default user" with no uid-1000 account runs commands as root** (headlessCommandAccountName returns nil, app/AppDelegate.m); the intent's description overstates it, though the Settings footer covers it. (4) The su error text promises failure "if that account cannot log in" (GuestCommandRunner.m), but only a missing /bin/su fails; su's own refusal comes back as output. (6) A failed headless boot is cached by ensureBooted's dispatch_once until the app relaunches, and the error says "Open AOK-Workstation once to finish setup"; ensureBooted's _EAGAIN (the app is waiting for the user to choose a session to resume) is reported as "could not boot (error -11)" too. (7) Background boot resumes the newest saved session without asking: intended, documented. (3), (4) and (6) are wording, and the strings are translated into nine languages (app/Localizable.xcstrings), so each change needs its translations.
@@ -295,20 +295,6 @@ freeze (2026-09-25); their full text is in
 
 ## Diagnosed, not fixed
 
-### The arm64 JIT's MOPS end state is not the architecture's, and arm64_mops checks it
-
-Found 2026-10-18 running `tests/manual/arm64_mops.c` in AOK VM's guests (aok-vm aok/cputest), where QEMU fails it with `-cpu max` and the M5 under HVF has no MOPS to answer.
-
-**Established.** QEMU implements the Arm ARM's option A, and the Arm ARM's CPYP/CPYM/CPYE text was read for both options. `jit/arm64_mops.c`'s comment claims that after the triple Xd and Xs have always advanced by the original Xn, "the same under both of the architecture's register options". That is true of a forward copy only.
-- **Backward CPY.** Option A leaves Xd and Xs unchanged, at the start addresses, while Xn counts down. Option B moves them down to the start. Either way they end at the start; our gadget (`control.S`, "Xd and Xs advance once everything is done") ends at start + n.
-- **A count with bit 63 set.** The prologue saturates it to 0x7FFFFFFFFFFFFFFF, so the copy or set runs until it faults. Ours does nothing and leaves Xn 0.
-- **Xn mid-operation.** Option A's forward Xn is negative (-remaining). The test's "cpyf fault: Xn is what is left from the hole" assumes a positive count, which is option B's format.
-- **The test's cpuinfo read.** It reads `/proc/cpuinfo` 512 bytes per `fgets`, so " mops" past byte 512 of a long Features line (QEMU max's is over 600) is not seen.
-
-Nothing reads the end registers after a triple (glibc keeps its own copy of the destination), so no program is known to be affected. A program passing a negative size would fault on hardware and silently do nothing here.
-
-**Next step.** Make the gadget end a backward CPY with Xd and Xs at the start, and saturate a negative count. Then make `arm64_mops.c` check the architecture: the end registers by direction, Xn's magnitude, and a fault for the negative count (or drop that case). Read cpuinfo with a larger buffer or by Features token. AOK VM's copy of the test changes with it.
-
 ### A native bash ignored SIGKILL (unconfirmed, seen once)
 
 While reproducing the above, a `/AOK/native/bash` at pid 16 survived
@@ -346,10 +332,12 @@ divergences, each judged not worth its cost yet.
 - dup'd fds registered in one epoll, one `EPOLLET` and one not, share a host
   watch that has to be level-triggered for the level one, so the edge-triggered
   one behaves level-triggered (`poll_fd.host_edges` stays false for both).
-- A SEQPACKET `MSG_PEEK` does not deliver the message's `SCM_RIGHTS`; the real
-  read does. Linux clones the descriptors for a peek. AOK's unix datagrams
-  behave the same way, on purpose (see the peek comment in
-  `sys_recvmsg_guest_abi`).
+- A `MSG_PEEK` on a unix STREAM socket does not deliver the message's
+  `SCM_RIGHTS`; the real read does. Linux gives the peek descriptors of its own,
+  and so does AOK on datagram and SEQPACKET sockets (tests/manual/
+  unix_peek_fds.c), whose messages say which parcel is theirs. On a stream only
+  the host's control data says it, and Darwin disturbs that when it is peeked at
+  (see the peek comment in `sys_recvmsg_guest_abi`).
 
 **Next step**: none until a program is seen to need one of them.
 
@@ -406,53 +394,13 @@ it has to work the other way round: the child would have to be told that the
 command it is about to parse has already been announced, which is a property of
 that one re-launch site rather than a count.
 
-### atop's accounting daemon wedges boot, and nothing after it starts
-
-Reported from a device 2026-09-03. Symptom looks like broken networking --
-`ssh` to the guest is refused on every route -- and the console shows
-`receive NETLINK family, errno -2` on boot. Neither is the actual fault.
-
-The thread dump names it exactly. `atopacc` sits in `ppoll` with a NULL
-timeout, so it waits forever with nothing able to wake it; `S01atop` and `rc`
-are both parked in `wait4` behind it. Every init script ordered after
-`S01atop` therefore never runs, and sshd is one of them. The connection is
-refused because sshd was never started, not because networking is broken.
-
-The netlink line is the same event seen from the other end. AOK's generic
-netlink controller (fs/sock.c, around the `GENL_FAMILY_TASKSTATS_` block)
-implements exactly one family, `TASKSTATS`, because iotop is the consumer it
-was written for and iotop hard-exits without it. atop's accounting daemon
-asks for its own `netatop` family instead, correctly gets ENOENT, and then
-blocks rather than giving up.
-
-**The interesting half is why it blocks.** A real Linux without the netatop
-module returns the same ENOENT and atop copes there, so the divergence is not
-the missing family. The likely cause is that AOK's netlink socket never
-becomes readable and never reports an error after a failed family lookup, so
-a poll on it has nothing to return -- worth confirming before fixing, since
-the fix differs depending on whether the socket should report POLLERR or the
-lookup should fail the socket outright. **Unverified.**
-
-Not a regression: atop is newly added to that root's boot sequence, so this
-is the first time the path has been exercised. Removing `S01atop` restores
-boot and sshd. Implementing the `netatop` family is NOT the fix -- a guest
-that blocks forever on a family a real kernel also refuses is the bug.
-
 ### FUSE keeps names and attributes; what is still asked for too often
 
 Names and attributes are kept for as long as the daemon says since 2026-12-25
-(`fs/fuse/names.inc`, `tests/manual/fuse_names.c`). Left:
+(`fs/fuse/names.inc`, `tests/manual/fuse_names.c`), and one system call asks about
+a name once whatever the daemon says since 2026-12-27 (a native program's calls,
+which AOK does not count, still ask for each step). Left:
 
-- **`readdirplus`.** It returns each entry's attributes with its name, which is
-  what makes `ls -l` one request instead of one per entry. There is somewhere to
-  keep them now. Next step: ask for it on the first read of a directory, as
-  Linux's adaptive mode does, and take each entry in with `fuse_name_enter`.
-- **A name that does not exist is looked up three times, not once.** One
-  `stat` of one sent nine requests before; Linux sends one. The walk is repeated
-  after a failed lookup, and ENOENT is not remembered, on Linux either.
-  The repeat is also what kept a poke's spurious EINTR on a FUSE request from
-  reaching the guest before `wait_for_blocked`, so find out what it is for before
-  removing it.
 - **A mapping and `read()` are coherent only at sync points.** `mmap` is backed
   by a per-nodeid host stand-in for the page cache (see the chapter), while
   `read`/`write` go straight to the daemon. Linux's page cache makes the two
@@ -1006,15 +954,17 @@ measured:
 - A native program's handlers run in the order their signals are taken:
   `nlibc_deliver_signals_count` calls each as it takes it. A translated
   guest, like Linux, stacks a frame per signal, so the LAST one taken runs
-  first.
+  first. Left on purpose (2026-12-27): it would mean taking them all before
+  running any, and a handler that jumps out, as a shell's SIGINT handler does,
+  would lose the rest.
 - A stop or continue signal the kernel sends to one thread while holding
   pids_lock (ptrace's attach SIGSTOP, a resume's signal) cancels the other
   kind on that thread's queue and the process's, not on the other threads'
   own queues: `send_signal` has no thread list. tkill, tgkill and
   rt_tgsigqueueinfo do reach every thread (`signal_prepare_stop_cont_threads`).
-- kill(-1) skips only the calling thread (`kill_everything`); Linux skips
-  the caller's whole thread group, so a non-leader thread's kill(-1) also
-  signals its own process here.
+  Only an attach differs from Linux by it (a resume's signal is not sent there,
+  so it cancels nothing), and only for a SIGCONT that waits, blocked, on another
+  thread's own queue.
 
 ### Stop and continue notices: what is still open
 
@@ -1055,34 +1005,11 @@ Found alongside, by reading, not measured:
   their next pass through handle_interrupt -- one blocked in a syscall only
   when that call returns. Linux stops every thread first and announces the
   stop from the last (task_participate_group_stop), so a parent told
-  CLD_STOPPED can find threads here still in R or S where Linux shows T.
-- The notices carry si_utime and si_stime 0; Linux fills in the child's CPU
-  times.
+  CLD_STOPPED can find threads here still in R or S where Linux shows T. (20
+  processes with a spinning, a sleeping and a reading thread were all in T when
+  the notice was read, 2026-12-27.)
 
-### The orphaned-group test has two copies, and neither skips what Linux does
-
-Found 2026-09-23 by reading, while adding the orphaned-group rule's
-per-child case; not measured. Linux has one test, `will_become_orphaned_pgrp`,
-for exit and for the terminal (`is_current_pgrp_orphaned`, which makes a
-background read or write EIO rather than a stop). AOK has two --
-`pgrp_is_orphaned_locked` in kernel/exit.c and `pgroup_is_orphaned` in
-kernel/group.c, which fs/tty.c's `tty_check_change_locked` calls -- and
-they differ from Linux and from each other:
-- The terminal's copy counts a zombie member, and one init has adopted, as a
-  way back into the session. Linux skips both (`exit_state &&
-  thread_group_empty`, `is_global_init`); only the exit copy skips init.
-- The exit copy skips a member whose leader thread is `exiting` even while
-  its other threads run. Linux counts that process until its whole thread
-  group is gone, so a group whose only way back is a process whose main
-  thread called `pthread_exit` is orphaned here and not there.
-
-**Next step:** one helper in kernel/group.c, walking the group's pgroup list
-(complete now that setpgid files a joiner there), with Linux's two skips,
-for both callers. Tests against camd: a background read from a group whose
-only way back is a zombie member (EIO on Linux), and the `pthread_exit`
-way back above.
-
-### PI futexes: the requeue half, and no inheritance
+### PI futexes: no inheritance
 
 FUTEX_LOCK_PI, LOCK_PI2, TRYLOCK_PI and UNLOCK_PI are implemented (kernel/
 futex.c, 2026-10-02; tests/manual/futex_pi.c, which Linux 6.12 passes on camd
@@ -1098,36 +1025,11 @@ Linux -- got ENOSYS, so PTHREAD_PRIO_INHERIT mutexes were refused at init
 
 Left:
 
-- **FUTEX_WAIT_REQUEUE_PI is still ENOSYS, and FUTEX_CMP_REQUEUE_PI is wrong**
-  (seen 2026-09-25): it compares `*uaddr1` against `val`, the wake count,
-  where Linux compares `val3`, and it wakes no one where Linux takes the PI
-  lock for one waiter. Nothing current calls either -- glibc's condvars
-  stopped in 2.25, musl never did -- so rewrite them on futex_lock_pi's
-  waiter queue only when a caller turns up. Its waiters do keep their
-  futex's reference when moved (`futex_requeue_waiters`).
 - **No inheritance.** iSH has no scheduler priority to donate -- realtime
   classes are refused with EPERM (kernel/resource.c) -- so the boost is a
   no-op by design, not an omission.
 - A PI waiter re-checks its owner every 50 ms (and at once when the owner
   exits, futex_exit_pi); Linux has the owner's task pin a pi_state instead.
-
-### tmpfs size= is accepted and not enforced
-
-Measured 2026-09-01. `mount -t tmpfs -o size=1M` takes the option and then
-lets the filesystem grow without limit: 4 MiB written to a size=1M mount with
-no ENOSPC, where Linux accepts 1044480 bytes and then fails. It matters more
-here than on a desktop -- an unbounded /tmp or /dev/shm is host memory on a
-device with a jetsam budget.
-
-The obstacle is accounting, not the check. `tmpfs_file_resize(inode, size)`
-takes no mount, and `struct tmp_inode` has no way back to one, so there is
-nowhere to add up a mount's bytes. `tmpfs_statfs` already walks the whole tree
-with `tmpfs_count_tree` to answer df, which is fine once per statfs and
-hopeless per write. The fix is a per-mount used-bytes counter that
-`tmpfs_file_resize` and the write path adjust, which means giving the inode a
-pointer to its mount's accounting (set at creation, since every inode is
-created under a known parent) and threading it through the four resize call
-sites.
 
 ### A directory walk still costs more per entry the larger the directory
 
@@ -1195,11 +1097,6 @@ pid table on every stat. Linux reports 219 for /proc and 9 for /proc/<pid>;
 2 is the honest floor, and no longer 0, which is what a deleted inode looks
 like.
 
-**System V shared memory segments are not listed**: /proc/sysvipc/shm is its
-header alone and shmctl has no SHM_STAT/SHM_INFO, so `ipcs -m` shows nothing
-even while segments exist (kernel/ipc.c implements them). Semaphores and
-message queues are listed for real.
-
 **`/proc/meminfo`'s Shmem, AnonPages and Mapped are not Linux's figures.**
 Since 2026-09-25 they are counters (`class_entries` in struct mem), so a read no
 longer walks every page of every address space -- 0.5 ms alone and 54 ms beside
@@ -1265,21 +1162,12 @@ buffer, the way tmpfs FIFOs already have one. That is a large change (pipes
 are handed to native code and to the host across `exec`), so it is recorded
 rather than attempted here.
 
-### Three file-mapping behaviours that need what the memory model does not keep
+### Two file-mapping behaviours that need what the memory model does not keep
 
 Measured against Linux 6.12 on 2026-09-01, alongside the mmap conformance work
-that closed seven of the group (`tests/manual/mmap_conventions.c`). These three
-were left because each needs state `emu/memory.c` does not carry, not because
-the behaviour is in doubt.
-
-**`MADV_DONTNEED` on a MAP_PRIVATE FILE mapping keeps the COW copy.** Linux
-drops the private page so the next read comes back from the file: write 'Z'
-over a file byte 'A' through a private mapping, `madvise(MADV_DONTNEED)`, read
-again, and Linux gives 'A'. AOK gives 'Z'. `kernel/mmap.c` already handles the
-anonymous case (jemalloc depends on it) and says so in a comment; the file case
-needs the page's ORIGIN to still be reachable after the copy-on-write, and a
-`struct pt_entry` that has been written keeps only the private copy. Doing it
-properly means remembering the file-backed `struct data` per COW page.
+that closed seven of the group (`tests/manual/mmap_conventions.c`). The third,
+`MADV_DONTNEED` on a private file mapping, is done since 2026-12-27
+(`tests/manual/madvise_private_file.c`).
 
 **A load or store past EOF does not SIGBUS if its host page holds any of the
 file.** Linux faults at guest-page granularity; the host pages a file in at its
@@ -1294,12 +1182,9 @@ fault handler would have to know the backing file's current size at fault
 time, which means carrying the file identity into the page fault path rather
 than just the host memory.
 
-**`remap_file_pages` is ENOSYS.** Linux has emulated it over mmap since 3.16
-and a linear remap returns 0. Linux's emulation is a `MAP_FIXED` shared mapping
-of the same backing over the subrange at the new offset. Lazy reservations are
-no obstacle: every page-table entry already carries its own `data` and
-`offset`, and a large shared anonymous mapping that is still reserved can be
-materialised first, as `mprotect` does. What is missing is the syscall itself.
+**`remap_file_pages` is ENOSYS**, and stays so: nothing uses it (the call
+comparison of 2026-12-26). Linux emulates it with a `MAP_FIXED` shared mapping of
+the same backing over the subrange at the new offset.
 
 ### File pages past EOF: what the guarded copies leave
 
@@ -1647,14 +1532,6 @@ rows actually added, so the two styles cannot drift apart again -- the same
 bug will recur the next time a button is added to one branch and not the
 other.
 
-### Two gaps in the exec rules for set-id programs
-
-Neither has a test:
-- **Shared filesystem context:** Linux's third unsafe-exec condition, a
-  `CLONE_FS` shared with a process outside this one, is not modelled.
-- **`#!` interpreters:** Linux honours an interpreter's own set-id bits, and
-  AOK does not.
-
 ### Tracing a native program: what a tracer still cannot see
 
 Found 2026-09-25 while fixing gdb's `startup-with-shell` under
@@ -1859,44 +1736,6 @@ does not cover the desktop, plus a key command. Cmd+S matches shell mode and
 looks free there: DisplayRFBView forwards only Cmd+= + - 0 to the guest, and
 deliberately not Cmd+letter. Confirm it does not also reach the Wayland
 session before claiming it.
-
-### The signal waits can still be poked into EINTR
-
-**Established (2026-09-17).** The address-space barrier
-(`task_poke_shared_mem`) skips a task that is `io_block`, but it can read the
-flag a moment before a task entering a blocking call sets it. The poke then
-lands inside the wait, and `wait_for` reports it as `_EINTR` with no signal
-pending. Seen unforced once in several hundred tries: an `inotify` read on the
-Devuan arm64 root came back EINTR at 0ms with no handler run, while a sibling
-thread mapped memory. `ISH_TEST_POKE_BLOCKED_TASKS=<comm prefix>` forces the
-race (kernel/task.c).
-
-Forced, it failed every wait that trusted `io_block` alone, and all of those
-outside kernel/signal.c are now on `wait_for_blocked` (util/sync.c), which
-treats a bare poke as a spurious wakeup: `eventfd`, `inotify` and `timerfd`
-reads, pty reads and writes, FIFO opens, reads and writes (tmpfs FIFOs in
-fs/fifo.c; a host FIFO's open retries in fs/real.c), `F_SETLKW`, `flock`, the
-kmsg wait and the `/dev/fuse` read. `tests/manual/blocked_wait_state.c` checks
-thirteen of them, and run with the knob it failed all thirteen before the
-change and passes after.
-
-**Still open: pause, rt_sigsuspend, rt_sigtimedwait and the signalfd read**, all
-in kernel/signal.c, which was being rewritten for the restart record when the
-rest landed. Forced, `rt_sigtimedwait` returned EINTR within milliseconds.
-Only signalfd can take `wait_for_blocked` as it is, because its loop re-reads
-the signals first. The other three cannot:
-- `rt_sigtimedwait` waits for signals it has BLOCKED. Their arrival shows up
-  only as the interruption mark a poke also leaves, which
-  `task_wake_signal_pending` does not count. Its loop is
-  `do wait_for(...) while (err == 0)`, with no look at the set, so a spurious
-  wakeup would wait on past the signal. It needs to check the set on every
-  pass first.
-- pause and rt_sigsuspend loop until `wait_for` says `_EINTR`, so they need the
-  same predicate inside the loop rather than a different wait.
-
-**Next step.** Once the restart-record work in kernel/signal.c has landed,
-restructure those loops as above. Then add the four calls to
-`blocked_wait_state`'s knob-driven checks.
 
 ### A task blocked OPENING a FIFO still cannot be frozen if its wake is lost
 

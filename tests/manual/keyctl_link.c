@@ -1,13 +1,9 @@
 // keyctl(KEYCTL_LINK, ...) must not ENOSYS: systemd-executor's setup_keyring()
 // runs this for every service with the default KeyringMode=shared (link the
 // user keyring into the freshly joined session keyring), right after
-// KEYCTL_JOIN_SESSION_KEYRING. kernel/misc.c's sys_keyctl is a stub with no
-// real keyring backing store, but it already treats KEYCTL_JOIN_SESSION_KEYRING/
-// KEYCTL_GET_KEYRING_ID/KEYCTL_SETPERM as no-op successes -- KEYCTL_LINK was
-// missing from that list and fell to the default ENOSYS, so every service
-// spawn logged "Failed to link user keyring into session keyring: Function
-// not implemented" (non-fatal via log_error_errno but part of a fatal
-// sequence for units like tmp.mount that route through the KEYRING step).
+// KEYCTL_JOIN_SESSION_KEYRING. It once did here, and every service logged
+// "Failed to link user keyring into session keyring: Function not implemented".
+// What keyrings do beyond that is keyrings.c's.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>

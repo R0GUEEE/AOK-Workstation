@@ -228,6 +228,12 @@ f_gadget bl, f_bl, _, _, _, _, _
 // brought up to date after each span: a fault exits INT_PF with pc at this
 // instruction and the registers describing what is left, so it restarts
 // where it stopped. NZCV ends 0000, as option A leaves it.
+// A copy that has to go backward (CPY, the destination above an overlapping
+// source) ends with Xd and Xs where they were, one that went forward with both
+// past the end. When a fault leaves less of a backward one than the distance
+// between the two, the prologue would no longer see an overlap and would go
+// forward, so the fault is the main's: a CPYM or CPYE with anything left is
+// backward.
 // Code stream: [insn][orig_ip].
 
 // \out = host pointer for guest \addr if the TLB entry's \field holds its
@@ -320,7 +326,15 @@ f_gadget bl, f_bl, _, _, _, _, _
     strb w13, [x16, x11]
     add x16, x16, x14
     sturb w17, [x16, #-1]
-7:  add x22, x22, x14          // Xs += n
+7:  tbz x8, #26, 71f           // CPYF*
+    ubfx x11, x8, #22, #2
+    cbnz x11, 72f              // the rest of a backward one
+    sub x11, x15, x22
+    sub x11, x11, #1
+    sub x12, x14, #1
+    cmp x11, x12               // 0 < dst - src < n
+    b.lo 72f
+71: add x22, x22, x14          // Xs += n
     str x22, [x10, x21, lsl #3]
     b 1f
 
@@ -360,7 +374,7 @@ f_gadget bl, f_bl, _, _, _, _, _
 
 1:  add x15, x15, x14          // Xd += n, Xn = 0
     str x15, [x10, x20, lsl #3]
-    str xzr, [x10, x9, lsl #3]
+72: str xzr, [x10, x9, lsl #3]
 8:  add _ip, _ip, #16
     str wzr, [_cpu, #CPU_nzcv]
     gret
@@ -372,14 +386,18 @@ f_gadget bl, f_bl, _, _, _, _, _
     and x20, x8, #0x1f         // Rd
     ubfx x21, x8, #16, #5      // Rs
     mov x22, x9                // Rn
-    // Xn is the byte count; the architecture takes it as signed and caps
-    // it, so a "negative" count means nothing to do. (Option B's negative
-    // intermediate counts never exist here: the prologue finishes.)
-    cmp x14, #0
-    b.gt 10f
-    str xzr, [x26, x22, lsl #3]
-    b 89f
-10: ubfx x11, x8, #22, #2      // op1: 3 = SET
+    // The prologue caps the count: at 2^63-1, or 2^55-1 for CPY. A "negative"
+    // one runs until it faults.
+    ubfx x11, x8, #22, #2      // op1: 3 = SET
+    mov x12, #0x7fffffffffffffff
+    cmp x11, #3
+    b.eq 10f
+    tbz x8, #26, 10f
+    cbnz x11, 21f              // CPYM, CPYE: the rest of a backward one
+    mov x12, #0x007fffffffffffff
+10: cmp x14, x12
+    csel x14, x14, x12, ls
+    str x14, [x26, x22, lsl #3]
     cmp x11, #3
     b.ne 20f
 
@@ -422,11 +440,10 @@ f_gadget bl, f_bl, _, _, _, _, _
     cmp x11, x14
     b.hs 30f
 
-    // backward: from the end, shrinking Xn only; Xd and Xs advance once
-    // everything is done, so what a fault leaves is the untouched prefix
-    mov x23, x14                // total
+    // backward: from the end, shrinking Xn only, so what a fault leaves is
+    // the untouched prefix
 21: ldr x14, [x26, x22, lsl #3]
-    cbz x14, 28f
+    cbz x14, 89f
     ldr x16, [x26, x21, lsl #3]
     add x16, x16, x14           // source end
     ldr x15, [x26, x20, lsl #3]
@@ -442,14 +459,14 @@ f_gadget bl, f_bl, _, _, _, _, _
     csel x24, x11, x14, lo      // this span
     sub x7, x16, x24
     bl a64_xlate_r
-    cbz x7, 91f
+    cbz x7, 94f
     mov x4, x7
     ldr x15, [x26, x20, lsl #3]
     ldr x11, [x26, x22, lsl #3]
     add x15, x15, x11
     sub x7, x15, x24
     bl a64_xlate_w
-    cbz x7, 92f
+    cbz x7, 95f
     mov x3, x7
     mov x5, x24
     bl mops_copy_back
@@ -457,13 +474,6 @@ f_gadget bl, f_bl, _, _, _, _, _
     sub x11, x11, x24
     str x11, [x26, x22, lsl #3]
     b 21b
-28: ldr x11, [x26, x20, lsl #3]
-    add x11, x11, x23
-    str x11, [x26, x20, lsl #3]
-    ldr x11, [x26, x21, lsl #3]
-    add x11, x11, x23
-    str x11, [x26, x21, lsl #3]
-    b 89f
 
     // forward, a span at a time, all three registers kept current
 30: ldr x14, [x26, x22, lsl #3]
@@ -502,6 +512,20 @@ f_gadget bl, f_bl, _, _, _, _, _
 89: str wzr, [_cpu, #CPU_nzcv]
     gret
 
+94: mov w12, #0                 // a fault going backward: whose is it
+    b 96f
+95: mov w12, #1
+96: ldr x8, [_ip, #-16]
+    ubfx x11, x8, #22, #2
+    cbnz x11, 93f
+    ldr x11, [x26, x20, lsl #3]
+    ldr x13, [x26, x21, lsl #3]
+    sub x11, x11, x13
+    ldr x14, [x26, x22, lsl #3]
+    cmp x11, x14
+    b.lo 93f                    // the prologue's still
+    add x19, x19, #4
+    b 93f
 91: mov w12, #0                 // a read fault
     b 93f
 92: mov w12, #1

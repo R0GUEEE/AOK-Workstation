@@ -81,6 +81,14 @@ static bool handle_asm_generic_native_syscall(struct cpu_state *cpu, qword_t sys
     case 433: // fspick(dfd, path, flags)
         result = (dword_t) sys_fspick_guest((fd_t) raw_args[0], raw_args[1],
                 (dword_t) raw_args[2]); break;
+    case 217: // add_key(type, desc, payload, len, keyring)
+        result = (dword_t) sys_add_key_guest(raw_args[0], raw_args[1], raw_args[2], raw_args[3],
+                (int_t) raw_args[4]); break;
+    case 218: // request_key(type, desc, callout, keyring)
+        result = (dword_t) sys_request_key_guest(raw_args[0], raw_args[1], raw_args[2], (int_t) raw_args[3]); break;
+    case 219: // keyctl(cmd, ...)
+        result = (dword_t) sys_keyctl_guest((dword_t) raw_args[0], raw_args[1], raw_args[2], raw_args[3],
+                raw_args[4]); break;
     case 60: // quotactl(cmd, special, id, addr)
         result = (dword_t) sys_quotactl_guest((dword_t) raw_args[0], raw_args[1],
                 (dword_t) raw_args[2], raw_args[3]); break;
@@ -500,7 +508,6 @@ static bool handle_asm_generic_native_syscall(struct cpu_state *cpu, qword_t sys
     // arm64_syscall_table -- and the comment above is why that alone was not
     // enough: this native list runs first and answered for them, so the table
     // entry looked wired and did nothing.
-    case 217: case 218:
     case 234: case 238: case 239: case 241:
     case 273:
     case 280: case 282:

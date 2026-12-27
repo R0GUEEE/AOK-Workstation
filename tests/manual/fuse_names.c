@@ -409,6 +409,30 @@ static void believed(void) {
     int once = t->looked;
     make(1, "missing", S_IFREG | 0644);
     test_check(look("missing") == 0 && t->looked > once, "ENOENT is not remembered");
+
+    // One call asks once, whatever it does with the name.
+    static const char *const calls[] = {"stat", "lstat", "access", "open", "readlink", "unlink", "rmdir",
+        "chmod", "truncate", "rename", "execve", "mkdir", "O_CREAT", "symlink"};
+    for (int i = 0; i < 14; i++) {
+        char name[32], text[64];
+        snprintf(name, sizeof(name), "missing%d", i);
+        const char *path = at(name);
+        char *none[] = {NULL};
+        watch(name);
+        int fd = -1;
+        long r = i == 0 ? stat(path, &st) : i == 1 ? lstat(path, &st) : i == 2 ? access(path, R_OK) :
+                i == 3 ? open(path, O_RDONLY) : i == 4 ? readlink(path, text, sizeof(text)) :
+                i == 5 ? unlink(path) : i == 6 ? rmdir(path) : i == 7 ? chmod(path, 0600) :
+                i == 8 ? truncate(path, 1) : i == 9 ? rename(path, at("nowhere")) :
+                i == 10 ? execve(path, none, none) : i == 11 ? mkdir(path, 0755) :
+                i == 12 ? (fd = open(path, O_CREAT | O_RDWR, 0600)) : symlink("x", path);
+        if (i < 11)
+            test_check(r < 0 && errno == ENOENT, "%s of what is not there: %s", calls[i], strerror(errno));
+        // (AOK sends a SYMLINK without asking first.)
+        test_check(t->looked == 1 || (i == 13 && t->looked == 0), "%s asks about it once: %d", calls[i], t->looked);
+        if (fd >= 0)
+            close(fd);
+    }
     watch("never");
     test_check_eq("no such file, for how long", look("never"), ENOENT);
     test_check_eq("no such file, for how long", look("never"), ENOENT);

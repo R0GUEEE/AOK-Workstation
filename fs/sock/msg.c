@@ -127,6 +127,27 @@ static uint64_t unix_dgram_scm_register(struct scm *scm, bool keep) {
     return cookie;
 }
 
+// What a MSG_PEEK sees of the parcel for `cookie`: a copy, whose descriptors are
+// other references to the same files. The parcel stays for the read.
+static struct scm *unix_dgram_scm_copy(uint64_t cookie) {
+    struct scm *copy = NULL;
+    lock(&unix_dgram_scm_lock, 0);
+    struct unix_dgram_scm *entry;
+    list_for_each_entry(&unix_dgram_scms, entry, list) {
+        if (cookie == 0 || entry->cookie != cookie)
+            continue;
+        copy = malloc(sizeof(*copy) + entry->scm->num_fds * sizeof(struct fd *));
+        if (copy == NULL)
+            break;
+        *copy = (struct scm) {.num_fds = entry->scm->num_fds};
+        for (unsigned i = 0; i < copy->num_fds; i++)
+            copy->fds[i] = fd_retain(entry->scm->fds[i]);
+        break;
+    }
+    unlock(&unix_dgram_scm_lock);
+    return copy;
+}
+
 // Removes and returns the parcel for `cookie` (caller owns it and must
 // scm_free after use), or NULL if it was never registered or already
 // taken/expired.
@@ -1554,11 +1575,11 @@ static void recvmsg_unix_dgram_done(struct msghdr *msg, const struct msghdr *hos
         *res -= sizeof(*dgram_hdr);
         *have_dgram_cred = true;
         // In-band SCM_RIGHTS parcel (see unix_dgram_cred_hdr). Consume
-        // only on a real read: like the stream transport, a MSG_PEEK
-        // delivers the data without the fds, and the later real read
-        // still finds the parcel registered.
-        if (dgram_hdr->scm_cookie != 0 && !(flags & MSG_PEEK_))
-            *dgram_scm = unix_dgram_scm_take(dgram_hdr->scm_cookie);
+        // only on a real read; a MSG_PEEK gets descriptors of its own, as on
+        // Linux, and the later real read still finds the parcel registered.
+        if (dgram_hdr->scm_cookie != 0)
+            *dgram_scm = flags & MSG_PEEK_ ? unix_dgram_scm_copy(dgram_hdr->scm_cookie)
+                : unix_dgram_scm_take(dgram_hdr->scm_cookie);
     }
     // Recompute MSG_TRUNC from the guest's point of view. The 16-byte
     // in-band cred header consumes one host iov, so the host's own
@@ -1609,6 +1630,25 @@ static int_t sys_recvmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
     struct guest_iovec_ *msg_iov_fake = user_read_iovecs_abi(current, abi, msg_fake.msg_iov, msg_fake.msg_iovlen);
     if (IS_ERR(msg_iov_fake))
         return PTR_ERR(msg_iov_fake);
+    // As sys_recvfrom_common: a stream is asked for what there is memory for.
+    if (sock->socket.type == SOCK_STREAM_) {
+        bool whole = true;
+        size_t room = 0, first = msg_fake.msg_iovlen;   // the first that asks for something
+        for (size_t i = 0; i < msg_fake.msg_iovlen; i++) {
+            size_t len = msg_iov_fake[i].len, reach = whole ? user_reach(msg_iov_fake[i].base, len, true) : 0;
+            if (len > 0 && first == msg_fake.msg_iovlen)
+                first = i;
+            room += reach;
+            whole = whole && reach == len;
+            msg_iov_fake[i].len = reach;
+        }
+        // And of none, one byte is looked at once there is one.
+        if (room == 0 && first < msg_fake.msg_iovlen) {
+            msg_iov_fake[first].len = 1;
+            flags = (flags | MSG_PEEK_) & ~MSG_WAITALL_;
+            real_flags = (real_flags | MSG_PEEK) & ~MSG_WAITALL;
+        }
+    }
     struct iovec *msg_iov = NULL;
     if (msg_fake.msg_iovlen != 0) {
         msg_iov = calloc(msg_fake.msg_iovlen, sizeof(*msg_iov));
@@ -1878,13 +1918,14 @@ static int_t sys_recvmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
                 &have_dgram_cred, &dgram_scm);
     if (unix_seqpacket && res >= 0 && seq_hdr.magic == UNIX_SEQPACKET_MAGIC) {
         // The frame carried what a datagram's header carries: the sender's
-        // credentials, and its descriptors, taken only by a real read (see
-        // the datagram case above). MSG_TRUNC asks for the message's own
+        // credentials, and its descriptors, copied by a peek (see the
+        // datagram case above). MSG_TRUNC asks for the message's own
         // length, which may be more than was copied.
         dgram_hdr.cred = seq_hdr.cred;
         have_dgram_cred = true;
-        if (seq_hdr.scm_cookie != 0 && !(flags & MSG_PEEK_))
-            dgram_scm = unix_dgram_scm_take(seq_hdr.scm_cookie);
+        if (seq_hdr.scm_cookie != 0)
+            dgram_scm = flags & MSG_PEEK_ ? unix_dgram_scm_copy(seq_hdr.scm_cookie)
+                : unix_dgram_scm_take(seq_hdr.scm_cookie);
         if (flags & MSG_TRUNC_)
             res = (ssize_t) seq_hdr.len;
     }

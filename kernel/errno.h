@@ -128,6 +128,9 @@
 #define _EREMOTEIO    -121 /* Remote I/O error */
 #define _EDQUOT       -122 /* Quota exceeded */
 #define _ECANCELED    -125 /* Operation Canceled */
+#define _ENOKEY       -126 /* Required key not available */
+#define _EKEYEXPIRED  -127 /* Key has expired */
+#define _EKEYREVOKED  -128 /* Key has been revoked */
 #define _EOWNERDEAD   -130 /* Owner died */
 
 

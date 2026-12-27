@@ -14,10 +14,11 @@
 // a loop of dozens per 64 bytes, each of which costs a dispatch.
 //
 // What software sees is only the end state, the same under both of the
-// architecture's register options: Xd and (for a copy) Xs advanced by the
-// original Xn, Xn = 0. NZCV is set as option A leaves it after a forward
-// operation (0000); nothing reads it but a MOPS exception handler, and this
-// implementation never raises one.
+// architecture's register options: Xn = 0, and Xd and (for a copy) Xs advanced by
+// the original Xn, or, when the copy had to go backward, where they started. NZCV
+// is set as option A leaves it (0000); nothing reads it but a MOPS exception
+// handler, and this implementation never raises one. A count with its top bit set
+// is capped, not refused, so the operation runs until it faults.
 //
 // A fault part way leaves the registers describing what is left and reports
 // the instruction that was running, so a handler that fixes the page and
@@ -25,7 +26,9 @@
 // progress-in-registers design intends. A forward copy advances Xd/Xs and
 // shrinks Xn; a backward one (CPY with dst above an overlapping src) copies
 // from the end, so it shrinks Xn only, and what is left is the prefix, whose
-// source the tail copy did not touch.
+// source the tail copy did not touch. That is not quite the format the registers
+// have part way on hardware (option A counts a forward copy's Xn up from below
+// zero), which only a handler that looks could tell.
 //
 // Memory is reached through the TLB one page span at a time. A host fault on
 // a file page past EOF is taken by the JIT's host fault handlers as for any

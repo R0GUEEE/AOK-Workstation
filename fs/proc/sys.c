@@ -5,6 +5,7 @@
 #endif
 #include <inttypes.h>
 #include "kernel/calls.h"
+#include "kernel/keys.h"
 #include "kernel/fanotify.h"
 #include "kernel/inotify.h"
 #include "kernel/random.h"
@@ -813,10 +814,76 @@ static int sys_update_kernel_randomize_va_space(struct proc_entry *UNUSED(entry)
     return 0;
 }
 
+// kernel.keys.*: what kernel/keys.c keeps to.
+static struct proc_dir_entry proc_sys_kernel_keys_entry;
+
+static void proc_sys_kernel_keys_getname(struct proc_entry *entry, char *buf) {
+    snprintf(buf, 256, "%s", keys_limit_name((unsigned) entry->fd));
+}
+static int proc_sys_kernel_keys_show(struct proc_entry *entry, struct proc_data *buf) {
+    proc_printf(buf, "%u\n", *keys_limit((unsigned) entry->fd));
+    return 0;
+}
+static int proc_sys_kernel_keys_update(struct proc_entry *entry, struct proc_data *data) {
+    if (!superuser())
+        return _EPERM;
+    long value;
+    int err = proc_sys_scalar_parse(data, entry->fd == 0 ? 0 : 1, INT32_MAX, &value);
+    if (err == 0)
+        *keys_limit((unsigned) entry->fd) = (unsigned) value;
+    return err;
+}
+static bool proc_sys_kernel_keys_readdir(struct proc_entry *UNUSED(entry), unsigned long *index,
+        struct proc_entry *next_entry) {
+    if (keys_limit_name((unsigned) *index) == NULL)
+        return false;
+    *next_entry = (struct proc_entry) {&proc_sys_kernel_keys_entry, .fd = (sdword_t) *index};
+    (*index)++;
+    return true;
+}
+static struct proc_dir_entry proc_sys_kernel_keys_entry = {NULL, S_IFREG | 0644,
+    .getname = proc_sys_kernel_keys_getname, .show = proc_sys_kernel_keys_show,
+    .update = proc_sys_kernel_keys_update};
+
+// The limits of System V IPC (kernel/ipc.c, sysvsem.c, sysvmsg.c), which are
+// Linux's defaults and stay so.
+static int sys_show_kernel_shmmax(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "%llu\n", task_is_64bit(current) ? UINT64_MAX - (1 << 24) : (unsigned long long) UINT32_MAX - (1 << 24));
+    return 0;
+}
+static int sys_show_kernel_shmmni(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "4096\n");
+    return 0;
+}
+static int sys_show_kernel_shm_rmid_forced(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "0\n");
+    return 0;
+}
+static int sys_show_kernel_sem(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "32000\t1024000000\t500\t32000\n");
+    return 0;
+}
+static int sys_show_kernel_msgmax(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "8192\n");
+    return 0;
+}
+static int sys_show_kernel_msgmnb(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "16384\n");
+    return 0;
+}
+static int sys_show_kernel_msgmni(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    proc_printf(buf, "32000\n");
+    return 0;
+}
+
 struct proc_dir_entry proc_sys_kernel[] = {
     {"cap_last_cap", .show = sys_show_kernel_cap_last_cap},
     {"domainname", S_IFREG | 0644, .show = sys_show_kernel_domainname, .update = sys_update_kernel_domainname},
     {"hostname", S_IFREG | 0644, .show = sys_show_net_unix_hostname, .update = sys_update_kernel_hostname},
+    {"keys", S_IFDIR, .readdir = proc_sys_kernel_keys_readdir},
+    {"msgmax", .show = sys_show_kernel_msgmax},
+    {"msgmnb", .show = sys_show_kernel_msgmnb},
+    {"msgmni", .show = sys_show_kernel_msgmni},
     {"ngroups_max", .show = sys_show_kernel_ngroups_max},
     {"osrelease", .show = sys_show_kernel_osrelease},
     {"overflowgid", .show = sys_show_kernel_overflowid},
@@ -825,6 +892,11 @@ struct proc_dir_entry proc_sys_kernel[] = {
     {"random", S_IFDIR, .readdir = proc_sys_kernel_random_readdir},
     {"randomize_va_space", S_IFREG | 0644, .show = sys_show_kernel_randomize_va_space,
         .update = sys_update_kernel_randomize_va_space},
+    {"sem", .show = sys_show_kernel_sem},
+    {"shm_rmid_forced", .show = sys_show_kernel_shm_rmid_forced},
+    {"shmall", .show = sys_show_kernel_shmmax},
+    {"shmmax", .show = sys_show_kernel_shmmax},
+    {"shmmni", .show = sys_show_kernel_shmmni},
     {"threads-max", S_IFREG | 0644, .show = sys_show_kernel_threads_max, .update = sys_update_kernel_threads_max},
     {"version", .show = sys_show_net_version},
 };

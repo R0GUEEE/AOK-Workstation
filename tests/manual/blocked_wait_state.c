@@ -34,11 +34,11 @@
  *      mapping and unmapping memory, returns EINTR only when a real signal
  *      arrives at 600ms, with its handler run once. That is also the positive
  *      control: the wait still ends for a signal. The same is checked for
- *      thirteen waits that always had io_block: eventfd read and write,
+ *      seventeen waits that always had io_block: eventfd read and write,
  *      inotify and timerfd reads, a pty read, a write held by a stopped
  *      terminal and a master write into a full input queue, FIFO opens (a
- *      host FIFO and a tmpfs one), tmpfs FIFO read and write, F_SETLKW and
- *      flock.
+ *      host FIFO and a tmpfs one), tmpfs FIFO read and write, F_SETLKW,
+ *      flock, pause, rt_sigsuspend, rt_sigtimedwait and a signalfd read.
  *   4. The same for a FUSE request (a LOOKUP the daemon answers late), where
  *      the wait is reached from stat(2), which sets no io_block of its own:
  *      'S' while it waits, and under the same siblings the stat ends with the
@@ -68,7 +68,8 @@
  * checks and the FUSE one, while the ordinary run still passed. Before the
  * thirteen older waits in 3 used wait_for_blocked (or, for a host FIFO's open,
  * the same check in fs/real.c), every one of them failed it: EINTR about
- * 200ms in, as the siblings started, with no handler run.
+ * 200ms in, as the siblings started, with no handler run. The four signal waits
+ * were moved later, and failed it the same way until then.
  */
 #define _GNU_SOURCE
 
@@ -92,6 +93,7 @@
 #include <sys/mount.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
+#include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -203,6 +205,7 @@ enum kind {
     K_EVENTFD_READ, K_EVENTFD_WRITE, K_INOTIFY_READ, K_TIMERFD_READ,
     K_PTY_READ, K_PTY_STOPPED_WRITE, K_PTY_FULL_WRITE, K_FIFO_OPEN,
     K_TMPFS_FIFO_OPEN, K_TMPFS_FIFO_READ, K_TMPFS_FIFO_WRITE, K_SETLKW, K_FLOCK,
+    K_PAUSE, K_SIGSUSPEND, K_SIGTIMEDWAIT, K_SIGNALFD_READ,
     K_POLL, K_PIPE_READ, K_COUNT
 };
 static const char *const kind_names[K_COUNT] = {
@@ -212,6 +215,7 @@ static const char *const kind_names[K_COUNT] = {
     "pty read", "pty write (output stopped)", "pty master write (input full)",
     "FIFO open", "tmpfs FIFO open", "tmpfs FIFO read", "tmpfs FIFO write (full)",
     "fcntl F_SETLKW", "flock",
+    "pause", "rt_sigsuspend", "rt_sigtimedwait", "signalfd read",
     "poll (control)", "pipe read (control)",
 };
 
@@ -350,6 +354,15 @@ static int waiter_prepare(enum kind k, struct waiter *w) {
         if (w->fds[0] < 0 || inotify_add_watch(w->fds[0], w->dir, IN_CREATE) < 0)
             return -1;
         return 0;
+    case K_SIGNALFD_READ: {
+        /* For a signal nobody sends, blocked as one it is to give has to be. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR2);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+        w->fds[0] = signalfd(-1, &set, 0);
+        return w->fds[0] < 0 ? -1 : 0;
+    }
     case K_TIMERFD_READ:
         /* Never armed. */
         w->fds[0] = timerfd_create(CLOCK_MONOTONIC, 0);
@@ -548,6 +561,25 @@ static long waiter_block(enum kind k, struct waiter *w) {
     case K_INOTIFY_READ: {
         char buf[4096];
         return read(w->fds[0], buf, sizeof(buf));
+    }
+    case K_PAUSE:
+        return pause();
+    case K_SIGSUSPEND: {
+        sigset_t set;
+        pthread_sigmask(SIG_BLOCK, NULL, &set);
+        return sigsuspend(&set);
+    }
+    case K_SIGTIMEDWAIT: {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR2);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+        /* (The call itself: musl's function makes it again after an EINTR.) */
+        return syscall(SYS_rt_sigtimedwait, &set, NULL, NULL, 8);
+    }
+    case K_SIGNALFD_READ: {
+        struct signalfd_siginfo si;
+        return read(w->fds[0], &si, sizeof(si));
     }
     case K_PTY_READ:
     case K_TMPFS_FIFO_READ: {
@@ -780,7 +812,7 @@ static void test_poke_does_not_interrupt(void) {
     sa.sa_handler = on_usr1; /* no SA_RESTART: the signal must end the wait */
     sigaction(SIGUSR1, &sa, NULL);
 
-    for (int k = 0; k <= K_FLOCK; k++) {
+    for (int k = 0; k <= K_SIGNALFD_READ; k++) {
         struct blocked_thread *b = calloc(1, sizeof(*b));
         if (b == NULL)
             return;

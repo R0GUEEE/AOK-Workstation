@@ -661,6 +661,7 @@ void group_stop_wait(void) {
         struct task *leader = current->group->leader;
         info.child.pid = leader->pid;
         info.child.uid = leader->uid;
+        siginfo_child_times(&info, leader);
         parent = leader->parent;
         if (parent != NULL) {
             task_ref_cnt_mod(parent, 1);
@@ -824,6 +825,7 @@ void receive_signals(void) {
             struct task *leader = current->group->leader;
             info.child.pid = leader->pid;
             info.child.uid = leader->uid;
+            siginfo_child_times(&info, leader);
             struct task *parent = leader->parent;
             // A tracee's group-stop is reported to its tracer (ptrace_group_
             // stop), and Linux's ptrace_stop tells the parent too only when the

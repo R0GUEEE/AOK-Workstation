@@ -528,39 +528,10 @@ static void zombie_untraced_locked(struct task *tracer, struct task *zombie,
 // ^Z'd job whose shell then exited sat in state T until the guest was
 // rebooted.
 //
-// Both helpers run under pids_lock. The signals are sent afterwards, from the
+// The rule itself is pgrp_is_orphaned (kernel/group.c), which the terminal asks
+// too. It and the helper run under pids_lock. The signals are sent afterwards, from the
 // same place the controlling-terminal SIGHUP is (see do_exit), because
 // sending under pids_lock would take sighand->lock inside it.
-static bool pgrp_is_orphaned_locked(pid_t_ pgid, struct task *ignore, pid_t_ sid) {
-    struct pid *entry;
-    list_for_each_entry(&alive_pids_list, entry, alive) {
-        struct task *t = entry->task;
-        if (t == NULL || t == ignore || t->exiting || t->zombie)
-            continue;
-        if (!task_is_leader(t) || t->group == NULL)
-            continue;
-        if (t->group->pgid != pgid || t->group->sid != sid)
-            continue;
-        struct task *parent = t->parent;
-        if (parent == NULL || parent == ignore || parent->group == NULL)
-            continue;
-        // A member init has adopted is no way back, as in Linux, which skips
-        // any whose parent is_global_init: init resumes nobody's stopped
-        // jobs. Counted -- and in the CLI init shares the session with
-        // everything it starts -- it kept a group whose member had outlived
-        // its own parent from ever being orphaned. And do_exit asks both of
-        // its questions after handing its children on, usually to init, so
-        // no exit could have orphaned anything at all.
-        if (parent->tgid == 1)
-            continue;
-        // Someone outside this group, but inside the session, can still
-        // resume it -- so it is not orphaned.
-        if (parent->group->sid == sid && parent->group->pgid != pgid)
-            return false;
-    }
-    return true;
-}
-
 static bool pgrp_has_stopped_member_locked(pid_t_ pgid, pid_t_ sid) {
     struct pid *entry;
     list_for_each_entry(&alive_pids_list, entry, alive) {
@@ -929,7 +900,7 @@ static void exit_reparent_children(struct task *task, struct exit_notes *notes,
             pid_t_ pgid = child->group->pgid;
             pid_t_ sid = child->group->sid;
             if (pgid != task->group->pgid && sid == task->group->sid &&
-                    pgrp_is_orphaned_locked(pgid, NULL, sid) &&
+                    pgrp_is_orphaned(pgid, sid, NULL) &&
                     pgrp_has_stopped_member_locked(pgid, sid))
                 orphaned_pgrps_add(orphaned, pgid);
         }
@@ -1060,6 +1031,7 @@ noreturn void do_exit(struct task *task, int status) {
     while (exit_wait_needed(task)) { // Wait for now, task is in one or more critical sections, and/or has locks.
         exit_wait_backoff(&fs_wait_pause);
     }
+    fs_info_leave(task->fs);
     fs_info_release(task->fs);
     task->fs = NULL;
     // general_lock, held since above, is what a /proc/<pid>/ns reader takes
@@ -1220,7 +1192,7 @@ noreturn void do_exit(struct task *task, int status) {
         // the group cannot have been the outside link.
         if (parent != NULL && parent->group != NULL &&
                 parent->group->pgid != pgid && parent->group->sid == sid &&
-                pgrp_is_orphaned_locked(pgid, leader, sid) &&
+                pgrp_is_orphaned(pgid, sid, leader->group) &&
                 pgrp_has_stopped_member_locked(pgid, sid))
             orphan_pgid = pgid;
     }

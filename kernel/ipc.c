@@ -43,6 +43,15 @@
 #define SHM_EXEC_ 0100000
 #define SHM_RND_     020000
 #define SHM_DEST_    01000
+#define SHM_LOCKED_  02000
+
+#define IPC_INFO_    3
+#define SHM_LOCK_    11
+#define SHM_UNLOCK_  12
+#define SHM_STAT_    13
+#define SHM_INFO_    14
+#define SHM_STAT_ANY_ 15
+#define SHMMNI_      4096
 
 #include "kernel/sysvipc.h"
 #include "kernel/anonfd_ckpt.h"
@@ -148,6 +157,7 @@ struct shm_segment {
     time_t_ ctime;
     unsigned nattch;
     bool removed;
+    bool locked; // SHM_LOCK: said back, and all there is to it here
 };
 
 struct shm_region {
@@ -244,6 +254,14 @@ static int shmget_internal(dword_t key, size_t size, int flags) {
         return _EINVAL;
     }
 
+    unsigned have = 0;
+    list_for_each_entry(&ns->shm_segments, segment, shm_segments)
+        have++;
+    if (have >= SHMMNI_) {
+        unlock(&ns->shm_lock);
+        return _ENOSPC;
+    }
+
     pages_t pages = PAGE_ROUND_UP(size);
     size_t rounded = pages * PAGE_SIZE;
     int fd = shm_backing_create(rounded);
@@ -273,7 +291,6 @@ static int shmget_internal(dword_t key, size_t size, int flags) {
         .cuid = current->euid,
         .cgid = current->egid,
         .cpid = current->tgid,
-        .lpid = current->tgid,
         .ctime = ipc_now(),
     };
     list_init(&segment->shm_segments);
@@ -491,6 +508,71 @@ static int shmctl_ipc_set(struct shm_segment *segment, uid_t_ uid, uid_t_ gid, m
     return 0;
 }
 
+static mode_t_ shm_mode_shown(const struct shm_segment *segment) {
+    return segment->mode | (segment->removed ? SHM_DEST_ : 0) | (segment->locked ? SHM_LOCKED_ : 0);
+}
+
+// How much of a segment is in memory: which of its backing file's pages the host
+// has. Only for those who ask how much, since it looks at each.
+static uint64_t shm_resident(const struct shm_segment *segment) {
+    const size_t host_page = (size_t) sysconf(_SC_PAGESIZE);
+    size_t n = (segment->alloc_size + host_page - 1) / host_page;
+    void *map = mmap(NULL, segment->alloc_size, PROT_READ, MAP_SHARED, segment->fd, 0);
+    char *in = map == MAP_FAILED ? NULL : calloc(n, 1);
+    uint64_t bytes = 0;
+    if (in != NULL && mincore(map, segment->alloc_size, (void *) in) == 0)
+        for (size_t i = 0; i < n; i++)
+            bytes += (in[i] & 1) ? host_page : 0;
+    free(in);
+    if (map != MAP_FAILED)
+        munmap(map, segment->alloc_size);
+    return bytes < segment->alloc_size ? bytes : segment->alloc_size;
+}
+
+// SHM_STAT and SHM_STAT_ANY are asked by place and not by id, for a program that
+// goes through every segment: from 0 to what SHM_INFO returned.
+static struct shm_segment *shm_segment_at(struct ipc_namespace *ns, int at) {
+    struct shm_segment *segment;
+    list_for_each_entry(&ns->shm_segments, segment, shm_segments)
+        if (at-- == 0)
+            return segment;
+    return NULL;
+}
+
+// The commands that are about no one segment, and the two about its locking.
+// _ENOSYS: not one of those. ns->shm_lock held.
+static int shmctl_common(struct ipc_namespace *ns, int id, int cmd, qword_t out[9], unsigned *n) {
+    struct shm_segment *segment;
+    *n = 0;
+    if (cmd == IPC_INFO_ || cmd == SHM_INFO_) {
+        unsigned used = 0;
+        qword_t pages = 0, resident = 0;
+        list_for_each_entry(&ns->shm_segments, segment, shm_segments) {
+            used++;
+            pages += segment->pages;
+            resident += cmd == SHM_INFO_ ? shm_resident(segment) >> PAGE_BITS : 0;
+        }
+        const qword_t most = task_is_64bit(current) ? UINT64_MAX - (1 << 24) : UINT32_MAX - (1 << 24);
+        qword_t info[9] = {most, 1, SHMMNI_, SHMMNI_, most}, use[6] = {used, pages, resident};
+        *n = cmd == IPC_INFO_ ? 9 : 6;
+        memcpy(out, cmd == IPC_INFO_ ? info : use, *n * sizeof(out[0]));
+        return used > 0 ? (int) used - 1 : 0;
+    }
+    if (cmd != SHM_LOCK_ && cmd != SHM_UNLOCK_)
+        return _ENOSYS;
+    segment = shm_segment_find_by_id(ns, id);
+    if (segment == NULL)
+        return _EINVAL;
+    if (!ns_capable(ns->user_ns, CAP_IPC_LOCK_)) {
+        if (current->euid != segment->uid && current->euid != segment->cuid)
+            return _EPERM;
+        if (cmd == SHM_LOCK_ && rlimit(RLIMIT_MEMLOCK_) == 0)
+            return _EPERM;
+    }
+    segment->locked = cmd == SHM_LOCK_;
+    return 0;
+}
+
 // A segment marked IPC_RMID but still attached reads back as Linux reports
 // it: its key is IPC_PRIVATE, since no shmget can find it by key any more, and
 // its mode carries SHM_DEST -- the bit ipcs shows as status "dest".
@@ -501,7 +583,7 @@ static void shmctl_fill_ipc_perm_i386(struct ipc_perm_i386_ *perm, struct shm_se
         .gid = current_gid_shown(segment->gid),
         .cuid = current_uid_shown(segment->cuid),
         .cgid = current_gid_shown(segment->cgid),
-        .mode = segment->mode | (segment->removed ? SHM_DEST_ : 0),
+        .mode = shm_mode_shown(segment),
         .seq = 0,
     };
 }
@@ -513,7 +595,7 @@ static void shmctl_fill_ipc_perm_amd64(struct ipc_perm_amd64_ *perm, struct shm_
         .gid = current_gid_shown(segment->gid),
         .cuid = current_uid_shown(segment->cuid),
         .cgid = current_gid_shown(segment->cgid),
-        .mode = segment->mode | (segment->removed ? SHM_DEST_ : 0),
+        .mode = shm_mode_shown(segment),
         .seq = 0,
     };
 }
@@ -522,7 +604,18 @@ static int shmctl_internal_i386(int id, int cmd, addr_t ptr) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
     lock(&ns->shm_lock, 0);
-    struct shm_segment *segment = shm_segment_find_by_id(ns, id);
+    qword_t info_words[9];
+    unsigned n_words;
+    int info_err = shmctl_common(ns, id, cmd_base, info_words, &n_words);
+    if (info_err != _ENOSYS) {
+        unlock(&ns->shm_lock);
+        dword_t words[9];
+        for (unsigned i = 0; i < n_words; i++)
+            words[i] = (dword_t) info_words[i];
+        return n_words > 0 && user_write(ptr, words, n_words * sizeof(words[0])) ? _EFAULT : info_err;
+    }
+    bool by_place = cmd_base == SHM_STAT_ || cmd_base == SHM_STAT_ANY_;
+    struct shm_segment *segment = by_place ? shm_segment_at(ns, id) : shm_segment_find_by_id(ns, id);
     if (segment == NULL) {
         unlock(&ns->shm_lock);
         return _EINVAL;
@@ -563,9 +656,9 @@ static int shmctl_internal_i386(int id, int cmd, addr_t ptr) {
         return set_err;
     }
 
-    if (cmd_base == IPC_STAT_) {
-        // Read permission (Linux's shmctl_stat).
-        if (!ipc_access_ok(segment->uid, segment->gid, segment->cuid, segment->cgid,
+    if (cmd_base == IPC_STAT_ || by_place) {
+        // Read permission (Linux's shmctl_stat), but for SHM_STAT_ANY.
+        if (cmd_base != SHM_STAT_ANY_ && !ipc_access_ok(segment->uid, segment->gid, segment->cuid, segment->cgid,
                            segment->mode, 4)) {
             unlock(&ns->shm_lock);
             return _EACCES;
@@ -580,12 +673,13 @@ static int shmctl_internal_i386(int id, int cmd, addr_t ptr) {
             .shm_nattch = segment->nattch,
         };
         shmctl_fill_ipc_perm_i386(&info.shm_perm, segment);
+        int found = by_place ? segment->id : 0;
         unlock(&ns->shm_lock);
         if (ptr == 0)
             return _EFAULT;
         if (user_write(ptr, &info, sizeof(info)))
             return _EFAULT;
-        return 0;
+        return found;
     }
 
     unlock(&ns->shm_lock);
@@ -596,7 +690,18 @@ static int shmctl_internal_amd64(int id, int cmd, guest_addr_t ptr) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
     lock(&ns->shm_lock, 0);
-    struct shm_segment *segment = shm_segment_find_by_id(ns, id);
+    qword_t info_words[9];
+    unsigned n_words;
+    int info_err = shmctl_common(ns, id, cmd_base, info_words, &n_words);
+    if (info_err != _ENOSYS) {
+        unlock(&ns->shm_lock);
+        qword_t words[9];
+        for (unsigned i = 0; i < n_words; i++)
+            words[i] = (qword_t) info_words[i];
+        return n_words > 0 && user_write(ptr, words, n_words * sizeof(words[0])) ? _EFAULT : info_err;
+    }
+    bool by_place = cmd_base == SHM_STAT_ || cmd_base == SHM_STAT_ANY_;
+    struct shm_segment *segment = by_place ? shm_segment_at(ns, id) : shm_segment_find_by_id(ns, id);
     if (segment == NULL) {
         unlock(&ns->shm_lock);
         return _EINVAL;
@@ -637,9 +742,9 @@ static int shmctl_internal_amd64(int id, int cmd, guest_addr_t ptr) {
         return set_err;
     }
 
-    if (cmd_base == IPC_STAT_) {
-        // Read permission (Linux's shmctl_stat).
-        if (!ipc_access_ok(segment->uid, segment->gid, segment->cuid, segment->cgid,
+    if (cmd_base == IPC_STAT_ || by_place) {
+        // Read permission (Linux's shmctl_stat), but for SHM_STAT_ANY.
+        if (cmd_base != SHM_STAT_ANY_ && !ipc_access_ok(segment->uid, segment->gid, segment->cuid, segment->cgid,
                            segment->mode, 4)) {
             unlock(&ns->shm_lock);
             return _EACCES;
@@ -654,6 +759,7 @@ static int shmctl_internal_amd64(int id, int cmd, guest_addr_t ptr) {
             .shm_nattch = segment->nattch,
         };
         shmctl_fill_ipc_perm_amd64(&info.shm_perm, segment);
+        int found = by_place ? segment->id : 0;
         unlock(&ns->shm_lock);
         if (ptr == 0)
             return _EFAULT;
@@ -668,11 +774,11 @@ static int shmctl_internal_amd64(int id, int cmd, guest_addr_t ptr) {
                 .shm_lpid = info.shm_lpid,
                 .shm_nattch = info.shm_nattch,
             };
-            return user_write(ptr, &ppc, sizeof(ppc)) ? _EFAULT : 0;
+            return user_write(ptr, &ppc, sizeof(ppc)) ? _EFAULT : found;
         }
         if (user_write(ptr, &info, sizeof(info)))
             return _EFAULT;
-        return 0;
+        return found;
     }
 
     unlock(&ns->shm_lock);
@@ -688,6 +794,26 @@ void shm_ns_teardown(struct ipc_namespace *ns) {
     list_for_each_entry_safe(&ns->shm_segments, segment, tmp, shm_segments) {
         segment->removed = true;
         shm_segment_maybe_destroy(segment);
+    }
+    unlock(&ns->shm_lock);
+}
+
+void proc_sysvipc_show_shm(struct proc_data *buf) {
+    struct ipc_namespace *ns = ipc_ns_current();
+    // (a size is wider where a long is)
+    const int w = task_is_64bit(current) ? 21 : 10;
+    proc_printf(buf, "       key      shmid perms %*s  cpid  lpid nattch   uid   gid  cuid  cgid"
+                "      atime      dtime      ctime %*s %*s\n", w, "size", w, "rss", w, "swap");
+    lock(&ns->shm_lock, 0);
+    struct shm_segment *s;
+    list_for_each_entry(&ns->shm_segments, s, shm_segments) {
+        proc_printf(buf, "%10d %10d  %4o %*llu %5u %5u  %5u %5u %5u %5u %5u %10llu %10llu %10llu %*llu %*llu\n",
+                    s->removed ? IPC_PRIVATE_ : (int) s->key, s->id, shm_mode_shown(s), w, (unsigned long long) s->size,
+                    (unsigned) current_pid_shown(s->cpid), (unsigned) current_pid_shown(s->lpid), s->nattch,
+                    current_uid_shown(s->uid), current_gid_shown(s->gid),
+                    current_uid_shown(s->cuid), current_gid_shown(s->cgid),
+                    (unsigned long long) s->atime, (unsigned long long) s->dtime, (unsigned long long) s->ctime,
+                    w, (unsigned long long) shm_resident(s), w, 0ULL);
     }
     unlock(&ns->shm_lock);
 }
@@ -709,7 +835,7 @@ bool shm_ckpt_nth(unsigned n, struct shm_ckpt *out, uintptr_t *shared_key) {
             .uid = s->uid, .gid = s->gid, .cuid = s->cuid, .cgid = s->cgid,
             .cpid = s->cpid, .lpid = s->lpid,
             .atime = s->atime, .dtime = s->dtime, .ctime = s->ctime,
-            .removed = s->removed,
+            .removed = s->removed, .locked = s->locked,
         };
         *shared_key = (uintptr_t) s;
         found = true;
@@ -761,7 +887,7 @@ int shm_ckpt_new(const struct shm_ckpt *c) {
         .mode = (mode_t_) c->mode, .uid = c->uid, .gid = c->gid,
         .cuid = c->cuid, .cgid = c->cgid, .cpid = c->cpid, .lpid = c->lpid,
         .atime = (time_t_) c->atime, .dtime = (time_t_) c->dtime,
-        .ctime = (time_t_) c->ctime, .removed = c->removed != 0,
+        .ctime = (time_t_) c->ctime, .removed = c->removed != 0, .locked = c->locked != 0,
     };
     list_init(&segment->shm_segments);
     lock(&ns->shm_lock, 0);

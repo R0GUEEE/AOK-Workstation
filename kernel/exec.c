@@ -211,6 +211,7 @@ static int native_dispatch_exec(struct fd *fd, struct exec_args argv, struct exe
     struct cred_change creds;
     cred_change_begin(&creds);
     exec_setid_apply(&setid);
+    keys_exec();
     exec_forget_pdeath(&creds, setid.secure);
     return EXEC_NATIVE_DISPATCHED;
 }
@@ -277,6 +278,7 @@ static int __do_execve_body(const struct exec_file *exe, struct exec_args argv, 
 static int __do_execve(const struct exec_file *exe, struct exec_args argv, struct exec_args envp) {
     struct foreign_exec foreign = {0};
     int err = __do_execve_body(exe, argv, envp, &foreign);
+    exec_fs_done(err >= 0);
     if (err < 0)
         foreign_exec_undo(&foreign);
     foreign_exec_done(&foreign);
@@ -416,6 +418,7 @@ static int __do_execve_body(const struct exec_file *exe, struct exec_args argv, 
     struct cred_change creds;
     cred_change_begin(&creds);
     exec_setid_apply(&setid);
+    keys_exec();
     exec_forget_pdeath(&creds, setid.secure);
 
     // save current->comm

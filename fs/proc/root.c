@@ -989,14 +989,8 @@ static int proc_show_sysvipc_msg(struct proc_entry *UNUSED(entry), struct proc_d
     return 0;
 }
 
-// Shared memory segments (kernel/ipc.c) are not listed yet, so the file is its
-// header alone -- which is what Linux shows when no segment exists, and what
-// `ipcs -m` prints. The header is the part ipcs needs to parse the file at all.
 static int proc_show_sysvipc_shm(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "%10s %10s %-10s %20s %5s %5s %6s %5s %5s %5s %5s %10s %10s %10s %20s %20s\n",
-                "key", "shmid", "perms", "size", "cpid", "lpid", "nattch",
-                "uid", "gid", "cuid", "cgid", "atime", "dtime", "ctime",
-                "rss", "swap");
+    proc_sysvipc_show_shm(buf);
     return 0;
 }
 
@@ -1328,6 +1322,16 @@ static int proc_kmsg_poll(struct proc_entry *UNUSED(entry), off_t off) {
     return kmsg_stream_poll((unsigned long) off);
 }
 
+static int proc_show_keys(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    keys_show(buf);
+    return 0;
+}
+
+static int proc_show_key_users(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    keys_show_users(buf);
+    return 0;
+}
+
 static int proc_show_locks(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     file_locks_show(buf);
     return 0;
@@ -1344,6 +1348,8 @@ struct proc_dir_entry proc_root_entries[] = {
     {"filesystems", .show = proc_show_filesystems},
     {"interrupts", .show = proc_show_interrupts},
     {"ish", S_IFDIR, .children = &proc_ish_children},
+    {"key-users", .show = proc_show_key_users},
+    {"keys", .show = proc_show_keys},
     {"kmsg", S_IFREG | 0400, .pread = proc_kmsg_pread, .poll = proc_kmsg_poll},
     {"loadavg", .show = proc_show_loadavg},
     {"locks", .show = proc_show_locks},

@@ -102,6 +102,7 @@
 #define FUSE_ACCESS 34
 #define FUSE_CREATE 35
 #define FUSE_INTERRUPT 36
+#define FUSE_READDIRPLUS 44
 #define FUSE_RENAME2 45
 #define FUSE_LSEEK 46
 #define FUSE_DESTROY 38
@@ -119,6 +120,10 @@
 // FUSE_INIT flags. What is not offered here a daemon may not ask for: libfuse
 // ends the session of one that does.
 #define FUSE_DONT_MASK (1 << 6)
+// It has READDIRPLUS, whose entries come with their attributes, and is to be asked
+// for it only where they are wanted (fuse_wants_plus).
+#define FUSE_DO_READDIRPLUS (1 << 13)
+#define FUSE_READDIRPLUS_AUTO (1 << 14)
 // The daemon wants ACLs enforced, and a SETXATTR with its second half.
 #define FUSE_POSIX_ACL (1 << 20)
 #define FUSE_SETXATTR_EXT (1 << 29)
@@ -483,6 +488,7 @@ struct fuse_node {
     uint32_t acl_size;
     uint64_t acl_version;
     void *acl;
+    bool plus_wanted;       // a directory whose names were being looked up
 };
 
 struct fuse_name {
@@ -492,7 +498,9 @@ struct fuse_name {
     struct fuse_node *parent;
     struct fuse_node *node; // NULL: the daemon said there is no such file
     uint64_t until, epoch;
+    uint64_t call;          // the system call that asked (fuse_this_call), or 0
     uint32_t hash;
+    bool listed;            // came with a READDIRPLUS and has not been used
     char name[];
 };
 
@@ -527,6 +535,7 @@ struct fuse_conn {
     atomic_bool no_xattr[4]; // likewise FUSE_SETXATTR and the three after it
     bool posix_acl;     // the daemon has ACLs enforced (FUSE_POSIX_ACL)
     bool setxattr_ext;  // and takes all of a fuse_setxattr_in
+    bool readdirplus, readdirplus_auto;
     // A dying task's bounded wait expired on this connection, so the daemon
     // is not answering. Exit closes every descriptor a process holds, and
     // paying the bound again for each of them would make a wedged mount cost
@@ -947,6 +956,8 @@ static void fuse_conn_handle_init(struct fuse_conn *conn, struct fuse_req *req) 
     conn->dont_mask = (init.flags & FUSE_DONT_MASK) != 0;
     conn->posix_acl = (init.flags & FUSE_POSIX_ACL) != 0;
     conn->setxattr_ext = (init.flags & FUSE_SETXATTR_EXT) != 0;
+    conn->readdirplus = (init.flags & FUSE_DO_READDIRPLUS) != 0;
+    conn->readdirplus_auto = (init.flags & FUSE_READDIRPLUS_AUTO) != 0;
     conn->initialized = true;
 }
 
@@ -1333,7 +1344,8 @@ static int fusefs_mount(struct mount *mount) {
         .major = FUSE_KERNEL_VERSION,
         .minor = FUSE_KERNEL_MINOR_VERSION,
         .max_readahead = FUSE_MAX_TRANSFER,
-        .flags = FUSE_DONT_MASK | FUSE_POSIX_ACL | FUSE_SETXATTR_EXT,
+        .flags = FUSE_DONT_MASK | FUSE_POSIX_ACL | FUSE_SETXATTR_EXT |
+            FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO,
     };
     // Fire-and-collect: the daemon can only read this after mount(2) returns,
     // so the reply is parsed by the device write path and the first real
@@ -2139,7 +2151,7 @@ static int fusefs_fd_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t 
     if (cache == NULL)
         // mmap_prepare did not run or could not build a cache. Reached only
         // through mremap's grow path, where the mapping being grown always
-        // has one already. An honest refusal beats fetching from under the
+        // has one already, or MADV_DONTNEED, likewise. An honest refusal beats fetching from under the
         // barrier: see the note above.
         return _ENODEV;
     // Marked for writeback on the strength of MAP_SHARED alone, not of the
@@ -2161,6 +2173,55 @@ static int fusefs_fd_mmap(struct fd *fd, struct mem *mem, page_t start, pages_t 
 
 static int fusefs_fd_poll(struct fd *UNUSED(fd)) {
     return POLL_READ | POLL_WRITE;
+}
+
+// A READDIRPLUS reply made into a READDIR one, in place, once what it says of
+// each file is taken in. One that is malformed is where it was, for the reader
+// to stop at; nothing after it is taken.
+static size_t fuse_plus_taken(struct fuse_conn *conn, struct fuse_node *dir, char *buf, size_t len,
+        struct fuse_seq seq) {
+    size_t in = 0, out = 0;
+    while (in + sizeof(struct fuse_entry_out) + sizeof(struct fuse_dirent) <= len) {
+        struct fuse_entry_out entry;
+        struct fuse_dirent de;
+        memcpy(&entry, buf + in, sizeof(entry));
+        memcpy(&de, buf + in + sizeof(entry), sizeof(de));
+        size_t head = sizeof(entry) + sizeof(de), left = len - in - head;
+        const char *at = buf + in + head;
+        bool whole = de.namelen > 0 && de.namelen <= left;
+        bool good = whole && (de.namelen > NAME_MAX || memchr(at, '/', de.namelen) == NULL);
+        char name[NAME_MAX + 1] = "";
+        if (good && de.namelen <= NAME_MAX)
+            memcpy(name, at, de.namelen);
+        in += FUSE_DIRENT_ALIGN(head + (whole ? de.namelen : 0));
+        memcpy(buf + out, &de, sizeof(de));
+        if (whole)
+            memmove(buf + out + sizeof(de), at, de.namelen);
+        out += FUSE_DIRENT_ALIGN(sizeof(de) + (whole ? de.namelen : 0));
+        if (!good)
+            return out;
+        // "." and ".." are not handed out, and a file with no node is only a name.
+        if (entry.nodeid == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        struct fuse_node *node = NULL;
+        if (name[0] == '\0' || fuse_name_enter(conn, dir, name, &entry, seq, true, &node) < 0)
+            fuse_forget(conn, entry.nodeid, 1);
+        else
+            fuse_node_put(conn, node);
+    }
+    return out;
+}
+
+// Linux's fuse_use_readdirplus: always, or, for a daemon that asked for the
+// adaptive mode, at the start of a directory and after names in it were used.
+static bool fuse_wants_plus(struct fuse_conn *conn, struct fuse_node *dir, uint64_t offset) {
+    if (!conn->readdirplus || !conn->readdirplus_auto)
+        return conn->readdirplus;
+    lock(&conn->names.lock, 0);
+    bool wanted = dir->plus_wanted;
+    dir->plus_wanted = false;
+    unlock(&conn->names.lock);
+    return wanted || offset == 0;
 }
 
 static int fusefs_fd_readdir(struct fd *fd, struct dir_entry *entry) {
@@ -2218,13 +2279,17 @@ static int fusefs_fd_readdir(struct fd *fd, struct dir_entry *entry) {
         };
         void *out = NULL;
         size_t out_len = 0;
-        int err = fuse_conn_call(conn, FUSE_READDIR, file->nodeid, &in, sizeof(in),
+        bool plus = fuse_wants_plus(conn, file->node, file->dir_off);
+        struct fuse_seq seq = fuse_seq_now(conn);
+        int err = fuse_conn_call(conn, plus ? FUSE_READDIRPLUS : FUSE_READDIR, file->nodeid, &in, sizeof(in),
                 NULL, 0, &out, &out_len, true);
         if (err < 0) {
             res = err;
             goto out;
         }
         fuse_attrs_read(conn, file->node);
+        if (plus)
+            out_len = fuse_plus_taken(conn, file->node, out, out_len, seq);
         free(file->dirbuf);
         file->dirbuf = out;
         file->dirbuf_len = out_len;
@@ -2555,7 +2620,7 @@ static int fuse_create(struct fuse_conn *conn, struct fuse_node *dir, const char
         return _EIO;
     }
     struct fuse_entry_out *entry = out;
-    err = entry->nodeid == 0 ? _EIO : fuse_name_enter(conn, dir, name, entry, seq, node);
+    err = entry->nodeid == 0 ? _EIO : fuse_name_enter(conn, dir, name, entry, seq, false, node);
     if (opened) {
         *fh = ((struct fuse_open_out *) (entry + 1))->fh;
         *fh_valid = err >= 0;
@@ -2765,7 +2830,7 @@ static int fuse_dirop_once(struct mount *mount, uint32_t opcode, const char *pat
         if (out_len < sizeof(*entry) || entry->nodeid == 0) {
             err = _EIO;
         } else {
-            err = fuse_name_enter(conn, dir, name, entry, seq, &made);
+            err = fuse_name_enter(conn, dir, name, entry, seq, false, &made);
             if (err < 0)
                 fuse_forget(conn, entry->nodeid, 1);
         }

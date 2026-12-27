@@ -6,6 +6,8 @@ struct fs_info *fs_info_new() {
     if (fs == NULL)
         return NULL;
     fs->refcount = 1;
+    fs->users = 1;
+    fs->in_exec = 0;
     fs->umask = 0;
     fs->pwd = fs->root = NULL;
     lock_init(&fs->lock, "fs_info\0");
@@ -15,6 +17,23 @@ struct fs_info *fs_info_new() {
 struct fs_info *fs_info_retain(struct fs_info *fs) {
     fs->refcount++;
     return fs;
+}
+
+int fs_info_share(struct fs_info *fs) {
+    lock(&fs->lock, 0);
+    int err = fs->in_exec > 0 ? _EAGAIN : 0;
+    if (err == 0) {
+        fs->users++;
+        fs->refcount++;
+    }
+    unlock(&fs->lock);
+    return err;
+}
+
+void fs_info_leave(struct fs_info *fs) {
+    lock(&fs->lock, 0);
+    fs->users--;
+    unlock(&fs->lock);
 }
 
 struct fs_info *fs_info_copy(struct fs_info *fs) {

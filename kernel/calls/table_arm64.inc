@@ -354,16 +354,10 @@ static syscall_t arm64_syscall_table[470] = {
     [192] = (syscall_t) sys_semtimedop,
     [193] = (syscall_t) sys_semtimedop, // semop = semtimedop without timeout
     [213] = (syscall_t) syscall_stub_silent, // readahead
-    // add_key: PAM's pam_keyinit (and other keyutils-linked libs) call this
-    // during ordinary process startup for session-keyring setup; every
-    // caller treats ENOSYS as "keyrings unsupported" and continues, so this
-    // is one of the benign-fallback stubs from the comment above, not a
-    // functionality gap -- seen spamming "ERROR: arm64 stub syscall 217" on
-    // every single spawned process (mount/udevadm/journalctl/userdbctl) during
-    // a systemd boot.
-    [217] = (syscall_t) syscall_stub_silent, // add_key
-    [218] = (syscall_t) syscall_stub, // request_key
-    [219] = (syscall_t) sys_keyctl, // keyctl -- matches i386 (288)/amd64 (250)
+    // (native, with full-width arguments: native_generic.inc)
+    [217] = (syscall_t) sys_add_key,
+    [218] = (syscall_t) sys_request_key,
+    [219] = (syscall_t) sys_keyctl,
     // 224/225 (swapon/swapoff) are dispatched natively above with full-width
     // args; entries kept so the NULL check passes, as munlock does.
     [224] = (syscall_t) sys_swapon,
@@ -379,7 +373,7 @@ static syscall_t arm64_syscall_table[470] = {
     // kernel with CONFIG_PERF_EVENTS=n, perf_event_paranoid=3, or a container
     // that blocks it. Verified on an aarch64 guest: with ENOSYS, `atop -P CPU
     // 1 1` still produced a complete CPU record and exited 0. A benign-
-    // fallback stub like add_key and bpf above, and a noisy one, because the
+    // fallback stub like bpf above, and a noisy one, because the
     // probe repeats for as long as atop runs: reported from a device as an
     // ERROR line every few seconds.
     [241] = (syscall_t) syscall_stub_silent, // perf_event_open

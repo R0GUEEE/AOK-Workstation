@@ -102,6 +102,12 @@ static ssize_t read_room(fd_t fd_no, const struct guest_iovec_ *iovec, unsigned 
     if (!queue && !S_ISREG(fd->type) && !S_ISBLK(fd->type) && !S_ISCHR(fd->type))
         return size;
     size_t reach = iovec_reach(iovec, count, size, true);
+    // (A socket waits first, and may be at its end: sys_recvfrom_common.)
+    if (reach == 0 && S_ISSOCK(fd->type) && queue) {
+        while (iovec->len == 0)
+            iovec++;
+        return sys_recvfrom_guest(fd_no, iovec->base, 1, 0, 0, 0);
+    }
     if (reach == 0)
         return queue ? _EFAULT : (ssize_t) size;  // at the end of a file it is still 0
     return reach;

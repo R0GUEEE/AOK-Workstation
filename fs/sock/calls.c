@@ -2660,6 +2660,22 @@ static int_t sys_recvfrom_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t
     // (At most SOCK_MAX_IO in one call, as sys_sendto_common says.)
     if (len > SOCK_MAX_IO)
         len = SOCK_MAX_IO;
+    // MSG_TRUNC on TCP is for throwing data away: nothing is copied, and there
+    // need not be a buffer (tcp(7)).
+    bool discard = (flags & MSG_TRUNC_) && sock->socket.type == SOCK_STREAM_ &&
+        (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_);
+    // What a stream has that does not fit the caller's memory stays in it, so it
+    // is not asked for more than can be copied (kernel/fs/io.inc, read_room).
+    if (sock->socket.type == SOCK_STREAM_ && !discard && len > 0) {
+        len = (dword_t) user_reach(buffer_addr, len, true);
+        // With no memory at all it is EFAULT, once there is something to copy:
+        // the call waits for that first, or says EAGAIN, or 0 at the end. So
+        // one byte is looked at, and the copy of it fails below.
+        if (len == 0) {
+            len = 1;
+            real_flags = (real_flags | MSG_PEEK) & ~MSG_WAITALL;
+        }
+    }
     size_t recv_cap = len;
     if (dgram_trunc && recv_cap < 65536)
         recv_cap = 65536;
@@ -2918,7 +2934,7 @@ static int_t sys_recvfrom_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t
     // With MSG_TRUNC on a datagram the real length (res) can exceed the user
     // buffer; copy only what fits but report the true length below.
     size_t copy_len = (size_t) res < len ? (size_t) res : len;
-    if (copy_len > 0 && user_write(buffer_addr, buffer, copy_len)) {
+    if (copy_len > 0 && !discard && user_write(buffer_addr, buffer, copy_len)) {
         free(buffer);
         return _EFAULT;
     }

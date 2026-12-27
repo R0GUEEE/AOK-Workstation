@@ -74,7 +74,7 @@ What is left, in the order worth doing:
 | --- | --- | --- |
 | fanotify | udev in future | In since 2026-12-26 |
 | `unshare -C` and `-T` | containers | Missing (fixed) |
-| `/sys/fs/fuse/connections`, hugetlbfs, `add_key`, `bpf`, `clone3` | systemd falls back or skips the unit | Missing, harmless (`open_tree` was here; fixed) |
+| `/sys/fs/fuse/connections`, hugetlbfs, `bpf`, `clone3` | systemd falls back or skips the unit | Missing, harmless (`open_tree` and `add_key` were here; fixed) |
 
 ## What Debian 14, Ubuntu 26.10 and Fedora 45 found
 
@@ -105,7 +105,7 @@ What is left:
 | --- | --- | --- |
 | `unshare -C` and `-T` | containers | Fixed (tests/manual/cgroup_namespace.c, time_namespace.c) |
 | `cpu.max` | `CPUQuota=` limits nothing | Built 2026-12-26 (`cgroup_cpu`) |
-| `add_key`, `keyctl` | systemd before every unit, `su`, `sudo` | Missing, harmless |
+| `add_key`, `keyctl` | systemd before every unit, `su`, `sudo` | Fixed 2026-12-27: real keyrings (kernel/keys.c), kept by saved sessions. Before, `keyctl` said yes and kept nothing |
 | `clone3` with CLONE_INTO_CGROUP | systemd, which falls back | Fixed |
 | `bpf` | systemd, which falls back | Missing, harmless |
 | `/dev/hugepages`, `/sys/kernel/debug`, `tracing` and `config`, `/sys/fs/fuse/connections` | systemd skips the mounts | Missing, harmless |

@@ -1794,6 +1794,30 @@ static void populate_touch_write(void *byte) {
     __atomic_fetch_add((char *) byte, 0, __ATOMIC_RELAXED);
 }
 
+// MADV_DONTNEED over a private mapping of a file, at `page`: what was written to
+// it is dropped, and it shows the file again. Which pages were written cannot be
+// asked -- a store that needs no copy of AOK's goes to the host's private
+// mapping, whose copy only the host knows of -- so the run is mapped afresh, as
+// far as it is one stretch of one file with one protection. Returns where the
+// run ends. A page that cannot be mapped again keeps what it holds: Linux has no
+// error for this. Caller holds the write lock.
+static page_t madvise_reread_file(struct mem *mem, page_t page, page_t end) {
+    struct pt_entry *pt = mem_pt(mem, page);
+    struct fd *fd = pt->data->fd;
+    const unsigned flags = pt->flags & ~P_COW;
+    const size_t offset = data_file_offset(pt->data, pt->offset);
+    page_t run = page;
+    do {
+        page++;
+    } while (page < end && (pt = mem_pt(mem, page)) != NULL && pt->data->fd == fd &&
+             (pt->flags & ~P_COW) == flags && !pt->locked &&
+             data_file_offset(pt->data, pt->offset) == offset + ((size_t) (page - run) << PAGE_BITS));
+    fd_retain(fd);
+    mremap_map_file_extra(mem, run, page - run, fd, offset, flags, 0);
+    fd_close(fd);
+    return page;
+}
+
 // MADV_POPULATE_READ and _WRITE (5.14): have every page there now, as if it had
 // been read or written, with nothing in it changed. It ends at the first page
 // that could not be: ENOMEM for one not mapped, EINVAL for one that may not be
@@ -1850,9 +1874,9 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
     // probes DONTNEED at startup and, finding it does nothing here, permanently
     // falls back to memset ("<jemalloc>: MADV_DONTNEED does not work"). Honor
     // both for private anonymous pages by discarding them so the next access
-    // reads back zero, matching Linux. Other advices, and file-backed or shared
-    // mappings, stay hints / no-ops (re-faulting a file mapping would mean
-    // re-reading the file, which MADV_DONTNEED does not require us to do here).
+    // reads back zero, matching Linux, and DONTNEED for the pages of a private
+    // file mapping, whose next access reads the file again. A shared mapping's
+    // pages are the file's or the object's own, so there is nothing to drop.
     struct mem *mem = current->mem;
     int err = 0;
     bool saw_hole = false;
@@ -2012,9 +2036,14 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
             break;
         }
 
+        if (advice == MADV_DONTNEED_ && !(pt->flags & (P_ANONYMOUS | P_SHARED)) &&
+                pt->data->fd != NULL) {
+            page = madvise_reread_file(mem, page, end);
+            continue;
+        }
         if ((advice != MADV_DONTNEED_ && advice != MADV_FREE_) ||
                 !(pt->flags & P_ANONYMOUS) || (pt->flags & P_SHARED)) {
-            page++; // file-backed / shared / other advice: nothing to discard
+            page++; // shared / other advice: nothing to discard
             continue;
         }
         // Coalesce a run of same-flag private anonymous pages and replace them

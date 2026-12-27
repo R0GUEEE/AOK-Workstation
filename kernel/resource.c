@@ -536,6 +536,18 @@ struct rusage_ rusage_get_task(struct task *task) {
     return rusage;
 }
 
+void siginfo_child_times(struct siginfo_ *info, struct task *task) {
+    struct rusage_ usage;
+    if (task->exit_rusage_counted) {    // a leader gone before its threads
+        usage.utime = task->exit_utime;
+        usage.stime = task->exit_stime;
+    } else {
+        usage = task == current ? cpu_usage_self() : cpu_usage_other(task);
+    }
+    info->child.utime = clock_from_timeval(usage.utime);
+    info->child.stime = clock_from_timeval(usage.stime);
+}
+
 static void timeval_add(struct timeval_ *dst, struct timeval_ *src) {
     dst->sec += src->sec;
     dst->usec += src->usec;

@@ -189,6 +189,7 @@ sock_io_lengths.c              run
 opath_fd_calls.c               run
 timer_thread_id.c              run
 sysv_ipc_perms.c               run root
+sysv_info.c                    run root
 write_strips_setid.c           run root
 memfd_seal_maps.c              run
 clone_pidfd_efault.c           run
@@ -235,6 +236,7 @@ rlimit_enforce.c               run
 nx_enforce.c                   run
 aslr_layout.c                  run
 address_layout.c               run
+clone_ptrace.c                 run
 clone_untraced.c               run
 fork_reservation.c             run
 jit_cache_switch.c             run root
@@ -283,7 +285,10 @@ sysctl_write_rules.c           run root
 fallocate_modes.c              run
 openat2_resolve.c              run
 copy_short.c                   run
+exec_shared_fs.c               run root
+keyrings.c                     run root
 madvise_dontfork.c             run
+madvise_private_file.c         run
 open_flag_bits.c               run
 splice_vmsplice.c              run
 privs_syscall_misc.c           run
@@ -316,6 +321,7 @@ notify_parent_cldstop.c        run
 subreaper_not_inherited.c      run
 reparent_zombie_disposition.c  run
 wait_child_order.c             run
+orphaned_pgrp.c                run
 fork_tgroup_reset.c            run
 rusage_monotonic.c             run
 dirfd_position.c               run
@@ -328,6 +334,7 @@ arm64_mops.c                   run=arm64
 time_clocks_ticks.c            run
 futex_robust_requeue.c         run
 futex_pi.c                     run
+futex_requeue_pi.c             run
 exec_standin_trap.c            run
 futex_shared_mapping.c         run root
 inotify_mask_queue.c           run
@@ -425,6 +432,7 @@ connect_unspec.c               run
 exec_link_by_fd.c              run root
 exec_fd_pathless.c             run root
 tmpfs_accmode.c                run root
+tmpfs_inodes.c                 run root
 tmpfs_nlink.c                  run root
 unix_dgram_cred.c              run
 unix_abstract_release.c        run
@@ -474,6 +482,7 @@ fuse_init_flags.c              run root
 fuse_names.c                   run root
 fuse_threaded_daemon.c         run root
 fuse_permissions.c             run root
+fuse_readdirplus.c             run root
 remount_busy.c                 run root
 fuse_xattr.c                   run root
 native_stdio_lock.c            run
@@ -601,6 +610,7 @@ siocoutq.c                     run
 sock_ifconf_sizing.c           run
 signal_group_blocked_eintr.c   run
 scm_credentials_rules.c        run
+unix_peek_fds.c                run
 unix_scm_before_accept.c       run
 unix_recv_name.c               run
 x86_unaligned_lock.c           run=x86

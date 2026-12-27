@@ -146,16 +146,33 @@ void task_leave_session(struct task *task) {
 // therefore refuses the terminal access that would have stopped it (EIO)
 // instead of sending SIGTTIN/SIGTTOU, and AOK had no notion of this at all.
 //
+// Linux's will_become_orphaned_pgrp, for the terminal and for an exit, which leaves
+// out `ignore`, the process that is going. Two kinds of member are no way back: a
+// process that has ended -- all of it, not one whose main thread alone has, which
+// can still be waiting for the job -- and one init has adopted, since init resumes
+// nobody's stopped jobs.
+//
 // Caller holds pids_lock, which is what keeps the membership lists still.
-bool pgroup_is_orphaned(pid_t_ pgid, pid_t_ sid) {
+bool pgrp_is_orphaned(pid_t_ pgid, pid_t_ sid, const struct tgroup *ignore) {
     struct pid *pid = pid_get_global(pgid);
     if (pid == NULL)
         return true;
     struct tgroup *tgroup;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
         struct task *leader = tgroup->leader;
-        struct task *parent = leader != NULL ? leader->parent : NULL;
-        if (parent == NULL || parent->group == NULL || parent->group == tgroup)
+        if (tgroup == ignore || leader == NULL || tgroup->sid != sid)
+            continue;
+        bool alive = false;
+        struct task *thread;
+        list_for_each_entry(&tgroup->threads, thread, group_links) {
+            if (!thread->exiting && !thread->zombie) {
+                alive = true;
+                break;
+            }
+        }
+        struct task *parent = leader->parent;
+        if (!alive || parent == NULL || parent->group == NULL || parent->group == tgroup ||
+                parent->group == ignore || parent->tgid == 1)
             continue;
         lock(&parent->group->lock, 0);
         bool rescuer = parent->group->pgid != pgid && parent->group->sid == sid;

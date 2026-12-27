@@ -14,6 +14,9 @@
 
 struct fs_info {
     atomic_uint refcount;
+    // Of those, how many are tasks' own, and how many execs that may gain
+    // privilege it is held still for (exec_shares_fs). Under `lock`.
+    unsigned users, in_exec;
     mode_t_ umask;
     struct fd *pwd;
     struct fd *root;
@@ -22,6 +25,10 @@ struct fs_info {
 struct fs_info *fs_info_new(void);
 struct fs_info *fs_info_retain(struct fs_info *fs);
 struct fs_info *fs_info_copy(struct fs_info *fs);
+// One more task's (CLONE_FS). _EAGAIN while an exec has it held.
+int fs_info_share(struct fs_info *fs);
+// A task's own reference goes. Before the task stops pointing at it.
+void fs_info_leave(struct fs_info *fs);
 void fs_info_release(struct fs_info *fs);
 
 void fs_chdir(struct fs_info *fs, struct fd *pwd);

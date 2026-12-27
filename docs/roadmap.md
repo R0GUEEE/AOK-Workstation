@@ -370,7 +370,8 @@ it. What exists now:
   threads and processes as it starts,
   `checkpoint_shared.sh` that memory several mappings share is still shared and
   a deleted file keeps its contents, `checkpoint_sysv.sh` that System V
-  semaphores and message queues come back, `checkpoint_mounts.sh` that the mounts a
+  semaphores and message queues come back, `checkpoint_keys.sh` that keyrings
+  do, `checkpoint_mounts.sh` that the mounts a
   session made come back and a process in a chroot is still in it,
   `checkpoint_cgroup.sh` that cgroups come back with their limits, counts and
   members, and frozen ones still frozen,
@@ -795,13 +796,9 @@ answered it fastest -- the swap investigation settled a CPU-spin question from
 never enforced, so guest W^X is decorative -- a contained project with two
 candidate designs, an identified obstacle in fault delivery across four dispatch
 loops, and a note that it deserves its own before/after benchmark run rather
-than being folded into a sweep. PI futexes are ENOSYS, and the lock half is
-implementable while the priority-inheritance half is not -- so the honest shape
-is documented up front. `pipe(2)` cannot honour PIPE_BUF atomicity while it
-delegates to a host pipe. `tmpfs size=` is accepted and not enforced, which on a
-device with a jetsam budget is host memory. `fcntl(F_GETFL)` reports an
-`O_NONBLOCK` the guest never set. `/proc/locks` does not exist. FUSE has no
-attribute cache, and three separate absences follow from that one gap.
+than being folded into a sweep. PI futexes, the requeueing kind too, exclude and hand over as
+Linux's do, but nobody's priority is raised. `pipe(2)` cannot honour PIPE_BUF
+atomicity while it delegates to a host pipe.
 
 **The reported-issue burn-down.** Eighteen open, and two of them are the same
 network question from different angles:

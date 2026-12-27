@@ -179,6 +179,7 @@ void signal_restart_state_clear(void) {
     __atomic_store_n(&current->restart_interrupted_syscall_nohand, false, __ATOMIC_RELEASE);
     current->restart_nohand_pending = false;
     current->restart_sys_pending = false;
+    current->syscall_serial++;
 }
 
 // Is SIG one the shim is holding a native handler for? Its entry in

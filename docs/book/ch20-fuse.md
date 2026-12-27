@@ -417,12 +417,16 @@ known gaps, and both were silent failures rather than honest refusals:
   `fchdir(2)` have nothing to send, and are sent as `FUSE_ACCESS`; a daemon that
   answers `ENOSYS` lets everybody through and is not asked again. One mode still
   counts: a file that nobody may execute is not executed.
+- **`READDIRPLUS`**, which returns each entry's attributes alongside its name, so
+  that `ls -l` is one request and not one more for every file. A daemon is offered
+  it, and one that takes it gets it always, or, in the adaptive mode `libfuse` asks
+  for, at the start of a directory and wherever its names are being looked up
+  (`fuse_wants_plus`). A reply hands out a reference to every file in it, so one
+  nobody was left to take in gives them back
+  (`tests/manual/fuse_readdirplus.c`).
 
 What is still absent, and visibly so:
 
-- **`readdirplus`**, which returns each entry's attributes alongside its name
-  and would collapse `ls -l`'s `LOOKUP` per entry into one request. Until 579
-  there was nowhere to keep the answers; now there is, and it has not been done.
 - **splice**, which avoids a copy on the `/dev/fuse` transfer. The transfers
   here are not copy-bound.
 - The mapping and ordinary `read`/`write` are coherent at the sync points

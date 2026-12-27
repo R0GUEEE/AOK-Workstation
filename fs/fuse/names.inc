@@ -41,6 +41,16 @@ static bool fuse_believed(struct fuse_names *names, uint64_t until, uint64_t epo
     return epoch == names->epoch && (until == UINT64_MAX || until > fuse_now());
 }
 
+// One system call asks about a name once, however little the daemon lets it be
+// believed: the walk along a path and the operation at the end of it each come
+// here, and Linux makes them of one answer. 0 is no call that can be told from
+// the next, which a native program's cannot.
+static uint64_t fuse_this_call(void) {
+    if (current == NULL || current->native_running != NULL)
+        return 0;
+    return (uint64_t) current->pid << 40 | (current->syscall_serial & 0xffffffffff);
+}
+
 static struct fuse_seq fuse_seq_now(struct fuse_conn *conn) {
     lock(&conn->names.lock, 0);
     struct fuse_seq seq = {conn->names.names_seq, conn->names.attrs_seq};
@@ -217,11 +227,11 @@ static void fuse_name_drop(struct fuse_names *names, struct fuse_name *n, struct
     }
 }
 
-// Takes in the entry a LOOKUP or a creation answered with, and the reference
+// Takes in the entry a LOOKUP, a creation or a listing (`listed`) answered with, and the reference
 // that is in it. *out is the caller's to put; NULL for an entry that says there
 // is no such file. On an error the reference is still the caller's to give back.
 static int fuse_name_enter(struct fuse_conn *conn, struct fuse_node *parent, const char *name,
-        const struct fuse_entry_out *entry, struct fuse_seq seq, struct fuse_node **out) {
+        const struct fuse_entry_out *entry, struct fuse_seq seq, bool listed, struct fuse_node **out) {
     struct fuse_names *names = &conn->names;
     *out = NULL;
     // The root is nobody's child (fuse_lookup_name, create_new_entry).
@@ -239,8 +249,9 @@ static int fuse_name_enter(struct fuse_conn *conn, struct fuse_node *parent, con
 
     struct fuse_node *node = NULL, *dead = NULL;
     lock(&names->lock, 0);
+    uint64_t call = listed ? 0 : fuse_this_call();
     if (seq.names != names->names_seq)
-        name_until = 0;
+        name_until = call = 0;
     if (seq.attrs != names->attrs_seq)
         attr_until = 0;
     if (entry->nodeid != 0) {
@@ -260,11 +271,12 @@ static int fuse_name_enter(struct fuse_conn *conn, struct fuse_node *parent, con
         node->attr_epoch = names->epoch;
     }
     struct fuse_name *old = fuse_name_find(names, parent, name);
-    if (old != NULL && old->node != node) {
+    // ("No such file", said while names were changing, does not outweigh one.)
+    if (old != NULL && old->node != node && (node != NULL || seq.names == names->names_seq)) {
         fuse_name_drop(names, old, &dead);
         old = NULL;
     }
-    if (old == NULL && (node != NULL || name_until != 0)) {
+    if (old == NULL && (node != NULL || name_until != 0 || call != 0)) {
         fuse_name_insert(names, n, parent, node);
         old = n;
         n = NULL;
@@ -272,8 +284,14 @@ static int fuse_name_enter(struct fuse_conn *conn, struct fuse_node *parent, con
     if (old != NULL) {
         old->until = name_until;
         old->epoch = names->epoch;
+        old->call = call;
+        old->listed = listed;
         list_remove(&old->lru);
-        list_add_tail(&names->lru, &old->lru);
+        // Not worth a place once this call is over: the first to go.
+        if (node == NULL && name_until == 0)
+            list_add(&names->lru, &old->lru);
+        else
+            list_add_tail(&names->lru, &old->lru);
     }
     while (names->count > FUSE_NAMES_MAX)
         fuse_name_remove(names, list_first_entry(&names->lru, struct fuse_name, lru), &dead);
@@ -380,12 +398,19 @@ static int fuse_step(struct fuse_conn *conn, struct fuse_node *parent, const cha
         return _ENAMETOOLONG;
     lock(&names->lock, 0);
     struct fuse_name *n = fuse_name_find(names, parent, name);
-    if (n != NULL && fuse_believed(names, n->until, n->epoch)) {
-        list_remove(&n->lru);
-        list_add_tail(&names->lru, &n->lru);
+    bool believed = n != NULL && fuse_believed(names, n->until, n->epoch);
+    if (believed || (n != NULL && n->call != 0 && n->epoch == names->epoch && n->call == fuse_this_call())) {
+        if (believed) {
+            list_remove(&n->lru);
+            list_add_tail(&names->lru, &n->lru);
+        }
         struct fuse_node *node = n->node;
         if (node != NULL)
             node->refs++;
+        // It was worth having: the next part of the listing is asked for so too.
+        if (n->listed)
+            parent->plus_wanted = true;
+        n->listed = false;
         unlock(&names->lock);
         if (node == NULL)
             return _ENOENT;
@@ -396,23 +421,21 @@ static int fuse_step(struct fuse_conn *conn, struct fuse_node *parent, const cha
             *out = node;
         return err;
     }
+    parent->plus_wanted = true;
     struct fuse_seq seq = {names->names_seq, names->attrs_seq};
     unlock(&names->lock);
 
     struct fuse_entry_out entry;
     int err = fuse_lookup(conn, parent, name, &entry);
     if (err == _ENOENT) {
-        struct fuse_node *dead = NULL;
-        lock(&names->lock, 0);
-        n = fuse_name_find(names, parent, name);
-        if (n != NULL && seq.names == names->names_seq)
-            fuse_name_drop(names, n, &dead);
-        unlock(&names->lock);
-        fuse_forget_dead(conn, dead);
+        // Said for no time at all: for this call.
+        entry = (struct fuse_entry_out) {0};
+        struct fuse_node *none;
+        fuse_name_enter(conn, parent, name, &entry, seq, false, &none);
     }
     if (err < 0)
         return err;
-    err = fuse_name_enter(conn, parent, name, &entry, seq, out);
+    err = fuse_name_enter(conn, parent, name, &entry, seq, false, out);
     if (err < 0) {
         fuse_forget(conn, entry.nodeid, 1);
         return err;
@@ -458,7 +481,7 @@ static bool fuse_name_gone(struct fuse_conn *conn, struct fuse_node *dir, const 
     if (n != NULL && n->node != NULL)
         n->node->attr_until = 0;
     if (n != NULL && failed)
-        n->until = 0;
+        n->until = n->call = 0;
     else if (n != NULL) {
         fuse_link_gone(n->node);
         fuse_name_drop(names, n, &dead);
@@ -524,6 +547,22 @@ static void fuse_name_moved(struct fuse_conn *conn, struct fuse_node *src_dir, c
     free(moved);
 }
 
+// What a listing nobody took in handed out.
+static void fuse_plus_given_back(struct fuse_conn *conn, const char *buf, size_t len) {
+    struct fuse_entry_out entry;
+    struct fuse_dirent de;
+    for (size_t at = 0, head = sizeof(entry) + sizeof(de); at + head <= len; ) {
+        memcpy(&entry, buf + at, sizeof(entry));
+        memcpy(&de, buf + at + sizeof(entry), sizeof(de));
+        const char *name = buf + at + head;
+        if (de.namelen == 0 || de.namelen > len - at - head || memchr(name, '/', de.namelen) != NULL)
+            return;
+        if (!(name[0] == '.' && (de.namelen == 1 || (de.namelen == 2 && name[1] == '.'))))
+            fuse_forget(conn, entry.nodeid, 1);
+        at += FUSE_DIRENT_ALIGN(head + de.namelen);
+    }
+}
+
 // The answer to a request nobody waited for: whoever asked was interrupted. What
 // it handed out is given back, and what it changed is found out anew, since it
 // may have happened after others asked.
@@ -554,6 +593,8 @@ static void fuse_answered_late(struct fuse_conn *conn, struct fuse_req *req) {
     }
     if (nodeid != in->nodeid)
         fuse_forget(conn, nodeid, 1);
+    if (req->opcode == FUSE_READDIRPLUS)
+        fuse_plus_given_back(conn, req->out, req->out_len);
     switch (req->opcode) {
         case FUSE_SETATTR: case FUSE_SYMLINK: case FUSE_MKNOD: case FUSE_MKDIR:
         case FUSE_UNLINK: case FUSE_RMDIR: case FUSE_RENAME: case FUSE_RENAME2:

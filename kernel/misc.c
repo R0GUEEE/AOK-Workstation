@@ -46,11 +46,6 @@
 
 #define PRCTL_DEFAULT_TIMERSLACK_NS_ 50000
 
-#define KEYCTL_GET_KEYRING_ID_ 0
-#define KEYCTL_JOIN_SESSION_KEYRING_ 1
-#define KEYCTL_SETPERM_ 5
-#define KEYCTL_LINK_ 8
-#define KEYCTL_SESSION_TO_PARENT_ 18
 
 #define ARCH_SET_GS_ 0x1001
 #define ARCH_SET_FS_ 0x1002
@@ -442,28 +437,6 @@ int_t sys_arch_prctl_guest(int_t code, guest_addr_t addr) {
 
 int_t sys_arch_prctl(int_t code, addr_t addr) {
     return sys_arch_prctl_guest(code, addr);
-}
-
-int_t sys_keyctl(dword_t cmd, dword_t arg2, dword_t arg3, dword_t arg4, dword_t arg5) {
-    STRACE("keyctl(%u, %#x, %#x, %#x, %#x)", cmd, arg2, arg3, arg4, arg5);
-    switch (cmd) {
-        case KEYCTL_GET_KEYRING_ID_:
-            return 1;
-        case KEYCTL_JOIN_SESSION_KEYRING_:
-            return 1;
-        case KEYCTL_SETPERM_:
-        case KEYCTL_SESSION_TO_PARENT_:
-        // Links one keyring's key into another (e.g. the user keyring into
-        // the session keyring, systemd-executor's setup_keyring() for every
-        // service with KeyringMode=shared, the default). We have no real
-        // kernel keyring backing store -- every keyring ID this stub hands
-        // out is already the same placeholder (1) -- so there's nothing to
-        // actually link; accept as a no-op, matching KEYCTL_SETPERM above.
-        case KEYCTL_LINK_:
-            return 0;
-        default:
-            return _ENOSYS;
-    }
 }
 
 #define REBOOT_MAGIC1 0xfee1dead

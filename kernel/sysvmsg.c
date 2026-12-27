@@ -33,6 +33,7 @@
 #define IPC_STAT_    2
 #define IPC_INFO_    3
 #define MSG_STAT_    11
+#define MSG_INFO_    12
 #define MSG_STAT_ANY_ 13
 #define IPC_64_      0x100
 
@@ -392,11 +393,35 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
     struct ipc_namespace *ns = ipc_ns_current();
     int cmd_base = cmd & ~IPC_64_;
 
-    if (cmd_base == IPC_INFO_) // no tool we care about consumes the limits
-        return _EINVAL;
-
+    struct msg_queue *queue;
     lock(&ns->msg_lock, 0);
-    struct msg_queue *queue = msg_find_by_id(ns, msqid);
+    if (cmd_base == IPC_INFO_ || cmd_base == MSG_INFO_) {
+        int_t queues = 0, messages = 0, bytes = 0;
+        list_for_each_entry(&ns->msg_queues, queue, qlist) {
+            queues++;
+            messages += (int_t) queue->qnum;
+            bytes += (int_t) queue->cbytes;
+        }
+        unlock(&ns->msg_lock);
+        // struct msginfo: how many queues, messages and bytes there are take three
+        // of the limits' places. (Its last, segments, is a short.)
+        bool use = cmd_base == MSG_INFO_;
+        const int_t info[8] = {use ? queues : MSGMNI_ * MSGMNB_ / 1024, use ? messages : MSGMNB_, MSGMAX_,
+            MSGMNB_, MSGMNI_, 16, use ? bytes : MSGMNB_, 0xffff};
+        return user_write(buf, info, sizeof(info)) ? _EFAULT : queues > 0 ? queues - 1 : 0;
+    }
+    // By place, not by id, as semctl's SEM_STAT.
+    const bool by_place = cmd_base == MSG_STAT_ || cmd_base == MSG_STAT_ANY_;
+    if (by_place) {
+        int at = msqid;
+        struct msg_queue *each;
+        queue = NULL;
+        list_for_each_entry(&ns->msg_queues, each, qlist)
+            if (at-- == 0)
+                queue = each;
+    } else {
+        queue = msg_find_by_id(ns, msqid);
+    }
     if (queue == NULL) {
         unlock(&ns->msg_lock);
         return _EINVAL;
@@ -518,6 +543,8 @@ int_t sys_msgctl_guest(int_t msqid, int_t cmd, guest_addr_t buf) {
             if (user_write(buf, &info, sizeof(info)))
                 err = _EFAULT;
         }
+        if (err == 0 && by_place)
+            err = queue->id;
         unlock(&ns->msg_lock);
         return err;
     }
@@ -544,15 +571,14 @@ int_t sys_msgctl(int_t msqid, int_t cmd, addr_t buf) {
 // /proc/sysvipc/msg -- see the note on proc_sysvipc_show_sem.
 void proc_sysvipc_show_msg(struct proc_data *buf) {
     struct ipc_namespace *ns = ipc_ns_current();
-    proc_printf(buf, "%10s %10s %-10s %10s %10s %5s %5s %5s %5s %5s %5s %10s %10s %10s\n",
-                "key", "msqid", "perms", "cbytes", "qnum", "lspid", "lrpid",
-                "uid", "gid", "cuid", "cgid", "stime", "rtime", "ctime");
+    proc_printf(buf, "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid"
+                "      stime      rtime      ctime\n");
     lock(&ns->msg_lock, 0);
     struct msg_queue *q;
     list_for_each_entry(&ns->msg_queues, q, qlist) {
         if (q->removed)
             continue;
-        proc_printf(buf, "%10d %10d %-10o %10zu %10zu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n",
+        proc_printf(buf, "%10d %10d  %4o  %10zu %10zu %5d %5d %5u %5u %5u %5u %10lld %10lld %10lld\n",
                     (int) q->key, q->id, q->mode & 0777, q->cbytes, q->qnum,
                     (int) current_pid_shown(q->lspid), (int) current_pid_shown(q->lrpid),
                     current_uid_shown(q->uid), current_gid_shown(q->gid),

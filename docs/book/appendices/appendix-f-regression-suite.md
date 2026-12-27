@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-764 C programs in `tests/manual/`, of which **706 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+775 C programs in `tests/manual/`, of which **716 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -84,6 +84,7 @@ does not say what it is for.
 | `checkpoint_forking.c` | — | checkpoint_forking.c -- helper for checkpoint_forking.sh: threads and processes made as fast as they can be, so that a save's freeze meets some... |
 | `checkpoint_fpenv/witness.c` | — | checkpoint_fpenv/witness.c -- see tests/manual/checkpoint_fpenv.sh. Sets a rounding mode and raises a flag, reports them, sleeps through the save,... |
 | `checkpoint_freeze_restart.c` | — | checkpoint_freeze_restart.c -- a checkpoint freeze must be invisible to a task blocked in a syscall. Driven by checkpoint_freeze_restart.sh, which... |
+| `checkpoint_keys.c` | — | Keyrings after a checkpoint and a restore: the same numbers, contents and permissions, in the same keyrings, and each task with those it had. Run... |
 | `checkpoint_landlock.c` | — | checkpoint_landlock.c -- a Landlock sandbox across a checkpoint. Driven by checkpoint_landlock.sh: it needs ISH_GUEST_CHECKPOINT=1, and its second... |
 | `checkpoint_lazy_reservation.c` | yes | checkpoint_lazy_reservation.c -- reserved address space across a checkpoint. |
 | `checkpoint_mounts.c` | — | Mounts and chroots after a checkpoint and a restore; run by checkpoint_mounts.sh. Every check is made twice, before the save (so what is expected... |
@@ -106,6 +107,7 @@ does not say what it is for.
 | `clock_boot_origin.c` | yes | clock_boot_origin -- the guest's boot-relative clocks measure time since the GUEST booted, and absolute deadlines on them still mean what they say. |
 | `clone_error_cleanup.c` | yes | clone_error_cleanup.c — regression for the clone() error-path session/pgroup corruption (issue #423 Tier 2). |
 | `clone_pidfd_efault.c` | yes | clone_pidfd_efault.c -- clone(CLONE_PIDFD) with nowhere to put the descriptor. Linux fails the call with EFAULT and leaves nothing behind: no... |
+| `clone_ptrace.c` | yes | clone(2) with CLONE_PTRACE: the child is traced by whoever traces the caller, though the tracer asked for none of its forks. The tracer gets the... |
 | `clone_untraced.c` | yes | clone with CLONE_UNTRACED, and which event a tracer gets for which clone. |
 | `concurrent_dir_futex.c` | yes | Two read-modify-writes that were not atomic against other threads. |
 | `concurrent_exec_tlb.c` | yes | concurrent_exec_tlb.c — regression for the stale-TLB use-after-free on execve (issue #469: arm64 cargo/rustc SIGILL at pc 0, host SIGSEGV). |
@@ -148,6 +150,7 @@ does not say what it is for.
 | `exec_perm_rules.c` | yes | What execve accepts, and what a program keeps across one. |
 | `exec_setid_unsafe/probe.c` | — | Probe: what a traced / no_new_privs exec of a set-id binary runs with. |
 | `exec_setid_unsafe/runas.c` | — | runas UID GID GROUP prog args...: become an ordinary user, as camd's uid 1000 (supplementary group GROUP) ran the probe. |
+| `exec_shared_fs.c` | yes | A set-id program does not get its rights when the process that execs it shares its working directory (CLONE_FS) with another process, which could... |
 | `exec_shebang_interpreter.c` | yes | What a #! line names, and what actually runs. |
 | `exec_standin_trap.c` | yes | A shell that execs a program which traps a signal: the pid is that program on Linux, so a trapped SIGTERM or SIGHUP leaves it running until its... |
 | `execve_arg_max.c` | yes | execve() takes as much argument and environment text as Linux's stack-based limit allows. |
@@ -199,12 +202,14 @@ does not say what it is for.
 | `fuse_init_flags.c` | yes | What a FUSE daemon is offered and told, and what it may leave out or say unasked: FUSE_DONT_MASK, the umask, reads and writes larger than one... |
 | `fuse_names.c` | yes | What the kernel remembers of a FUSE mount's files between calls: that it holds on to what it has looked up, believes a name and its attributes for... |
 | `fuse_permissions.c` | yes | Who may do what on a FUSE mount: the daemon says, unless the mount has default_permissions, and then the modes do. |
+| `fuse_readdirplus.c` | yes | READDIRPLUS on a FUSE mount: a listing whose entries come with their attributes, so that `ls -l` is one request and not one more for every file.... |
 | `fuse_threaded_daemon.c` | yes | fuse_threaded_daemon.c — the FUSE daemon is a THREAD of the process using the mount, rather than a separate process. |
 | `fuse_userns.c` | yes | FUSE in a user namespace: a sandbox's root may mount a filesystem served by its own daemon, and the conversation is in the sandbox's terms. |
 | `fuse_xattr.c` | yes | Extended attributes and POSIX ACLs on a FUSE mount: which calls reach the daemon and as what, what the kernel decides without it, and that ACLs... |
 | `futex2_calls.c` | yes | futex_waitv, futex_wake, futex_wait and futex_requeue (449, 454 to 456): the futex calls that name each word's size, and can wait for several at once. |
 | `futex_core.c` | yes | FUTEX_WAIT and FUTEX_WAKE: EAGAIN on a changed word, timeouts, single and counted wakes, FUTEX_WAKE_OP, and signals interrupting a wait with and... |
 | `futex_pi.c` | yes | PI futexes: FUTEX_LOCK_PI, LOCK_PI2, TRYLOCK_PI and UNLOCK_PI, by raw syscall (so musl runs it too), and glibc's PTHREAD_PRIO_INHERIT mutexes on... |
+| `futex_requeue_pi.c` | yes | FUTEX_WAIT_REQUEUE_PI and FUTEX_CMP_REQUEUE_PI: a condition variable whose waiters go from its word to a PI lock, or come back holding it. AOK... |
 | `futex_robust_requeue.c` | yes | Three futex defects, one of which disabled an entire POSIX feature. |
 | `futex_shared_mapping.c` | yes | futex_shared_mapping: a futex in shared memory is one futex, whichever mapping, descriptor or process reaches the word. |
 | `futex_timeout_duration.c` | yes | A futex timeout has to last as long as it was asked to last. |
@@ -249,6 +254,7 @@ does not say what it is for.
 | `jit_writer_starvation.c` | yes | A compute-bound thread must not stall its siblings for seconds. |
 | `kcmp.c` | yes | kcmp(2): compare whether two processes share a kernel resource. systemd uses KCMP_FILE heavily (fd-store dedup, serialization across re-exec); AOK... |
 | `keyctl_link.c` | yes | keyctl(KEYCTL_LINK, ...) must not ENOSYS: systemd-executor's setup_keyring() runs this for every service with the default KeyringMode=shared (link... |
+| `keyrings.c` | yes | add_key(2), request_key(2), keyctl(2), /proc/keys and /proc/key-users. |
 | `kmsg_records.c` | yes | /dev/kmsg hands back RECORDS, not the log's raw bytes. |
 | `kmsg_stream.c` | yes | The kernel log, as the two files every syslog daemon opens. |
 | `landlock_calls.c` | yes | landlock_calls.c -- Landlock: a program giving up rights to files, TCP ports, abstract sockets and signals for itself and what it starts. Every... |
@@ -257,6 +263,7 @@ does not say what it is for.
 | `lseek_errno_window.c` | yes | A 64-bit result whose low word looks like -errno is still a result. |
 | `madvise_dontfork.c` | yes | madvise(MADV_DONTFORK): the memory is not in a forked child at all, and MADV_DOFORK puts that back. AOK-Workstation took the advice and gave the... |
 | `madvise_lazy_reservation.c` | yes | A large anonymous mapping is MAPPED even before anything touches it. |
+| `madvise_private_file.c` | yes | MADV_DONTNEED on a private mapping of a file: what was written to it is dropped, and it shows the file again, as the file is now. |
 | `mem_conformance.c` | yes | mem_conformance.c — self-checking regression lock for the memory-management conformance fixes found by differential testing against real Linux... |
 | `mem_guard_small_growth.c` | yes | The jetsam headroom guard must never refuse a SMALL growth. |
 | `mem_vsz_rss_peaks.c` | yes | VmSize counts the whole address space, VmRSS what is actually in memory, and VmPeak and VmHWM are high-water marks of each. |
@@ -342,6 +349,7 @@ does not say what it is for.
 | `open_tmpfile.c` | yes | O_TMPFILE: a file with no name, on the filesystem holding a directory, that linkat may give one later. It was refused (EOPNOTSUPP) on every AOK... |
 | `openat2_resolve.c` | yes | openat2's RESOLVE_* constraints. |
 | `orphan_pgrp_wait.c` | yes | Two things about who can be waited for, and who resumes a stopped job. |
+| `orphaned_pgrp.c` | yes | Which process groups are orphaned, and who hears of what. A background read is EIO, and not a stop, when the only member with a parent outside the... |
 | `overlayfs.c` | yes | overlayfs: reading through layers, copying up, whiteouts, renames, mounting. |
 | `pdeath_signal.c` | yes | pdeath_signal.c -- PR_SET_PDEATHSIG: the signal a process asked for when its parent dies is sent when Linux sends it, and forgotten when Linux... |
 | `pidfd_clone.c` | yes | pidfd functional behavior (issue #423 Tier 1b): CLONE_PIDFD, pidfd_open, and pidfd_send_signal (kernel/pidfd.c, kernel/fork.c). Complements... |
@@ -525,6 +533,7 @@ does not say what it is for.
 | `sysfs_power_supply.c` | yes | sysfs_power_supply.c — /sys/class/power_supply, the directory waybar's battery module has to be able to watch. |
 | `syslog_read_blocks.c` | yes | syslog(2) SYSLOG_ACTION_READ waits for something unread instead of answering 0. |
 | `syslog_read_clear.c` | yes | syslog(2) SYSLOG_ACTION_READ_CLEAR returns the byte count, not 0. |
+| `sysv_info.c` | yes | What ipcs and lsipc ask: IPC_INFO, SHM_INFO, SEM_INFO and MSG_INFO, the *_STAT commands that go by place and not by id, SHM_LOCK, and... |
 | `sysv_ipc.c` | yes | SysV message queues + semaphores (fakeroot's IPC substrate). |
 | `sysv_ipc_perms.c` | yes | sysv_ipc_perms.c -- the mode of a SysV semaphore set, message queue or shared memory segment is asked by the *ctl calls as well as by semop,... |
 | `sysv_msg_limits.c` | yes | sysv_msg_limits.c -- what bounds a System V message queue. msg_qbytes bounds the bytes queued, and the same number bounds the messages: an empty... |
@@ -548,6 +557,7 @@ does not say what it is for.
 | `tmpfs_accmode.c` | yes | A tmpfs file reads and writes only as its descriptor was opened to: write, pwrite and writev through an O_RDONLY descriptor are EBADF, and so are... |
 | `tmpfs_append.c` | yes | O_APPEND on tmpfs mounts (/tmp, /run, /dev/shm) -- and the same asserts on a non-tmpfs filesystem and on a memfd as controls. |
 | `tmpfs_exec.c` | yes | execve of a binary that lives on tmpfs, plus positional I/O on tmpfs. |
+| `tmpfs_inodes.c` | yes | tmpfs's nr_inodes=: how many files, directories and further names a mount may have. AOK took the option and let there be any number. Measured on... |
 | `tmpfs_mmap.c` | yes | tmpfs mmap: file-backed mappings on tmpfs mounts (/tmp, /run, /dev/shm). |
 | `tmpfs_nlink.c` | yes | tmpfs st_nlink maintenance. Was: fs/tmp.c never set stat.nlink, so every tmpfs file reported st_nlink == 0 -- which systemd-journald's... |
 | `tmpfs_statfs.c` | yes | tmpfs statfs: block/inode counts for tmpfs mounts (/tmp, /run, /dev/shm). |
@@ -569,6 +579,7 @@ does not say what it is for.
 | `unix_inflight_limit.c` | yes | unix_inflight_limit.c -- descriptors sent over an AF_UNIX socket and not yet received still count against the sender. A descriptor in a socket's... |
 | `unix_listen_nonblock.c` | yes | Two ways the X display broke the Wayland desktop, both where a guest AF_UNIX socket is a host one and Darwin answers differently from Linux. |
 | `unix_path_name_release.c` | yes | A unix socket bound to a PATH holds its filesystem node while it is bound, and lets go of it when it closes. |
+| `unix_peek_fds.c` | yes | A MSG_PEEK of a message with descriptors in it gives descriptors too, its own, and the read that follows still has them. AOK left them out, on... |
 | `unix_peercred_before_accept.c` | yes | A connecting AF_UNIX client's SO_PEERCRED is the listener's credentials, available as soon as connect() returns -- before the server accepts. |
 | `unix_recv_name.c` | yes | recvmsg and recvfrom on an AF_UNIX stream socket, given a buffer for the sender's address. The peer of a socketpair (or of any connection whose... |
 | `unix_scm_before_accept.c` | yes | Linux lets an AF_UNIX SOCK_STREAM client pass file descriptors with SCM_RIGHTS as soon as connect(2) returns. The transport connection exists at... |

@@ -555,7 +555,7 @@ static ssize_t signalfd_read(struct fd *fd, void *buf, size_t bufsize) {
             unlock(&fd->lock);
             return _EAGAIN;
         }
-        int err = wait_for(&fd->cond, &fd->lock, NULL);
+        int err = wait_for_blocked(&fd->cond, &fd->lock, NULL);
         if (err != 0) {
             // A signal this fd watches is BLOCKED in the caller -- that is what
             // makes signalfd work at all -- so its arrival is the event being

@@ -124,9 +124,11 @@ gids and pids as that namespace has them.
   `fsmount()`, a handle naming the mount's root without opening it — as Linux
   does. Opening it would send a request to a daemon that mounts first and
   serves after, and before 558 that is exactly where such a daemon hung.
-- **`readdirplus` and splice are not wired up.** libfuse falls back cleanly on
-  both; no daemon needs changing. `FUSE_INIT` negotiates neither, so a daemon
-  is never told a capability is present when it is not.
+- **`readdirplus` works, since 579:** a daemon that has it lists a directory with
+  every file's attributes in one request, so `ls -l` does not ask for each.
+- **Splice is not wired up.** libfuse falls back cleanly; no daemon needs
+  changing. `FUSE_INIT` does not offer it, so a daemon is never told a
+  capability is present when it is not.
 
 ## When something is wrong
 

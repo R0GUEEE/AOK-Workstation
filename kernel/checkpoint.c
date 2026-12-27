@@ -74,6 +74,7 @@
 
 #include "kernel/ipc_ns.h"
 #include "kernel/sysvipc.h"
+#include "kernel/keys.h"
 #include "kernel/mnt_ns.h"
 #include "fs/proc.h"
 #include "kernel/calls.h"
@@ -296,6 +297,8 @@ struct ckpt_header {
     uint64_t cgroups_size;
     // And of semaphore sets and message queues after those (sysv_ckpt_save).
     uint64_t sysv_size;
+    // And of keys after those (keys_ckpt_save).
+    uint64_t keys_size;
     // The guest's clocks at the freeze, and the host's wall clock with them
     // (struct guest_clock_reading). Without them a restored machine's clocks
     // restarted at zero, and every absolute CLOCK_MONOTONIC deadline in the

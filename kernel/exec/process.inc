@@ -153,15 +153,45 @@ struct exec_setid {
 // its own unprivileged user, ran sudo as root. And no_new_privs, which is what
 // the flag is for.
 //
-// Not modelled: Linux's third condition, a filesystem context shared with a
-// process outside this one (clone with CLONE_FS but not CLONE_THREAD).
+// And a filesystem context -- root, working directory, umask -- shared with a
+// process outside this one (clone with CLONE_FS but not CLONE_THREAD), which
+// could move a set-id program's root or directory under it. Held still until
+// the exec is over, so none can be made to share it after it was looked at.
+static bool exec_shares_fs(void) {
+    struct fs_info *fs = current->fs;
+    unsigned ours = 0;
+    complex_lockt(&pids_lock, 0);
+    struct task *task;
+    list_for_each_entry(&current->group->threads, task, group_links)
+        ours += task->fs == fs;
+    lock(&fs->lock, 0);
+    bool shared = fs->users > ours;
+    if (!shared && !exec_holds_fs) {
+        fs->in_exec++;
+        exec_holds_fs = true;
+    }
+    unlock(&fs->lock);
+    unlock(&pids_lock);
+    return shared;
+}
+// The exec is over. One that succeeded left no other thread to be in another.
+static void exec_fs_done(bool succeeded) {
+    if (!exec_holds_fs)
+        return;
+    exec_holds_fs = false;
+    struct fs_info *fs = current->fs;
+    lock(&fs->lock, 0);
+    fs->in_exec = succeeded || fs->in_exec == 0 ? 0 : fs->in_exec - 1;
+    unlock(&fs->lock);
+}
+
 static bool exec_gain_unsafe(void) {
     if (current->no_new_privs)
         return true;
     lock(&current->ptrace.lock, 0);
     bool unsafe = current->ptrace.traced && !current->ptrace_link_capable;
     unlock(&current->ptrace.lock);
-    return unsafe;
+    return exec_shares_fs() || unsafe;
 }
 
 // Linux's bprm_fill_uid and cap_bprm_creds_from_file, for a file whose set-id

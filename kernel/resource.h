@@ -115,6 +115,10 @@ struct rusage_ rusage_get_group_cpu_of(struct tgroup *group);
 struct rusage_ rusage_get_thread_cpu(struct task *task);
 // One live thread's usage, for the per-thread CPU clocks (kernel/time.c).
 struct rusage_ rusage_get_task(struct task *task);
+struct siginfo_;
+// A stop or continue notice's si_utime and si_stime: what `task`, one thread, has
+// used, as Linux fills them. The caller holds pids_lock.
+void siginfo_child_times(struct siginfo_ *info, struct task *task);
 void rusage_add(struct rusage_ *dst, struct rusage_ *src);
 int write_guest_rusage_abi(enum guest_abi abi, guest_addr_t addr, const struct rusage_ *rusage);
 #define RUSAGE_SELF_ 0

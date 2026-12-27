@@ -1,3 +1,4 @@
+#include "kernel/keys.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/personality.h"
@@ -115,6 +116,7 @@ void user_ns_release(struct user_namespace *ns) {
     // last on a chain of them.
     while (ns != NULL && atomic_fetch_sub(&ns->refcount, 1) == 1) {
         struct user_namespace *parent = ns->parent;
+        keys_user_ns_gone(ns);
         free(ns);
         ns = parent;
     }

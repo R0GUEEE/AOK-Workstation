@@ -1075,6 +1075,18 @@ static bool amd64_native_ipc_and_io(struct cpu_state *cpu, qword_t syscall_num,
         amd64_syscall_result_dword(cpu, (dword_t) sys_open_by_handle_at_guest((fd_t) raw_args[0],
                 raw_args[1], (dword_t) raw_args[2]));
         return true;
+    case 248: // add_key(type, desc, payload, len, keyring)
+        amd64_syscall_result_dword(cpu, (dword_t) sys_add_key_guest(raw_args[0], raw_args[1],
+                raw_args[2], raw_args[3], (int_t) raw_args[4]));
+        return true;
+    case 249: // request_key(type, desc, callout, keyring)
+        amd64_syscall_result_dword(cpu, (dword_t) sys_request_key_guest(raw_args[0], raw_args[1],
+                raw_args[2], (int_t) raw_args[3]));
+        return true;
+    case 250: // keyctl(cmd, ...)
+        amd64_syscall_result_dword(cpu, (dword_t) sys_keyctl_guest((dword_t) raw_args[0], raw_args[1],
+                raw_args[2], raw_args[3], raw_args[4]));
+        return true;
     case 179: // quotactl(cmd, special, id, addr)
         amd64_syscall_result_dword(cpu, (dword_t) sys_quotactl_guest((dword_t) raw_args[0],
                 raw_args[1], (dword_t) raw_args[2], raw_args[3]));

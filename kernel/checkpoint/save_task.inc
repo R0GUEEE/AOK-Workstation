@@ -1278,6 +1278,21 @@ static int ckpt_save_locked(const char *host_path, unsigned flags) {
         }
     }
     if (err == 0 && w.err == 0) {
+        char *keys = NULL;
+        size_t size = 0;
+        int kerr = keys_ckpt_save(snap.tasks, snap.count, &keys, &size);
+        if (kerr == 0 && size > CKPT_SYSV_MAX)
+            kerr = _E2BIG;
+        if (kerr < 0) {
+            ckpt_refuse("could not write the keyrings (%d)", -kerr);
+            err = kerr;
+        } else {
+            wr(&w, keys, size);
+            h.keys_size = size;
+        }
+        free(keys);
+    }
+    if (err == 0 && w.err == 0) {
         int terr = ckpt_tmpfs_save(&w, snap.tasks[0], &h.n_tmpfs);
         if (terr < 0) {
             ckpt_refuse("could not write the tmpfs contents (%d)", -terr);

@@ -4,18 +4,21 @@
 //   - HWCAP2_MOPS, ID_AA64ISAR2.MOPS and /proc/cpuinfo's "mops" agree;
 //   - the bytes, across page boundaries, and nothing outside the range;
 //   - CPY is a memmove in both overlap directions;
-//   - the end registers: Xd and Xs advanced by the count, Xn = 0;
+//   - the end registers: Xn = 0, Xd and Xs advanced by the count, or where they
+//     were after a CPY that had to go backward;
 //   - a zero count touches nothing;
 //   - a fault part way reports one of the triple's instructions, and once
 //     the handler maps the page, returning restarts it and the whole copy
 //     (or set) comes out right -- the progress-in-registers design --
 //     including a backward CPY, and a fault on the destination side;
-//   - a "negative" count does nothing; SET from XZR stores zeros;
+//   - a "negative" count is a huge one, and runs until it faults; SET from XZR
+//     stores zeros;
 //   - SET whose every page takes the TLB's slow path fills every byte;
 //   - 600 random lengths, alignments and overlaps against memmove/memset.
 // The instructions are .inst words, so any assembler builds this. SKIPs
 // unless arm64 with HWCAP2_MOPS.
 #define _GNU_SOURCE
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -126,6 +129,12 @@ static void on_segv(int sig, siginfo_t *info, void *uc_) {
     fill(hole, pg, 7);
 }
 
+static sigjmp_buf over;
+static void give_up(int sig) {
+    (void) sig;
+    siglongjmp(over, 1);
+}
+
 int main(int argc, char **argv) {
     test_init(argc, argv);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -139,7 +148,7 @@ int main(int argc, char **argv) {
     uint64_t isar2;
     __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(isar2));
     ck("ID_AA64ISAR2.MOPS", (isar2 >> 16) & 0xf, 1);
-    char line[512];
+    static char line[4096];
     int saw_mops = 0;
     FILE *f = fopen("/proc/cpuinfo", "r");
     while (f != NULL && fgets(line, sizeof(line), f) != NULL)
@@ -191,8 +200,9 @@ int main(int argc, char **argv) {
             memcpy(want, a, area);
             memmove(want + (dst - a), want + (src - a), n);
             r = run_cpy(dst, src, n);
-            if (first_diff(a, want, area) != area || r.d != (uint64_t) (dst + n) ||
-                    r.s != (uint64_t) (src + n) || r.n != 0) {
+            size_t moved = dir && shift < n ? 0 : n;
+            if (first_diff(a, want, area) != area || r.d != (uint64_t) (dst + moved) ||
+                    r.s != (uint64_t) (src + moved) || r.n != 0) {
                 test_logf("  cpy dir=%d n=%zu shift=%zu wrong\n", dir, n, shift);
                 bad++;
             }
@@ -214,8 +224,9 @@ int main(int argc, char **argv) {
                 memcpy(want, a, 2 * pg);
                 memmove(want + (dst - a), want + (src - a), n);
                 r = run_cpy(dst, src, n);
-                if (first_diff(a, want, 2 * pg) != 2 * pg || r.d != (uint64_t) (dst + n) ||
-                        r.s != (uint64_t) (src + n) || r.n != 0) {
+                size_t moved = dir && shift < n ? 0 : n;
+                if (first_diff(a, want, 2 * pg) != 2 * pg || r.d != (uint64_t) (dst + moved) ||
+                        r.s != (uint64_t) (src + moved) || r.n != 0) {
                     test_logf("  small cpy n=%zu dir=%d shift=%zu wrong\n", n, dir, shift);
                     bad++;
                 }
@@ -281,7 +292,9 @@ int main(int argc, char **argv) {
     ck("cpyf fault: pc is one of the triple's",
        fault_pc >= pc_p && fault_pc <= pc_e, 1);
     ck("cpyf fault: address is the hole", fault_addr, (uintptr_t) hole);
-    ck("cpyf fault: Xn is what is left from the hole", fault_x7 <= n - (size_t) (hole - (a + start)), 1);
+    // (Counted down to zero, or, as option A has it, up.)
+    uint64_t left = (int64_t) fault_x7 < 0 ? -fault_x7 : fault_x7;
+    ck("cpyf fault: Xn is what is left from the hole", left <= n - (size_t) (hole - (a + start)), 1);
     memcpy(want, a + start, n);   // a now has the hole's pattern mapped in
     ck("cpyf fault: restarted copy is whole", first_diff(b, want, n), n);
     ck("cpyf fault: end Xd", r.d, (uint64_t) (b + n));
@@ -333,8 +346,8 @@ int main(int argc, char **argv) {
         ck("cpy backward fault: address is the hole", fault_addr >= (uintptr_t) hole &&
            fault_addr < (uintptr_t) hole + pg, 1);
         ck("cpy backward fault: restarted memmove is whole", first_diff(a, want, area), area);
-        ck("cpy backward fault: end Xd", r.d, (uint64_t) (dst + n));
-        ck("cpy backward fault: end Xs", r.s, (uint64_t) (src + n));
+        ck("cpy backward fault: end Xd", r.d, (uint64_t) dst);
+        ck("cpy backward fault: end Xs", r.s, (uint64_t) src);
         ck("cpy backward fault: end Xn", r.n, 0);
     }
 
@@ -349,15 +362,52 @@ int main(int argc, char **argv) {
     ck("cpyf write fault: restarted copy is whole", first_diff(b + start, a + start, n), n);
     ck("cpyf write fault: end Xn", r.n, 0);
 
-    // A "negative" count does nothing and leaves Xn 0; SET from XZR stores 0.
+    // A backward CPY that faults when less is left than lies between the two: the
+    // rest no longer overlaps, and it is a backward copy all the same.
+    hole = a + pg;
+    munmap(hole, pg);
+    fill(a, pg, 14);
+    fill(a + 2 * pg, 2 * pg, 14);
+    memcpy(want, a, pg);
+    fill(want + pg, pg, 7);
+    memcpy(want + 2 * pg, a + 2 * pg, 2 * pg);
+    {
+        uint8_t *src = a + pg + 500, *dst = src + pg;
+        memmove(want + (dst - a), want + (src - a), pg + 200);
+        faults = 0;
+        r = run_cpy(dst, src, pg + 200);
+        ck("cpy backward, a late fault: one fault", faults, 1);
+        ck("cpy backward, a late fault: whole", first_diff(a, want, area), area);
+        ck("cpy backward, a late fault: end Xd", r.d, (uint64_t) dst);
+        ck("cpy backward, a late fault: end Xs", r.s, (uint64_t) src);
+        ck("cpy backward, a late fault: end Xn", r.n, 0);
+    }
+
+    // A "negative" count is a huge one: it goes on until there is no memory.
+    struct sigaction out = { .sa_handler = give_up, .sa_flags = SA_NODEFER };
+    sigaction(SIGSEGV, &out, NULL);
+    uint8_t *edge = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(edge + 2 * pg, pg);
+    static volatile int which;
+    for (which = 0; which < 3; which++) {
+        fill(a, area, 15);
+        memset(edge, 0, 2 * pg);
+        if (sigsetjmp(over, 1) == 0) {
+            if (which == 0)
+                run_cpyf(edge + pg, a, (uint64_t) -5);
+            else if (which == 1)
+                run_set(edge + pg, (uint64_t) INT64_MIN, 0x77);
+            else
+                run_cpy(edge + pg, a + pg, (uint64_t) -5);  // whichever way
+            ck("n<0: ran until it faulted", which, 99);
+        }
+        ck("n<0: the byte before the start", edge[pg - 1], 0);
+        if (which < 2)
+            ck("n<0: the page was filled", edge[2 * pg - 1], which ? 0x77 : a[pg - 1]);
+    }
+    sigaction(SIGSEGV, &sa, NULL);
     fill(b, area, 13);
     memcpy(want, b, area);
-    r = run_cpyf(b + 10, a, (uint64_t) -5);
-    ck("cpyf n<0: nothing written", first_diff(b, want, area), area);
-    ck("cpyf n<0: Xd unchanged", r.d, (uint64_t) (b + 10));
-    ck("cpyf n<0: Xn", r.n, 0);
-    r = run_set(b + 10, (uint64_t) INT64_MIN, 0x77);
-    ck("set n=INT64_MIN: nothing written", first_diff(b, want, area), area);
     memset(want + 3000, 0, 5000);
     r = run_setz(b + 3000, 5000);
     ck("set xzr: zeros across a page", first_diff(b, want, area), area);
@@ -412,8 +462,9 @@ int main(int argc, char **argv) {
         }
         memmove(want + dof, want + so, len);
         r = op ? run_cpyf(a + dof, a + so, len) : run_cpy(a + dof, a + so, len);
-        if (first_diff(a, want, area) != area || r.d != (uint64_t) (a + dof + len) ||
-                r.s != (uint64_t) (a + so + len) || r.n != 0) {
+        size_t moved = !op && dof > so && dof - so < len ? 0 : len;
+        if (first_diff(a, want, area) != area || r.d != (uint64_t) (a + dof + moved) ||
+                r.s != (uint64_t) (a + so + moved) || r.n != 0) {
             test_logf("  random op=%d len=%zu src+%zu dst+%zu wrong\n", op, len, so, dof);
             bad++;
         }

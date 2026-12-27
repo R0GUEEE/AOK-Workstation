@@ -623,6 +623,12 @@ int_t sys_capget(addr_t header_addr, addr_t data_addr);
 int_t sys_capset(addr_t header_addr, addr_t data_addr);
 int_t sys_capget_guest(guest_addr_t header_addr, guest_addr_t data_addr);
 int_t sys_capset_guest(guest_addr_t header_addr, guest_addr_t data_addr);
+// kernel/keys.c
+int_t sys_add_key_guest(guest_addr_t type, guest_addr_t desc, guest_addr_t payload, qword_t len, int_t ring);
+int_t sys_request_key_guest(guest_addr_t type, guest_addr_t desc, guest_addr_t callout, int_t dest);
+int_t sys_keyctl_guest(dword_t cmd, guest_addr_t arg2, guest_addr_t arg3, guest_addr_t arg4, guest_addr_t arg5);
+int_t sys_add_key(addr_t type, addr_t desc, addr_t payload, dword_t len, int_t ring);
+int_t sys_request_key(addr_t type, addr_t desc, addr_t callout, int_t dest);
 int_t sys_keyctl(dword_t cmd, dword_t arg2, dword_t arg3, dword_t arg4, dword_t arg5);
 dword_t sys_getcwd(addr_t buf_addr, dword_t size);
 dword_t sys_getcwd_guest(guest_addr_t buf_addr, dword_t size);
