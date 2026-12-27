@@ -377,7 +377,7 @@ systemd never saw a unit's cgroup empty, and every failed one-shot service on an
 Arch boot waited out its 90-second stop timeout.
 
 Since December 2026 there is a real hierarchy (`kernel/cgroup.c`), one for the
-whole machine however often cgroup2 is mounted, and four of its files act.
+whole machine however often cgroup2 is mounted, and these of its files act.
 
 - **`cgroup.kill`** sends SIGKILL to every process in the cgroup and below it.
   One that is in the middle of a fork is no way out: the fork looks at the
@@ -389,6 +389,16 @@ whole machine however often cgroup2 is mounted, and four of its files act.
   get through; a handler waits for the thaw. A system call that was waiting goes
   on where it was. The exceptions start their timeout again: a futex wait,
   `sigtimedwait`, `semtimedop` and a socket's receive timeout.
+- **`cpu.max`** is a quota of CPU time for every period. A thread that exists
+  only while some cgroup has one adds up what the cgroup's host threads have
+  used, looks again no later than the quota could run out, and holds the
+  cgroup's tasks where they would take a signal until the next period begins
+  (`kernel/cgroup/cpu.inc`). It learns of an overrun after the fact, so a period
+  can go a little over; the next ones pay for it. `cpu.max.burst` lets unused
+  quota be saved up, and `cpu.stat` counts the periods and the time held.
+- **`memory.high`** kills nobody. A process over it has pages put in swap, and
+  then waits before it goes on, longer the further over it is, by Linux's
+  formula and at most 2 seconds at a time.
 - **`memory.max`** is a limit on the anonymous memory the cgroup's processes
   have used and still hold, pages that several of them share counted once. A
   process over it first has pages put in swap, as far as `memory.swap.max` lets
@@ -398,6 +408,8 @@ whole machine however often cgroup2 is mounted, and four of its files act.
   clone past it, in the cgroup or in one below it, is `EAGAIN`. Nothing else is
   refused: a process can be moved into a full cgroup, and a limit can be set
   under what is running already.
+- **`cgroup.max.descendants` and `cgroup.max.depth`** limit the tree: `mkdir`
+  past either is `EAGAIN`.
 
 `pids.current` is a running total, unlike the memory charge below. A task is
 counted when its fork begins and given back when it is reaped, not when it ends,
@@ -414,10 +426,12 @@ comes, so a cgroup may go over by a few pages, or by what one system call wrote.
 
 What is not charged is as important to know. The pages of files are not, nor
 files on a tmpfs, nor what a program under `/AOK/native` allocates, because that
-is host memory. There is no `memory.high`, no `cgroup.max.*`, no
-pressure files, and the cpu and io controllers are still only names that
-systemd is glad to see. A native program's own threads are host threads, so
-`pids.max` counts the program as one task.
+is host memory. What AOK could store and
+not keep has no file at all: `cpu.weight` (the host decides which thread runs),
+`memory.low` and `memory.min`, the pressure files, and everything of the io
+controller, which is still only a name that systemd is glad to see. A native
+program's own threads are host threads, so `pids.max` counts the program as one
+task, and `cpu.max` counts and holds only its first thread.
 
 ## 10.10 Reporting faithfully what you do not implement
 

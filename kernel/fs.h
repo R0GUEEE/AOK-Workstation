@@ -122,6 +122,12 @@ int fs_rebase_shown_link_path(struct fs_info *fs, char *path);
 // answer). The DESTINATION's resolution is fixed and not the caller's
 // business.
 int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw, int src_norm);
+// Gives a name to the file `fd` holds, which its own path does not lead to: one
+// opened O_TMPFILE, or whose other names it was not opened by. ENOENT when it
+// may have none.
+int generic_link_pathless(struct fd *fd, struct fd *dst_at, const char *dst_raw);
+// Is it one that has had no name yet and may be given one?
+bool generic_fd_nameless(struct fd *fd);
 int generic_unlinkat(struct fd *at, const char *path);
 int generic_rmdirat(struct fd *at, const char *path);
 int generic_renameat(struct fd *src_at, const char *src, struct fd *dst_at, const char *dst, int flags);
@@ -789,6 +795,13 @@ extern const struct fs_ops tmpfs;
 uint64_t tmpfs_next_inode(uint64_t least);
 void tmpfs_ckpt_set_inode(const char *guest_path, uint64_t ino);
 extern const struct fs_ops devtmpfs;
+// O_TMPFILE on these: fs/generic.c's struct unnamed_ops.
+struct fd *fakefs_open_unnamed(struct mount *mount, const char *dir, int flags, int mode);
+int fakefs_link_unnamed(struct fd *fd, const char *dst);
+bool fakefs_unnamed_linkable(struct fd *fd);
+struct fd *tmpfs_open_unnamed(struct mount *mount, const char *dir, int flags, int mode);
+int tmpfs_link_unnamed(struct fd *fd, const char *dst);
+bool tmpfs_unnamed_linkable(struct fd *fd);
 extern const struct fs_ops sysfs;
 extern const struct fs_ops cgroupfs;
 extern const struct fs_ops cgroup2fs;

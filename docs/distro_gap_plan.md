@@ -104,7 +104,7 @@ What is left:
 | Gap | Who meets it | Label |
 | --- | --- | --- |
 | `unshare -C` and `-T` | containers | Fixed (tests/manual/cgroup_namespace.c, time_namespace.c) |
-| `cpu.max` | `CPUQuota=` limits nothing | Missing, needed |
+| `cpu.max` | `CPUQuota=` limits nothing | Built 2026-12-26 (`cgroup_cpu`) |
 | `add_key`, `keyctl` | systemd before every unit, `su`, `sudo` | Missing, harmless |
 | `clone3` with CLONE_INTO_CGROUP | systemd, which falls back | Fixed |
 | `bpf` | systemd, which falls back | Missing, harmless |

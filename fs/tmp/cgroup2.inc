@@ -748,8 +748,10 @@ int cgroup2_ckpt_restore(const char *data, size_t size, struct cgroup_member **m
         return _ENOMEM;
     struct cgroup2_reader r = {.at = data, .left = size};
     int err = 0;
+    atomic_store(&cgroup_making_again, true);
     while (err == 0 && r.left != 0)
         err = cgroup2_ckpt_restore_dir(&r, root, members, count);
+    atomic_store(&cgroup_making_again, false);
     tmp_dirent_release(root);
     return err;
 }

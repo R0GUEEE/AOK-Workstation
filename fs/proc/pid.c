@@ -1221,19 +1221,14 @@ static unsigned collect_pending_reservations(struct mem *mem, struct mem_lazy_ma
     return pending_n;
 }
 
+static void maps_print_reservation(struct proc_data *buf, const struct mem_lazy_map *l);
+
 // Emit any lazy reservation starting before `limit`, keeping proc_maps_dump's
 // output in address order.
 static void emit_pending_maps(struct proc_data *buf, struct mem_lazy_map *pending,
                               unsigned pending_n, unsigned *pending_i, page_t limit) {
     while (*pending_i < pending_n && pending[*pending_i].start < limit) {
-        struct mem_lazy_map *l = &pending[(*pending_i)++];
-        proc_printf(buf, "%08llx-%08llx %c%c%c%c 00000000 00:00 %-10d \n",
-                (unsigned long long) (l->start << PAGE_BITS),
-                (unsigned long long) (l->end << PAGE_BITS),
-                l->flags & P_READ ? 'r' : '-',
-                l->flags & P_WRITE ? 'w' : '-',
-                l->flags & P_EXEC ? 'x' : '-',
-                l->flags & P_SHARED ? 's' : 'p', 0);
+        maps_print_reservation(buf, &pending[(*pending_i)++]);
     }
 }
 
@@ -1299,20 +1294,89 @@ static unsigned long maps_region_offset(const struct pt_entry *start_pt) {
 struct maps_mark {
     struct fd *fd;
     bool deleted;
+    dev_t_ dev;
+    uint64_t ino;
 };
 
 static void maps_mark_deleted(struct fd *fd, char *path, bool unreachable, struct maps_mark *mark) {
-    if (unreachable)
-        return;
     if (fd != mark->fd) {
-        char probe[MAX_PATH + 1];
-        snprintf(probe, sizeof(probe), "%s", path);
-        generic_mark_deleted(fd, probe, sizeof(probe));
         mark->fd = fd;
-        mark->deleted = strcmp(probe, path) != 0;
+        mark->deleted = false;
+        if (!unreachable) {
+            char probe[MAX_PATH + 1];
+            snprintf(probe, sizeof(probe), "%s", path);
+            generic_mark_deleted(fd, probe, sizeof(probe));
+            mark->deleted = strcmp(probe, path) != 0;
+        }
+        fd_identity(fd, &mark->ino, &mark->dev);
     }
     if (mark->deleted && strlen(path) + 10 < MAX_PATH)
         strcat(path, " (deleted)");
+}
+
+// What maps and smaps say a region is of: a name (MAX_PATH long, empty for
+// plain memory), and the device and inode number of its file.
+struct maps_object {
+    dev_t_ dev;
+    uint64_t ino;
+};
+
+static struct maps_object maps_region_object(const struct pt_entry *start_pt, char *path, struct maps_mark *mark) {
+    const struct data *data = start_pt->data;
+    // Shared memory with no file of the guest's is a file of the kernel's own
+    // tmpfs on Linux, where a memfd's is (kernel/memfd.c has its device).
+    const struct maps_object internal = {.dev = dev_make(0, FAKE_DEV_MINOR_MEMFD)};
+    struct maps_object object = {0};
+    path[0] = '\0';
+    if (start_pt->flags & P_GROWSDOWN) {
+        strcpy(path, "[stack]");
+    } else if (data->name != NULL) {
+        snprintf(path, MAX_PATH, "%s", data->name);
+    } else if (data->shared_key != 0) {
+        // The segment's id is its inode number, as on Linux.
+        snprintf(path, MAX_PATH, "/SYSV%08x (deleted)", data->shm_key);
+        object = internal;
+        object.ino = (uint64_t) data->shm_id;
+    } else if ((start_pt->flags & (P_ANONYMOUS | P_SHARED)) == (P_ANONYMOUS | P_SHARED)) {
+        // Of /dev/zero too. No number: AOK keeps none for it, and a large one
+        // is several struct datas under one region.
+        strcpy(path, "/dev/zero (deleted)");
+        object = internal;
+    } else if (data->fd != NULL) {
+        bool unreachable;
+        generic_getpath_shown(data->fd, path, &unreachable);
+        maps_mark_deleted(data->fd, path, unreachable, mark);
+        object = (struct maps_object) {.dev = mark->dev, .ino = mark->ino};
+    }
+    return object;
+}
+
+// One region's line, as Linux's show_vma_header_prefix writes it: the name, if
+// there is one, starts at the column where a kernel of the reader's word size
+// puts it.
+static void maps_print_region(struct proc_data *buf, page_t start, page_t end, unsigned flags,
+                              unsigned long offset, struct maps_object object, const char *path) {
+    char line[160];
+    int len = snprintf(line, sizeof(line), "%08llx-%08llx %c%c%c%c %08lx %02x:%02x %"PRIu64" ",
+            (unsigned long long) (start << PAGE_BITS), (unsigned long long) (end << PAGE_BITS),
+            flags & P_READ ? 'r' : '-',
+            flags & P_WRITE ? 'w' : '-',
+            flags & P_EXEC ? 'x' : '-',
+            flags & P_SHARED ? 's' : 'p',
+            offset, (unsigned) dev_major(object.dev), (unsigned) dev_minor(object.dev), object.ino);
+    if (path[0] == '\0') {
+        proc_printf(buf, "%s\n", line);
+        return;
+    }
+    int column = current == NULL || task_is_64bit(current) ? 72 : 48;
+    proc_printf(buf, "%s%*s %s\n", line, len < column ? column - len : 0, "", path);
+}
+
+// A reservation's line: shared memory is named, as maps_region_object names it.
+static void maps_print_reservation(struct proc_data *buf, const struct mem_lazy_map *l) {
+    bool shared = (l->flags & P_SHARED) != 0;
+    struct maps_object object = {.dev = shared ? dev_make(0, FAKE_DEV_MINOR_MEMFD) : 0};
+    maps_print_region(buf, l->start, l->end, l->flags, 0, object, shared ? "/dev/zero (deleted)" : "");
 }
 
 static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, struct proc_data *buf);
@@ -1346,7 +1410,6 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
             break;
         page_t start = page;
         struct pt_entry *start_pt = mem_pt(mem, start);
-        struct data *data = start_pt->data;
 
         // find the end of said region
         while (page < mem->page_limit) {
@@ -1382,27 +1445,9 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
         emit_pending_maps(buf, pending, pending_n, &pending_i, start);
 
         // output info
-        char path[MAX_PATH] = "";
-        if (start_pt->flags & P_GROWSDOWN) {
-            static const char s[] = "[stack]";
-            memcpy(path, s, sizeof(s));
-        } else if (data->name != NULL) {
-            strncpy(path, data->name, sizeof(path) - 1);
-            path[sizeof(path) - 1] = '\0';
-        } else if (data->fd != NULL) {
-            bool unreachable;
-            generic_getpath_shown(start_pt->data->fd, path, &unreachable);
-            maps_mark_deleted(start_pt->data->fd, path, unreachable, &mark);
-        }
-        proc_printf(buf, "%08llx-%08llx %c%c%c%c %08lx 00:00 %-10d %s\n",
-                (unsigned long long) (start << PAGE_BITS), (unsigned long long) (end << PAGE_BITS),
-                start_pt->flags & P_READ ? 'r' : '-',
-                start_pt->flags & P_WRITE ? 'w' : '-',
-                start_pt->flags & P_EXEC ? 'x' : '-',
-                start_pt->flags & P_SHARED ? 's' : 'p',
-                maps_region_offset(start_pt),
-                0, // inode
-                path);
+        char path[MAX_PATH];
+        struct maps_object object = maps_region_object(start_pt, path, &mark);
+        maps_print_region(buf, start, end, start_pt->flags, maps_region_offset(start_pt), object, path);
     }
     emit_pending_maps(buf, pending, pending_n, &pending_i, mem->page_limit);
     mem_read_unlock_quiesce_aware(mem);
@@ -1489,7 +1534,7 @@ static uint64_t smaps_run_sharers(struct mem *mem, const struct smaps_run *run) 
 
 static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t start, page_t end,
                                struct pt_entry *start_pt, const struct smaps_run *runs,
-                               size_t nruns, const char *path, bool print_header,
+                               size_t nruns, struct maps_object object, const char *path, bool print_header,
                                struct smaps_totals *totals) {
     uint64_t region_pages = (uint64_t)(end - start);
     uint64_t size_kb = region_pages * (PAGE_SIZE / 1024);
@@ -1543,13 +1588,7 @@ static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t sta
     uint64_t locked_kb = start_pt->locked ? pss_kb : 0;
 
     if (print_header) {
-        proc_printf(buf, "%08llx-%08llx %c%c%c%c %08lx 00:00 %-10d %s\n",
-                (unsigned long long) (start << PAGE_BITS), (unsigned long long) (end << PAGE_BITS),
-                start_pt->flags & P_READ ? 'r' : '-',
-                start_pt->flags & P_WRITE ? 'w' : '-',
-                start_pt->flags & P_EXEC ? 'x' : '-',
-                shared ? 's' : 'p',
-                maps_region_offset(start_pt), 0, path);
+        maps_print_region(buf, start, end, start_pt->flags, maps_region_offset(start_pt), object, path);
         proc_printf(buf, "Size:           %8"PRIu64" kB\n", size_kb);
         proc_printf(buf, "KernelPageSize: %8u kB\n", PAGE_SIZE / 1024);
         proc_printf(buf, "MMUPageSize:    %8u kB\n", PAGE_SIZE / 1024);
@@ -1603,13 +1642,7 @@ static void proc_smaps_reservation(struct proc_data *buf, struct mem *mem, const
         return;
     uint64_t size_kb = (uint64_t) (l->end - l->start) * (PAGE_SIZE / 1024);
     bool shared = (l->flags & P_SHARED) != 0;
-    proc_printf(buf, "%08llx-%08llx %c%c%c%c %08lx 00:00 %-10d \n",
-            (unsigned long long) (l->start << PAGE_BITS), (unsigned long long) (l->end << PAGE_BITS),
-            l->flags & P_READ ? 'r' : '-',
-            l->flags & P_WRITE ? 'w' : '-',
-            l->flags & P_EXEC ? 'x' : '-',
-            shared ? 's' : 'p',
-            0ul, 0);
+    maps_print_reservation(buf, l);
     proc_printf(buf, "Size:           %8"PRIu64" kB\n", size_kb);
     proc_printf(buf, "KernelPageSize: %8u kB\n", PAGE_SIZE / 1024);
     proc_printf(buf, "MMUPageSize:    %8u kB\n", PAGE_SIZE / 1024);
@@ -1665,7 +1698,6 @@ static void proc_smaps_walk(struct proc_entry *entry, struct task *task, struct 
             break;
         page_t start = page;
         struct pt_entry *start_pt = mem_pt(mem, start);
-        struct data *data = start_pt->data;
         size_t nruns = 0;
 
         while (page < mem->page_limit) {
@@ -1734,20 +1766,10 @@ static void proc_smaps_walk(struct proc_entry *entry, struct task *task, struct 
         rollup_end = end;
         any_region = true;
 
-        char path[MAX_PATH] = "";
-        if (start_pt->flags & P_GROWSDOWN) {
-            static const char s[] = "[stack]";
-            memcpy(path, s, sizeof(s));
-        } else if (data->name != NULL) {
-            strncpy(path, data->name, sizeof(path) - 1);
-            path[sizeof(path) - 1] = '\0';
-        } else if (data->fd != NULL) {
-            bool unreachable;
-            generic_getpath_shown(data->fd, path, &unreachable);
-            maps_mark_deleted(data->fd, path, unreachable, &mark);
-        }
+        char path[MAX_PATH];
+        struct maps_object object = maps_region_object(start_pt, path, &mark);
 
-        proc_smaps_region(buf, mem, start, end, start_pt, runs, nruns, path, !rollup,
+        proc_smaps_region(buf, mem, start, end, start_pt, runs, nruns, object, path, !rollup,
                           &totals);
     }
     for (; pending_i < pending_n; pending_i++) {

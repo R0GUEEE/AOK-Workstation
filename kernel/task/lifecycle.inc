@@ -827,6 +827,7 @@ void task_run_current(void) {
         // checkpoint asked for from a syscall is taken here, one pass later,
         // which is what makes a restore continue instead of re-running the
         // request. See kernel/checkpoint.c.
+        cgroup_cpu_hold();
         checkpoint_park_if_frozen();
         checkpoint_run_pending();
         task_wait_for_mem_quiesce(save);

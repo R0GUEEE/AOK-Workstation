@@ -35,6 +35,7 @@ struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mod
 
 ssize_t realfs_readlink(struct mount *mount, const char *path, char *buf, size_t bufsize);
 int realfs_link(struct mount *mount, const char *src, const char *dst);
+int realfs_link_from(struct mount *mount, int src_dir, const char *src_name, const char *dst);
 int realfs_unlink(struct mount *mount, const char *path);
 int realfs_rmdir(struct mount *mount, const char *path);
 int realfs_rename(struct mount *mount, const char *src, const char *dst);

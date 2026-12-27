@@ -651,16 +651,12 @@ int nlibc_fsync(int fd);
 int nlibc_fdatasync(int fd);
 int nlibc_ftruncate(int fd, off_t len);
 int nlibc_syncfs(int fd);
-/* sync(2) and the extended-attribute family. Both answer with a constant the
- * guest's own syscall table already holds -- sync is a success stub there and
- * every xattr entry is _ENOTSUP -- rather than reaching the DEVICE's buffers
- * and the DEVICE's filesystem. Neither number reaches the generated header;
- * the .c says why for each. */
+/* sync(2) and the extended-attribute family: the guest's own calls, not the
+ * DEVICE's buffers and the DEVICE's filesystem. */
 void nlibc_sync(void);
 /* Darwin's xattr calls take a position and an options word; Linux's take
  * neither, and split "do not follow symlinks" into separate l-prefixed calls.
- * Every one of these is an ENOTSUP stub -- see the note above -- so only the
- * SHAPE has to match the platform, or the `#define getxattr nlibc_getxattr'
+ * The SHAPE has to match the platform, or the `#define getxattr nlibc_getxattr'
  * below turns glibc's own declaration into a conflicting one. */
 #if defined(__linux__)
 ssize_t nlibc_getxattr(const char *path, const char *name, void *value, size_t size);

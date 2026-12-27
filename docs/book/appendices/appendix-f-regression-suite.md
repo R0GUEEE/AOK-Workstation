@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-752 C programs in `tests/manual/`, of which **695 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+754 C programs in `tests/manual/`, of which **697 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -69,8 +69,9 @@ does not say what it is for.
 | `cat.c` | — | A minimal cat: a file named on the command line, or stdin, copied to stdout through stdio. |
 | `cgroup2_live.c` | yes | cgroup2's cgroup.procs, cgroup.threads and cgroup.events describe the live process table, and cgroup.events raises IN_MODIFY when it changes. |
 | `cgroup2_rmdir.c` | yes | An empty cgroup must be removable with rmdir(2). |
+| `cgroup_cpu.c` | yes | cpu.max: a cgroup gets its quota of CPU time in every period and no more, what cpu.stat says about it, and cgroup.max.descendants and... |
 | `cgroup_freeze_kill.c` | yes | cgroup.freeze and cgroup.kill, and what cgroup2 allows and refuses. |
-| `cgroup_memory.c` | yes | memory.max and the files that go with it. |
+| `cgroup_memory.c` | yes | memory.max, memory.high and the files that go with them. |
 | `cgroup_namespace.c` | yes | Cgroup namespaces (CLONE_NEWCGROUP), clone3's CLONE_INTO_CGROUP, and what the mount option nsdelegate makes of the first: unshare -C, systemd's... |
 | `cgroup_pids.c` | yes | pids.max: how many tasks a cgroup may have, what counts as one, and who is told when a fork is refused. |
 | `checkpoint_anonfd.c` | — | checkpoint_anonfd.c -- descriptors with no file behind them, across a checkpoint. Driven by checkpoint_anonfd.sh. |
@@ -330,7 +331,7 @@ does not say what it is for.
 | `opath_symlink_change.c` | yes | Changing a symlink through a descriptor that holds it (O_PATH \| O_NOFOLLOW): by its /proc/self/fd link, and with AT_EMPTY_PATH. |
 | `opath_symlink_pidfd_wait.c` | yes | O_PATH symlink fds + waitid(P_PIDFD): the systemd >= 260 boot layer after statx_mnt_id_timerfd. |
 | `open_flag_bits.c` | yes | open(2) with bits that are no flag. Linux drops them in open and openat, and openat2 refuses them. |
-| `open_tmpfile.c` | yes | O_TMPFILE: create an unnamed file on the filesystem holding a directory. |
+| `open_tmpfile.c` | yes | O_TMPFILE: a file with no name, on the filesystem holding a directory, that linkat may give one later. It was refused (EOPNOTSUPP) on every AOK... |
 | `openat2_resolve.c` | yes | openat2's RESOLVE_* constraints. |
 | `orphan_pgrp_wait.c` | yes | Two things about who can be waited for, and who resumes a stopped job. |
 | `overlayfs.c` | yes | overlayfs: reading through layers, copying up, whiteouts, renames, mounting. |
@@ -367,6 +368,7 @@ does not say what it is for.
 | `proc_link_chroot_escape.c` | yes | proc_link_chroot_escape.c -- a /proc/self/fd/N link to a file outside the caller's chroot leads to that file. Linux follows these links by jumping... |
 | `proc_link_deleted.c` | yes | " (deleted)" in what /proc shows for a file whose name no longer reaches it, and getcwd in a directory that has been removed. |
 | `proc_loadavg_rises.c` | yes | proc_loadavg_rises -- a busy task lifts the load average, and the average does not depend on anyone reading it. |
+| `proc_maps_objects.c` | yes | What /proc/<pid>/maps and smaps say each mapping is of. Linux gives the device and inode number of the file, which is how a reader (lsof, a... |
 | `proc_net_socket_ids.c` | yes | /proc/net/{tcp,tcp6,udp,udp6,unix} and NETLINK_SOCK_DIAG (what ss reads) must describe a socket by the numbers the rest of the system uses for it. |
 | `proc_pid_exit_race.c` | yes | Readers of /proc/<pid>/* must not deadlock against the process exiting. |
 | `proc_pid_io.c` | yes | proc_pid_io.c — self-checking regression lock for per-task I/O accounting (/proc/<pid>/io) and the /proc/vmstat pgpgin/pgpgout totals that feed... |

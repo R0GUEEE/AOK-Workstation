@@ -1,4 +1,4 @@
-// memory.max and the files that go with it.
+// memory.max, memory.high and the files that go with them.
 //
 // AOK said it had the memory controller and gave no cgroup a memory.max, so a
 // unit's MemoryMax= and a container's memory limit did nothing. Now a cgroup's
@@ -215,6 +215,51 @@ static void test_swap(void) {
     puts_to("m/s/memory.swap.max", "0", 0);
 }
 
+// Says how far it has got, in quarters of a MiB.
+static void work_eat_slowly(void) {
+    char *p = anon(eat_mib * MIB);
+    for (size_t at = 0; at < eat_mib * MIB; at += MIB / 4) {
+        fill(p + at, MIB / 4);
+        shared[1]++;
+    }
+    shared[0]++;
+    work_pause();
+}
+
+// Over memory.high nobody is killed: whoever wants more waits for it, longer and
+// longer.
+static void test_high(void) {
+    static const struct { const char *text; int fails; const char *reads; } values[] = {
+        {"0", 0, "0\n"}, {"1", 0, "0\n"}, {"100M", 0, "104857600\n"}, {"4097", 0, "4096\n"},
+        {"abc", 1, "4096\n"}, {"-1", 1, "4096\n"}, {"1 2", 1, "4096\n"}, {" max ", 0, "max\n"},
+    };
+    reads("m/memory.high", "max\n");
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        int err = put("m/memory.high", values[i].text);
+        check((err != 0) == values[i].fails, "write \"%s\" to memory.high: %s", values[i].text, strerror(err));
+        reads("m/memory.high", values[i].reads);
+    }
+    puts_to("m/memory.max", "max", 0);
+    puts_to("m/memory.high", "16M", 0);
+    long kills = field("m/memory.events", "oom_kill"), high = field("m/memory.events", "high");
+    pid_t pid = start(64, work_eat_slowly);
+    sleep_ms(3000);
+    check(shared[0] == 0 && shared[1] >= 40 && shared[1] < 160, "64 MiB over a high of 16: %lu quarters in 3 s", shared[1]);
+    check(field("m/memory.events", "high") > high, "it is an event: %s", get("m/memory.events"));
+    check(field("m/memory.events", "oom_kill") == kills && gone(pid, 10) == -1, "and nothing is killed");
+    puts_to("m/memory.high", "max", 0);
+    check(wait_shared(0, 1, 20000), "without it, it gets there");
+    finish(pid);
+    puts_to("m/memory.high", "16M", 0);
+    pid = start(64, work_eat_slowly);
+    sleep_ms(2000);
+    kill(pid, SIGKILL);
+    check(killed_by(pid, SIGKILL, 500), "SIGKILL ends the wait");
+    finish(pid);
+    puts_to("m/memory.high", "max", 0);
+    puts_to("m/memory.max", "32M", 0);
+}
+
 static void test_choice(void) {
     // The larger one goes and the other lives.
     pid_t small = start(12, work_eat);
@@ -265,6 +310,7 @@ int main(int argc, char **argv) {
     test_files();
     test_limit();
     test_swap();
+    test_high();
     test_choice();
     check(rmdir(in_base("m/s")) == 0 && rmdir(in_base("m")) == 0, "rmdir: %s", strerror(errno));
     if (!had)

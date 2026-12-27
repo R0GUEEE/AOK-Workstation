@@ -6,7 +6,8 @@ struct ckpt_restored_backing {
     uint32_t kind;
     struct fd *rd, *wr;        // the file, as its mappings had it open
     char *path;                // CKPT_BACK_DELETED: the name it has until the
-                               // restore is over, for its descriptors to open
+                               // restore is over, for its descriptors to open;
+                               // NULL for an O_TMPFILE file, opened through `wr`
     page_t page;               // CKPT_BACK_ANON: where in st->holder
     uint64_t size;
     int shm_id;
@@ -74,8 +75,16 @@ static int ckpt_remake_deleted(struct ckpt_restored_backing *b, const char *path
     snprintf(tries[2], sizeof(tries[2]), "/tmp/.aok-restored-%u", index);
     snprintf(tries[3], sizeof(tries[3]), "/.aok-restored-%u", index);
     struct fd *fd = ERR_PTR(_ENOENT);
-    unsigned t;
-    for (t = 0; t < 4; t++) {
+    unsigned t = 0;
+    // One that never had a name is made the way it was, so that it can still be
+    // given one.
+    if (rec->access & CKPT_BACK_NAMELESS) {
+        snprintf(tries[1], sizeof(tries[1]), "%.*s", dir == 0 ? 1 : dir, path);
+        fd = generic_open_realroot(tries[1], O_RDWR_ | O_TMPFILE_ | O_DIRECTORY_, 0600);
+        snprintf(tries[1], sizeof(tries[1]), "%.*s/.aok-restored-%u", dir, path, index);
+    }
+    bool nameless = !IS_ERR(fd);
+    for (; !nameless && t < 4; t++) {
         fd = generic_open_realroot(tries[t], O_RDWR_ | O_CREAT_ | O_EXCL_, 0600);
         if (!IS_ERR(fd))
             break;
@@ -83,7 +92,7 @@ static int ckpt_remake_deleted(struct ckpt_restored_backing *b, const char *path
     if (IS_ERR(fd))
         return (int) PTR_ERR(fd);
     b->wr = fd;
-    if ((b->path = strdup(tries[t])) == NULL) {
+    if (!nameless && (b->path = strdup(tries[t])) == NULL) {
         generic_unlinkat(AT_PWD, tries[t]);
         return _ENOMEM;
     }
@@ -97,6 +106,13 @@ static int ckpt_remake_deleted(struct ckpt_restored_backing *b, const char *path
         set(fd, make_attr(mode, rec->mode & 07777));
     }
     return err < 0 ? err : 0;
+}
+
+static struct fd *ckpt_open_deleted(struct ckpt_restored_backing *b, int flags) {
+    if (b->path != NULL)
+        return generic_open_realroot(b->path, flags, 0);
+    struct fd *fd = generic_reopen_pathless(b->wr, flags, false);
+    return fd == NULL ? ERR_PTR(_ENOENT) : fd;
 }
 
 static int ckpt_restore_backing(FILE *f, struct ckpt_restore_state *st, uint32_t index) {
@@ -134,7 +150,7 @@ static int ckpt_restore_backing(FILE *f, struct ckpt_restore_state *st, uint32_t
         if ((err = ckpt_remake_deleted(b, path, &rec, index)) < 0)
             return err;
         if (rec.access & CKPT_BACK_READ) {
-            b->rd = generic_open_realroot(b->path, O_RDONLY_, 0);
+            b->rd = ckpt_open_deleted(b, O_RDONLY_);
             if (IS_ERR(b->rd))
                 b->rd = NULL;
         }

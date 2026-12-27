@@ -11,6 +11,7 @@
 
 #include "kernel/calls.h"
 #include "kernel/fs.h"
+#include "kernel/cgroup.h"
 #include "kernel/checkpoint.h"
 #include "kernel/native.h"
 #include "kernel/native_io.h"
@@ -874,6 +875,7 @@ void native_checkpoint(void) {
     group_stop_wait();
     ptrace_trap_stop_if_pending();
 
+    cgroup_cpu_hold();
     // The checkpoint freezer's parking place for a native program. It never
     // reaches task_run_current's loop -- that loop is for translated code --
     // so this is where the machine stops for it, and where it is asked to

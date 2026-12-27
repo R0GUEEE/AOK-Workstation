@@ -319,7 +319,7 @@ static fd_t sys_openat_norm(fd_t at_f, guest_addr_t path_addr, dword_t flags, mo
     if (at == NULL)
         return _EBADF;
     struct fd *fd;
-    if (flags & O_CREAT_)
+    if (flags & (O_CREAT_ | O_TMPFILE_))
         apply_umask(&mode);
     TASK_MAY_BLOCK {
         fd = generic_openat_norm(at, path, flags, mode, extra_norm);
@@ -535,11 +535,10 @@ dword_t sys_readlinkat(fd_t at_f, addr_t path_addr, addr_t buf_addr, dword_t buf
 #define LINKAT_ALLOWED_FLAGS_ (AT_SYMLINK_FOLLOW_ | AT_EMPTY_PATH_)
 
 // linkat(fd, "", dst_at, dst, AT_EMPTY_PATH): give a second name to the object
-// a descriptor already names, without a path for it. The canonical caller is
-// O_TMPFILE materialisation, which AOK refuses at the open (see
-// tests/manual/open_tmpfile.c), but the idiom stands on its own -- it is how a
-// caller links what it holds open without racing a rename of the path it came
-// from.
+// a descriptor already names, without a path for it. The canonical caller gives
+// an O_TMPFILE file its name (tests/manual/open_tmpfile.c), but the idiom stands
+// on its own -- it is how a caller links what it holds open without racing a
+// rename of the path it came from.
 static dword_t sys_linkat_empty_path(fd_t src_at_f, struct fd *src_at, struct fd *dst_at, const char *dst, int_t flags) {
     // getname_uflags(): the flag is what makes an empty name legal at all, and
     // without it the name is rejected before do_linkat sees it.
@@ -567,9 +566,10 @@ static dword_t sys_linkat_empty_path(fd_t src_at_f, struct fd *src_at, struct fd
         return _EXDEV;
     // The path of an unlinked file is the name it had, so it may be another
     // file's now; linking by it linked that one. Linux will not name an inode
-    // that has no links left at all (vfs_link), which is ENOENT.
+    // that has no links left at all (vfs_link), which is ENOENT, unless it was
+    // made with none to be given one (O_TMPFILE).
     if (!generic_path_names_fd(src, src_at))
-        return _ENOENT;
+        return generic_link_pathless(src_at, dst_at, dst);
     // generic_getpath's answer already carries any chroot prefix, so it has to
     // be re-anchored at the REAL root -- see generic_open_realroot -- and for
     // a file in a mount `umount -l` detached it is a staging point, which the

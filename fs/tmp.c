@@ -69,6 +69,9 @@ struct tmp_inode {
         //char *symlink_data;
         struct fifo_file *fifo; // S_IFIFO: the shared named-pipe buffer
     };
+    // An O_TMPFILE file that may still be given a name (Linux's I_LINKABLE).
+    // Any other whose names are all gone may not.
+    bool linkable;
     // S_IFREG only: once the file has been mmapped, its contents live in this
     // unlinked host temp file instead of the malloc'd file_data buffer, so
     // guest mappings can be host mmaps of it (see tmpfs_inode_host_backing).
@@ -197,6 +200,7 @@ static struct tmp_inode *tmp_inode_new(mode_t_ mode, struct tmpfs_sb *sb) {
     node->stat.atime = node->stat.mtime = node->stat.ctime = now.tv_sec;
     node->stat.atime_nsec = node->stat.mtime_nsec = node->stat.ctime_nsec = now.tv_nsec;
     node->file_data = NULL; // also clears the ->fifo union slot for S_IFIFO
+    node->linkable = false;
     node->host_fd = -1;
     node->xattrs = NULL;
     node->cgroup = NULL;
@@ -410,18 +414,17 @@ static void tmp_dirent_init(struct tmp_dirent *dirent) {
     lock_init(&dirent->lock, "tmp_dirent_init\0");
 }
 
-// Frees the child inode on failure, so you don't need to! But be careful you don't free it yourself.
-// In other words: Takes ownership of `child`
+// The new entry holds a reference of its own on `child`; the caller keeps, and
+// releases, the one it has, whatever this returns. (It used to release the
+// caller's on failure and leave it on success, and the callers did not agree on
+// which: a hard link, and a new directory, left a reference behind, so a file
+// that ever had a second name kept its memory when all its names were gone.)
 static int tmpfs_dir_link(struct tmp_dirent *dir, const char *name, struct tmp_inode *child, struct tmp_dirent **dirent_out) {
-    if (!S_ISDIR(dir->inode->stat.mode)) {
-        tmp_inode_release(child);
+    if (!S_ISDIR(dir->inode->stat.mode))
         return _ENOTDIR;
-    }
     struct tmp_dirent *new_dirent = malloc(sizeof(struct tmp_dirent));
-    if (new_dirent == NULL) {
-        tmp_inode_release(child);
+    if (new_dirent == NULL)
         return _ENOMEM;
-    }
 
     tmp_dirent_init(new_dirent);
     strncpy(new_dirent->name, name, sizeof(new_dirent->name) - 1);
@@ -1470,6 +1473,7 @@ static int tmpfs_mkdir(struct mount *mount, const char *path, mode_t_ mode) {
 
     struct tmp_dirent *new_dirent = NULL;
     err = tmpfs_dir_link(parent, filename, inode, &new_dirent);
+    tmp_inode_release(inode);
     if (err == 0) {
         if (tmpfs_is_cgroup2_mount(mount)) {
             lock(&new_dirent->lock, 0);
@@ -1493,46 +1497,90 @@ out:
 // for "this filesystem cannot do links at all". Anything that makes a
 // temporary file and links it into place (dpkg, rename-by-link, maildir
 // delivery, GNU ln) failed on a tmpfs.
+static int tmpfs_link_inode(struct mount *mount, struct tmp_inode *inode, const char *dst) {
+    // Linking a directory is EPERM on every filesystem: it would make a cycle
+    // nothing can unwind.
+    if (S_ISDIR(inode->stat.mode))
+        return _EPERM;
+    const char *filename;
+    struct tmp_dirent *parent = tmpfs_lookup_parent(mount, dst, &filename);
+    if (IS_ERR(parent))
+        return PTR_ERR(parent);
+    if (parent == NULL)
+        return _EPERM;
+
+    lock(&parent->lock, 0);
+    int err = tmpfs_dir_lookup_existence(parent, filename);
+    if (err >= 0 && inode->stat.nlink == 0 && !inode->linkable)
+        err = _ENOENT;
+    if (err >= 0)
+        err = tmpfs_dir_link(parent, filename, inode, NULL);
+    if (err >= 0) {
+        lock(&inode->lock, 0);
+        inode->stat.nlink++;
+        inode->linkable = false;
+        tmpfs_update_ctime(inode);
+        unlock(&inode->lock);
+        tmpfs_update_mtime_and_ctime(parent->inode);
+    }
+    unlock(&parent->lock);
+    tmp_dirent_release(parent);
+    return err;
+}
+
 static int tmpfs_link(struct mount *mount, const char *src, const char *dst) {
     struct tmp_dirent *src_dirent = tmpfs_lookup(mount, src);
     if (IS_ERR(src_dirent))
         return PTR_ERR(src_dirent);
-    // Linking a directory is EPERM on every filesystem: it would make a cycle
-    // nothing can unwind.
-    if (S_ISDIR(src_dirent->inode->stat.mode)) {
-        tmp_dirent_release(src_dirent);
-        return _EPERM;
-    }
-
-    const char *filename;
-    struct tmp_dirent *parent = tmpfs_lookup_parent(mount, dst, &filename);
-    if (IS_ERR(parent)) {
-        tmp_dirent_release(src_dirent);
-        return PTR_ERR(parent);
-    }
-    if (parent == NULL) {
-        tmp_dirent_release(src_dirent);
-        return _EPERM;
-    }
-
-    lock(&parent->lock, 0);
-    int err = tmpfs_dir_lookup_existence(parent, filename);
-    if (err < 0)
-        goto out;
-    // tmpfs_dir_link consumes a reference on the inode on failure and retains
-    // one on success, so hand it one of its own.
-    err = tmpfs_dir_link(parent, filename, tmp_inode_retain(src_dirent->inode), NULL);
-    if (err == 0) {
-        lock(&src_dirent->inode->lock, 0);
-        src_dirent->inode->stat.nlink++;
-        tmpfs_update_ctime(src_dirent->inode);
-        unlock(&src_dirent->inode->lock);
-    }
-out:
-    unlock(&parent->lock);
-    tmp_dirent_release(parent);
+    int err = tmpfs_link_inode(mount, src_dirent->inode, dst);
     tmp_dirent_release(src_dirent);
     return err;
+}
+
+// A name for the file a descriptor holds, by whatever name it was opened or by
+// none.
+int tmpfs_link_unnamed(struct fd *fd, const char *dst) {
+    return tmpfs_link_inode(fd->mount, fd->tmpfs.dirent->inode, dst);
+}
+
+bool tmpfs_unnamed_linkable(struct fd *fd) {
+    return fd->tmpfs.dirent->inode->linkable;
+}
+
+// O_TMPFILE: a file in no directory. Its entry is as an unlinked file's is, one
+// its directory does not list, called what Linux calls it.
+struct fd *tmpfs_open_unnamed(struct mount *mount, const char *dir, int flags, int mode) {
+    if (tmpfs_is_cgroup2_mount(mount))
+        return ERR_PTR(_EOPNOTSUPP);
+    struct tmp_dirent *parent = tmpfs_lookup(mount, dir);
+    if (IS_ERR(parent))
+        return ERR_PTR(PTR_ERR(parent));
+    struct tmp_inode *inode = tmp_inode_new_in(parent->inode, S_IFREG | mode);
+    struct tmp_dirent *dirent = inode == NULL ? NULL : malloc(sizeof(struct tmp_dirent));
+    if (dirent == NULL) {
+        if (inode != NULL)
+            tmp_inode_release(inode);
+        tmp_dirent_release(parent);
+        return ERR_PTR(_ENOMEM);
+    }
+    inode->stat.nlink = 0;
+    inode->linkable = !(flags & O_EXCL_);
+    tmp_dirent_init(dirent);
+    snprintf(dirent->name, sizeof(dirent->name), "#%llu", (unsigned long long) inode->stat.inode);
+    dirent->inode = inode;
+    dirent->parent = parent;
+    dirent->index = 0;
+    list_init(&dirent->dir);
+
+    struct fd *fd = fd_create(&tmpfs_fdops);
+    if (fd == NULL) {
+        tmp_dirent_release(dirent);
+        return ERR_PTR(_ENOMEM);
+    }
+    fd->tmpfs.dirent = dirent;
+    fd->tmpfs.dir_pos = NULL;
+    fd->tmpfs.dots_pos = 0;
+    return fd;
 }
 
 static int tmpfs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev_t_ dev) {

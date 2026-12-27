@@ -781,43 +781,94 @@ bool procns_statat(struct fd *at, const char *path_raw, struct statbuf *stat, in
     return true;
 }
 
-// O_TMPFILE: create an unnamed file on the filesystem holding the named
-// directory. AOK cannot do this, and says so.
-//
-// It used to arrive as O_DIRECTORY plus an unrecognised bit, so the directory
-// was opened and the write mode then failed it with EISDIR -- an errno that
-// tells the caller it passed a directory, which is exactly what it meant to
-// do, and gives it nothing to act on.
-//
-// EOPNOTSUPP is the answer Linux gives when the filesystem has no ->tmpfile,
-// and it is the state AOK is actually in. It matters that this is a REFUSAL
-// rather than a partial implementation: the anonymous file itself would be
-// easy (create a hidden name, open it, unlink it), but a tmpfile opened
-// without O_EXCL can be given a name afterwards with
-// linkat("/proc/self/fd/N", ..., AT_SYMLINK_FOLLOW), and that needs linking an
-// inode that has none -- machinery AOK does not have. Callers commit to the
-// whole contract the moment open succeeds: systemd's open_tmpfile_linkable()
-// falls back to a named temporary file if the open fails, and calls
-// link_tmpfile() if it does not. Succeeding at open and failing at linkat
-// would break exactly the callers that handle the refusal correctly today.
-static struct fd *generic_open_tmpfile(struct fd *at, const char *path_raw, int flags) {
-    // Linux checks the access mode in the open flags before the filesystem is
-    // consulted: an unnamed file you cannot write is of no use to anyone.
-    if (!(flags & (O_WRONLY_ | O_RDWR_)))
+// A filesystem's part in O_TMPFILE: a new file on `mount` that no directory
+// lists, as it would be made in `dir` (fs/fd.h's fd, with everything but what
+// the open below adds), and later a name for the file a descriptor holds --
+// ENOENT when it may have none, because it was opened O_EXCL or had one and
+// lost it. Both under inodes_lock. Kept out of struct fs_ops for the reason
+// struct xattr_ops is (kernel/fs.h).
+struct unnamed_ops {
+    struct fd *(*open)(struct mount *mount, const char *dir, int flags, int mode);
+    int (*link)(struct fd *fd, const char *dst);
+    bool (*linkable)(struct fd *fd);
+};
+
+static const struct unnamed_ops *unnamed_ops_of(struct mount *mount) {
+    static const struct unnamed_ops of_fakefs = {fakefs_open_unnamed, fakefs_link_unnamed, fakefs_unnamed_linkable};
+    static const struct unnamed_ops of_tmpfs = {tmpfs_open_unnamed, tmpfs_link_unnamed, tmpfs_unnamed_linkable};
+    if (mount->fs == &fakefs)
+        return &of_fakefs;
+    if (mount->fs == &tmpfs || mount->fs == &devtmpfs)
+        return &of_tmpfs;
+    return NULL;
+}
+
+// O_TMPFILE: an unnamed file on the filesystem holding the named directory. A
+// filesystem that cannot make one says EOPNOTSUPP, as Linux does for one with
+// no ->tmpfile, and its callers make a named file instead: here a bound host
+// folder, an overlay, FUSE, procfs and its like. `*bind` is as in
+// generic_openat_path.
+static struct fd *generic_open_tmpfile(struct fd *at, const char *path_raw, int flags, int mode,
+                                       int extra_norm, struct mount **bind) {
+    // Decided from the flags before any filesystem is consulted (Linux's
+    // build_open_flags): an unnamed file you cannot write is of no use to
+    // anyone. O_CREAT is a file with a name.
+    if (!(flags & (O_WRONLY_ | O_RDWR_)) || (flags & (O_DIRECTORY_ | O_CREAT_)) != O_DIRECTORY_)
         return ERR_PTR(_EINVAL);
-    // ...and then that the path really is a directory, so the caller can tell
-    // "you named the wrong thing" from "this filesystem cannot do it".
     char path[MAX_PATH];
-    int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW);
+    int err = path_normalize(at, path_raw, path,
+            (flags & O_NOFOLLOW_ ? N_SYMLINK_NOFOLLOW : N_SYMLINK_FOLLOW) | extra_norm);
     if (err < 0)
         return ERR_PTR(err);
+    uint32_t rights = landlock_rights_at(path);
+    int mflags, seen_id;
+    bool seen_root;
+    struct mount *mount = find_mount_and_trim_path_seen(path, &mflags, &seen_id, &seen_root, bind);
+    if (mount == NULL)
+        return ERR_PTR(_ENOENT);
+    bool fs_blocks = mount->fs->may_block; // see generic_openat_path
+    if (!fs_blocks)
+        lock(&inodes_lock, 0);
     struct statbuf stat;
-    err = generic_statat(at, path_raw, &stat, 0);
-    if (err < 0)
+    const struct unnamed_ops *ops = unnamed_ops_of(mount);
+    err = mount->fs->stat(mount, path, &stat);
+    if (err >= 0 && !S_ISDIR(stat.mode))
+        err = _ENOTDIR;
+    if (err >= 0 && mount_flags_readonly(mflags))
+        err = _EROFS;
+    if (err >= 0)
+        err = access_check_file(&stat, AC_W | AC_X, mount, path, NULL);
+    if (err >= 0 && ops == NULL)
+        err = _EOPNOTSUPP;
+    if (err >= 0)
+        err = landlock_check_open(rights, S_IFREG, flags & ~O_TRUNC_);
+    struct fd *fd = err < 0 ? ERR_PTR(err) : ops->open(mount, path, flags, mode);
+    if (IS_ERR(fd)) {
+        if (!fs_blocks)
+            unlock(&inodes_lock);
+        mount_release(mount);
+        return fd;
+    }
+    fd->mount = mount;
+    fd->mount_flags = mflags;
+    fd->mnt_id = seen_id;
+    fd->mnt_root = seen_root;
+    fd->bind_mount = *bind;
+    *bind = NULL;
+    fd->flags = flags & ~(O_EXCL_ | O_TRUNC_ | O_NOCTTY_ | O_NONOTIFY_);
+    fd->type = S_IFREG;
+    // Its number always answers: the filesystem has just given it out.
+    err = mount->fs->fstat(fd, &stat);
+    if (err >= 0)
+        fd->inode = inode_get_unlocked(mount, stat.inode);
+    unlock(&inodes_lock);
+    if (err < 0) {
+        fd_close(fd);
         return ERR_PTR(err);
-    if (!S_ISDIR(stat.mode))
-        return ERR_PTR(_ENOTDIR);
-    return ERR_PTR(_EOPNOTSUPP);
+    }
+    fd->internal = (flags & O_NONOTIFY_) != 0;
+    landlock_opened(fd, rights);
+    return fd;
 }
 
 // The open by path, from generic_openat_norm below. `*bind` receives the bind
@@ -1282,16 +1333,7 @@ struct fd *generic_openat_norm(struct fd *at, const char *path_raw, int flags, i
     // which is the thing such a walk is asked not to do. The ordinary walk
     // meets the link and answers for it (fs/path.c).
     bool scoped = (extra_norm & (N_NO_SYMLINKS | N_NO_MAGICLINKS | N_IN_ROOT | N_BENEATH | N_NO_XDEV)) != 0;
-    if (flags & O_TMPFILE_) {
-        if (scoped) {
-            char path[MAX_PATH];
-            int err = path_normalize(at, path_raw, path, N_SYMLINK_FOLLOW | extra_norm);
-            return ERR_PTR(err < 0 ? err : _EOPNOTSUPP);
-        }
-        return generic_open_tmpfile(at, path_raw, flags);
-    }
-
-    if (!scoped) {
+    if (!scoped && !(flags & O_TMPFILE_)) {
         struct fd *procfd = procfd_openat(at, path_raw, flags);
         if (procfd != NULL)
             return procfd;
@@ -1304,7 +1346,9 @@ struct fd *generic_openat_norm(struct fd *at, const char *path_raw, int flags, i
     // A descriptor opened through a bind holds the bind as well as the origin
     // behind it, so the bind is busy while it is open: see fd->bind_mount.
     struct mount *bind = NULL;
-    struct fd *fd = generic_openat_path(at, path_raw, flags, mode, extra_norm, &bind);
+    struct fd *fd = flags & O_TMPFILE_
+        ? generic_open_tmpfile(at, path_raw, flags, mode, extra_norm, &bind)
+        : generic_openat_path(at, path_raw, flags, mode, extra_norm, &bind);
     if (IS_ERR(fd)) {
         if (bind != NULL)
             mount_release(bind);
@@ -1589,6 +1633,7 @@ int generic_getpath_backing(struct fd *fd, char *buf) {
     return getpath_common(fd, buf, GETPATH_BACKING, NULL);
 }
 
+static bool procfd_pathless(struct fd *at, const char *path_raw, struct fd **fd_out);
 int generic_accessat(struct fd *dirfd, const char *path_raw, int mode) {
     // access() follows the final symlink, so the procfs magic links need the
     // same bypass stat() gets -- see procns_statat.
@@ -1596,6 +1641,14 @@ int generic_accessat(struct fd *dirfd, const char *path_raw, int mode) {
     int ns_err;
     if (procns_statat(dirfd, path_raw, &ns_stat, &ns_err))
         return ns_err < 0 ? ns_err : access_check_at(&ns_stat, mode, dirfd, path_raw, true);
+    struct fd *fd;
+    if (procfd_pathless(dirfd, path_raw, &fd)) {
+        int err = generic_fstat(fd, &ns_stat);
+        if (err >= 0)
+            err = access_check_file(&ns_stat, mode, fd->mount, NULL, fd);
+        fd_close(fd);
+        return err;
+    }
 
     char path[MAX_PATH];
     int err = path_normalize(dirfd, path_raw, path, N_SYMLINK_FOLLOW);
@@ -1660,11 +1713,8 @@ static int landlock_refusal(int denied, struct mount *mount, const char *path, b
     return err < 0 ? err : denied;
 }
 
-int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw, int src_norm) {
-    char src[MAX_PATH];
-    int err = path_normalize(src_at, src_raw, src, src_norm);
-    if (err < 0)
-        return err;
+// link(2)'s destination, which is not there yet: a normalized path to make.
+static int link_dst(struct fd *dst_at, const char *dst_raw, char *dst) {
     // Only the destination: link("dir/.", new) is a different error entirely.
     // After the SOURCE lookup (do_linkat() resolves it before it calls
     // filename_create at all) and after the destination's own parent walk,
@@ -1673,8 +1723,65 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
         int walk = path_parent_walk(dst_at, dst_raw);
         return walk < 0 ? walk : _EEXIST;
     }
+    return path_normalize(dst_at, dst_raw, dst, N_SYMLINK_NOFOLLOW | N_PARENT_ONLY | N_PARENT_DIR_WRITE | N_CREATE_EEXIST_FIRST | N_SLASH_NOT_A_DIR);
+}
+
+// See kernel/fs.h.
+bool generic_fd_nameless(struct fd *fd) {
+    const struct unnamed_ops *ops = fd->mount == NULL ? NULL : unnamed_ops_of(fd->mount);
+    return ops != NULL && ops->linkable(fd);
+}
+
+// See kernel/fs.h.
+int generic_link_pathless(struct fd *fd, struct fd *dst_at, const char *dst_raw) {
+    char src[MAX_PATH], dst[MAX_PATH], guest_dst[MAX_PATH];
+    int err = link_dst(dst_at, dst_raw, dst);
+    if (err < 0)
+        return err;
+    strcpy(guest_dst, dst);
+    int dst_mflags;
+    struct mount *dst_mount = find_mount_and_trim_path_flags(dst, &dst_mflags);
+    if (dst_mount == NULL)
+        return _ENOENT;
+    const struct unnamed_ops *ops = fd->mount == NULL ? NULL : unnamed_ops_of(fd->mount);
+    struct statbuf stat;
+    bool named = generic_getpath(fd, src) >= 0;
+    if (mount_flags_readonly(dst_mflags))
+        err = _EROFS;
+    else if (dst_mount != fd->mount)
+        err = _EXDEV;
+    else if (ops == NULL)
+        err = _ENOENT;
+    else if (named && landlock_limits_files() && (err = generic_fstat(fd, &stat)) >= 0)
+        err = landlock_refusal(landlock_check_refer(src, &stat, guest_dst, NULL, false, false),
+                dst_mount, dst, true);
+    if (err >= 0) {
+        lock(&inodes_lock, 0);
+        err = ops->link(fd, dst);
+        unlock(&inodes_lock);
+    }
+    mount_release(dst_mount);
+    if (err >= 0 && named)
+        notify_linked(src, guest_dst);
+    return err;
+}
+
+int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, const char *dst_raw, int src_norm) {
+    // The file a /proc/<pid>/fd/N holds, when no name leads to it any more.
+    if (src_norm & N_SYMLINK_FOLLOW) {
+        struct fd *fd;
+        if (procfd_pathless(src_at, src_raw, &fd)) {
+            int err = generic_link_pathless(fd, dst_at, dst_raw);
+            fd_close(fd);
+            return err;
+        }
+    }
+    char src[MAX_PATH];
+    int err = path_normalize(src_at, src_raw, src, src_norm);
+    if (err < 0)
+        return err;
     char dst[MAX_PATH];
-    err = path_normalize(dst_at, dst_raw, dst, N_SYMLINK_NOFOLLOW | N_PARENT_ONLY | N_PARENT_DIR_WRITE | N_CREATE_EEXIST_FIRST | N_SLASH_NOT_A_DIR);
+    err = link_dst(dst_at, dst_raw, dst);
     if (err < 0)
         return err;
     // Pre-trim copies for inotify; see generic_openat.
@@ -2141,6 +2248,41 @@ int generic_setattrat(struct fd *at, const char *path_raw, struct attr attr, boo
     return generic_setattrat_checked(at, path_raw, attr, follow_links, true);
 }
 
+// A file reached through /proc/<pid>/fd/N that has no name left: Linux's walk
+// lands on the file itself, where the link's text names nothing, or whatever
+// has taken the name since. True with a reference in *fd_out; false for any
+// other path, a file its name still leads to included.
+static bool procfd_pathless(struct fd *at, const char *path_raw, struct fd **fd_out) {
+    struct fd *fd;
+    int err;
+    // (An error is the walk's to report: it asks the same question.)
+    if (!procfd_resolve(at, path_raw, &fd, &err, NULL) || err < 0)
+        return false;
+    char path[MAX_PATH];
+    if (fd->mount == NULL || fd->mount->fs == &procfs || fd_is_opath_link(fd) || fd_is_opath_held(fd) ||
+            generic_getpath(fd, path) < 0 || generic_path_names_fd(path, fd)) {
+        fd_close(fd);
+        return false;
+    }
+    *fd_out = fd;
+    return true;
+}
+
+static int setattr_pathless(struct fd *fd, struct attr attr, bool check) {
+    struct statbuf stat = {};
+    int err = mount_flags_readonly(fd->mount_flags) ? _EROFS : generic_fstat(fd, &stat);
+    // By its own permissions, not the descriptor's: this was asked by path.
+    if (err >= 0 && check)
+        err = setattr_check(&stat, &attr, fd->mount, NULL, fd);
+    if (err >= 0 && check && attr.type == attr_size && fd->landlock_no_truncate)
+        err = _EACCES;
+    if (err >= 0)
+        err = fd->mount->fs->fsetattr == NULL ? _EPERM : fd->mount->fs->fsetattr(fd, attr);
+    if (err >= 0)
+        notify_fd_changed(fd, attr.type == attr_size ? FAN_MODIFY_ : FAN_ATTRIB_);
+    return err;
+}
+
 // See kernel/fs.h: for a change the kernel makes on its own account.
 int generic_setattrat_force(struct fd *at, const char *path_raw, struct attr attr, bool follow_links) {
     return generic_setattrat_checked(at, path_raw, attr, follow_links, false);
@@ -2181,6 +2323,12 @@ int opath_link_utime(struct fd *fd, struct timespec atime, struct timespec mtime
 
 static int generic_setattrat_checked(struct fd *at, const char *path_raw, struct attr attr,
         bool follow_links, bool check) {
+    struct fd *fd;
+    if (follow_links && procfd_pathless(at, path_raw, &fd)) {
+        int err = setattr_pathless(fd, attr, check);
+        fd_close(fd);
+        return err;
+    }
     char path[MAX_PATH];
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)
@@ -2236,6 +2384,12 @@ static int generic_setattrat_checked(struct fd *at, const char *path_raw, struct
 // leave it alone -- so there is nothing to bump here, and the Linux ctime
 // behaviour is a separate gap rather than one this skips.)
 int generic_setattrat_nochange(struct fd *at, const char *path_raw, bool follow_links) {
+    struct fd *fd;
+    if (follow_links && procfd_pathless(at, path_raw, &fd)) {
+        int err = mount_flags_readonly(fd->mount_flags) ? _EROFS : 0;
+        fd_close(fd);
+        return err;
+    }
     char path[MAX_PATH];
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)
@@ -2263,6 +2417,15 @@ int generic_setattrat_nochange(struct fd *at, const char *path_raw, bool follow_
 
 int generic_utime(struct fd *at, const char *path_raw, struct timespec atime, struct timespec mtime, bool follow_links,
         uint32_t told) {
+    struct fd *fd;
+    if (follow_links && procfd_pathless(at, path_raw, &fd)) {
+        int err = mount_flags_readonly(fd->mount_flags) ? _EROFS :
+            fd->mount->fs->futime == NULL ? _EPERM : fd->mount->fs->futime(fd, atime, mtime);
+        if (err >= 0 && told != 0)
+            notify_fd_changed(fd, told);
+        fd_close(fd);
+        return err;
+    }
     char path[MAX_PATH], guest_path[MAX_PATH];
     int err = path_normalize(at, path_raw, path, follow_links ? N_SYMLINK_FOLLOW : N_SYMLINK_NOFOLLOW);
     if (err < 0)

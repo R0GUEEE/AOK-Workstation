@@ -357,8 +357,7 @@ static int ckpt_restore_fd(FILE *f, const struct ckpt_task *rec,
         if (cf.pipe_inode >= st->n_backings ||
                 st->backings[cf.pipe_inode].kind != CKPT_BACK_DELETED)
             return _EINVAL;
-        fd = generic_open_realroot(st->backings[cf.pipe_inode].path,
-                                   ckpt_reopen_flags(cf.flags), 0);
+        fd = ckpt_open_deleted(&st->backings[cf.pipe_inode], ckpt_reopen_flags(cf.flags));
     } else {
         fd = generic_open(path, ckpt_reopen_flags(cf.flags), 0);
     }
@@ -408,6 +407,9 @@ static int ckpt_restore_fd(FILE *f, const struct ckpt_task *rec,
     } else {
         fd->offset = cf.offset;
     }
+    // What F_GETFL says of an O_TMPFILE open.
+    if (S_ISREG(fd->type) && (cf.flags & O_TMPFILE_))
+        fd->flags |= O_TMPFILE_ | O_DIRECTORY_;
     fd->landlock_no_truncate = (cf.landlock & CKPT_LANDLOCK_NO_TRUNCATE) != 0;
     fd->landlock_no_ioctl = (cf.landlock & CKPT_LANDLOCK_NO_IOCTL) != 0;
     if ((err = ckpt_id_put(st, cf.id, fd)) < 0)

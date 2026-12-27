@@ -405,6 +405,7 @@ chroot_dotdot.c                run root
 proc_link_chroot_escape.c      run root
 proc_net_socket_ids.c          run
 proc_pid_net.c                 run
+proc_maps_objects.c            run
 mount_lazy_detached.c          run root
 mntns_basic.c                  run root
 mount_propagation.c            run
@@ -522,6 +523,7 @@ mount_fake_long_source.c       run root
 cgroup2_rmdir.c                run root
 cgroup2_live.c                 run root
 cgroup_freeze_kill.c           run root
+cgroup_cpu.c                   run root
 cgroup_memory.c                run root
 cgroup_pids.c                  run root
 overlayfs.c                    run root

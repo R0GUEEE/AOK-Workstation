@@ -7,7 +7,10 @@
 //              use 64M, and has to be killed for it
 //     dead     ended in /ck/run and not waited for, so pids.current counts it
 //
-// /ck/run may have 3 tasks and has them, and has refused one more.
+//     spinner  in /ck/slow, whose cpu.max is 10%: has it before and after
+//
+// /ck/run may have 3 tasks and has them, and has refused one more. /ck/run/empty
+// has a limit of none below it, and /ck a memory.high.
 //
 // "before" checks run, then the parent says it is ready (the file named by
 // READY, on /realmnt) and waits for "go" there, which comes after the restore.
@@ -64,11 +67,16 @@ static void reads(const char *path, const char *want) {
 
 static void checks(pid_t counter, pid_t hog, int held) {
     char want[64], path[128], attr[16] = "";
-    reads(CG "/ck/cgroup.subtree_control", "memory pids\n");
+    reads(CG "/ck/cgroup.subtree_control", "cpu memory pids\n");
+    reads(CG "/ck/slow/cpu.max", "10000 100000\n");
+    reads(CG "/ck/slow/cpu.max.burst", "2000\n");
+    reads(CG "/ck/memory.high", "268435456\n");
+    reads(CG "/ck/run/empty/cgroup.max.descendants", "0\n");
+    reads(CG "/ck/run/empty/cgroup.max.depth", "7\n");
     reads(CG "/ck/run/pids.max", "3\n");
     reads(CG "/ck/run/pids.current", "2\n");
-    reads(CG "/ck/run/pids.peak", "3\n");
-    reads(CG "/ck/pids.current", "4\n");
+    reads(CG "/ck/run/pids.peak", "4\n");
+    reads(CG "/ck/pids.current", "5\n");
     reads(CG "/ck/cold/cgroup.freeze", "1\n");
     reads(CG "/ck/cold/cgroup.events", "populated 1\nfrozen 1\n");
     reads(CG "/ck/run/cgroup.events", "populated 1\nfrozen 0\n");
@@ -95,6 +103,26 @@ static void checks(pid_t counter, pid_t hog, int held) {
     int was = shared[0];
     usleep(200000);
     check("stands-still", shared[0] == was, "it ran");
+}
+
+static long cpu_stat(const char *key) {
+    char *at = strstr(get(CG "/ck/slow/cpu.stat"), key);
+    return at != NULL ? atol(at + strlen(key)) : -1;
+}
+
+// What the spinner has used and been denied is more than it was, and it still
+// gets its tenth of a CPU. `was` is the usage when this was last asked.
+static long check_quota(long was, long periods) {
+    long used = cpu_stat("usage_usec ");
+    check("cpu-kept", used >= was && cpu_stat("nr_throttled ") >= periods, "less");
+    usleep(300000);
+    used = cpu_stat("usage_usec ");
+    usleep(1000000);
+    long more = cpu_stat("usage_usec ") - used;
+    char text[32];
+    snprintf(text, sizeof(text), "%ld us in a second", more);
+    check("cpu-held", more > 30000 && more < 200000, text);
+    return used;
 }
 
 // One more fits, and a second does not.
@@ -127,13 +155,19 @@ int main(void) {
         printf("BAD mount: %s\n", strerror(errno));
         return 1;
     }
-    put(CG "/cgroup.subtree_control", "+memory +pids");
+    put(CG "/cgroup.subtree_control", "+cpu +memory +pids");
     mkdir(CG "/ck", 0755);
-    put(CG "/ck/cgroup.subtree_control", "+memory +pids");
+    put(CG "/ck/cgroup.subtree_control", "+cpu +memory +pids");
+    put(CG "/ck/memory.high", "256M");
+    mkdir(CG "/ck/slow", 0755);
+    put(CG "/ck/slow/cpu.max", "10000 100000");
+    put(CG "/ck/slow/cpu.max.burst", "2000");
     mkdir(CG "/ck/run", 0755);
     mkdir(CG "/ck/cold", 0755);
     mkdir(CG "/ck/small", 0755);
     mkdir(CG "/ck/run/empty", 0755);
+    put(CG "/ck/run/empty/cgroup.max.descendants", "0");
+    put(CG "/ck/run/empty/cgroup.max.depth", "7");
     chmod(CG "/ck/run/empty", 0750);
     chown(CG "/ck/run/empty", 1234, 1234);
     chown(CG "/ck/run/empty/cgroup.procs", 1234, 1234);
@@ -157,7 +191,13 @@ int main(void) {
         memset(p, 1, 64 << 20);
         _exit(0);
     }
+    pid_t spinner = fork();
+    if (spinner == 0)
+        for (;;)
+            shared[2]++;
     char pid[16];
+    snprintf(pid, sizeof(pid), "%d", (int) spinner);
+    put(CG "/ck/slow/cgroup.procs", pid);
     snprintf(pid, sizeof(pid), "%d", (int) counter);
     put(CG "/ck/cold/cgroup.procs", pid);
     snprintf(pid, sizeof(pid), "%d", (int) hog);
@@ -172,6 +212,7 @@ int main(void) {
     put(CG "/ck/run/pids.max", "3");
     fork_twice();
     checks(counter, hog, held);
+    long used = check_quota(1, 1), periods = cpu_stat("nr_throttled ");
 
     close(open("/realmnt/ready", O_WRONLY | O_CREAT, 0644));
     while (access("/realmnt/go", F_OK) < 0)
@@ -179,6 +220,9 @@ int main(void) {
 
     when = "after";
     checks(counter, hog, held);
+    check_quota(used, periods);
+    put(CG "/ck/slow/cgroup.kill", "1");
+    waitpid(spinner, NULL, 0);
     reads(CG "/ck/run/pids.events", "max 1\n");
     fork_twice();
     reads(CG "/ck/run/pids.events", "max 2\n");

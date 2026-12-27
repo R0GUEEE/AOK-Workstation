@@ -14,7 +14,8 @@ struct tgroup;
 struct user_namespace;
 
 // The cgroup v2 hierarchy: which cgroup each process is in, and what a cgroup
-// does to its processes -- cgroup.freeze, cgroup.kill, memory.max, pids.max.
+// does to its processes -- cgroup.freeze, cgroup.kill, cpu.max, memory.high,
+// memory.max, pids.max.
 // There is one hierarchy for the machine, as on Linux: every cgroup2 mount shows
 // the same one, and it outlives them all. fs/tmp.c gives it directories and files
 // and asks here what is in them.
@@ -77,7 +78,7 @@ int cgroup2_show_features(char *buf, size_t size); // fs/tmp.c
 const struct cgroup_file *cgroup_file_at(unsigned i);
 const char *cgroup_file_name(const struct cgroup_file *file);
 mode_t_ cgroup_file_mode(const struct cgroup_file *file);
-// Does this cgroup have the file? memory.* come and go with the parent's
+// Does this cgroup have the file? cpu.*, memory.* and pids.* come and go with the parent's
 // cgroup.subtree_control. False once the cgroup is removed.
 bool cgroup_file_present(const struct cgroup_file *file, struct cgroup *cg);
 // The file's contents, malloc'ed into *text; the length, or an error.
@@ -155,6 +156,9 @@ void cgroup_task_active(void);
 void cgroup_mem_charged(void);
 // The look, where the task holds nothing (kernel/calls.c). May kill.
 void cgroup_mem_check(void);
+// Where a task stops while its cgroup has used up its cpu.max: at the top of its
+// loop, and a native program where it takes its signals. One load otherwise.
+void cgroup_cpu_hold(void);
 // How many more bytes of this process the pager may take, by memory.swap.max.
 // Call with nothing held.
 uint64_t cgroup_swap_room(struct task *task);
@@ -170,8 +174,13 @@ struct cgroup_saved {
     uint8_t oom_group;
     uint64_t mem_max, swap_max; // pages, UINT64_MAX for none
     uint64_t mem_peak;
-    uint64_t events[4], events_local[4];
+    uint64_t events[5], events_local[5];
     int64_t pids_max, pids_peak, pids_events, pids_events_local;
+    uint64_t mem_high;
+    int32_t max_descendants, max_depth;
+    uint64_t cpu_user, cpu_system;
+    uint64_t cpu_quota, cpu_period, cpu_burst; // microseconds, UINT64_MAX for no quota
+    uint64_t cpu_nr_periods, cpu_nr_held, cpu_held_usec, cpu_nr_bursts, cpu_burst_usec;
 };
 struct cgroup_member {
     pid_t_ pid;             // the process's, on the whole machine
@@ -180,6 +189,9 @@ struct cgroup_member {
 // Every process in `cg` itself, the unreaped too, malloc'ed.
 unsigned cgroup_members(struct cgroup *cg, pid_t_ **pids);
 void cgroup_save(struct cgroup *cg, struct cgroup_saved *saved);
+// While a saved hierarchy is made again, cgroup.max.* do not count: a limit may be
+// lower than what was there when it was set.
+extern _Atomic bool cgroup_making_again;
 void cgroup_restore(struct cgroup *cg, const struct cgroup_saved *saved);
 // Put a restored process where it was; unlike cgroup_move, no rule is asked.
 void cgroup_restore_member(struct tgroup *group, struct cgroup *cg);

@@ -236,6 +236,14 @@ struct task {
     _Atomic bool cgroup_charged;
     _Atomic int cgroup_charge_left;
     bool cgroup_mem_look;
+    // How many pages that was, the last time: what it was given since then is
+    // what memory.high makes it wait for.
+    int cgroup_charge_given;
+    // Its cgroup has used up its cpu.max: to stop until the next period, where
+    // it would take a signal. And what of its CPU time its cgroup has been told
+    // of, in microseconds, under pids_lock.
+    _Atomic bool cgroup_held;
+    uint64_t cgroup_cpu_user, cgroup_cpu_system;
     // Where pids.current counts it, a reference, until it is reaped; NULL if
     // nowhere.
     struct cgroup *cgroup_pids;

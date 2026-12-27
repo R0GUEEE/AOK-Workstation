@@ -223,6 +223,10 @@ static bool ckpt_debug(void) {
 // which the degrade then turned into /dev/null. A reopen finds what is there;
 // it never creates, truncates or makes an anonymous file.
 static int ckpt_reopen_flags(uint32_t flags) {
+    // (O_DIRECTORY beside it says that the open named a directory, not that the
+    // file is one.)
+    if (flags & O_TMPFILE_)
+        flags &= ~O_DIRECTORY_;
     return (int) flags & ~(O_CREAT_ | O_EXCL_ | O_TRUNC_ | O_TMPFILE_);
 }
 
@@ -520,6 +524,8 @@ struct ckpt_map {
 // How a file behind a mapping was open.
 #define CKPT_BACK_READ 1u
 #define CKPT_BACK_WRITE 2u
+// And of one with no name, that it has had none yet and may be given one.
+#define CKPT_BACK_NAMELESS 4u
 
 // What follows a map record. A lazy anonymous reservation (emu/memory.h,
 // struct mem_lazy_map) is address space the guest has mapped with no page-table

@@ -134,6 +134,80 @@ static void fakefs_apply_stat_override(struct statbuf *stat, ino_t inode, const 
         tty_stat_rdev(stat->rdev, stat);
 }
 
+// ---------------------------------------------------- files with no name
+//
+// O_TMPFILE. The host file behind one has to keep a name while the guest's has
+// none, because Darwin will not give a name back to a file that has lost its
+// last (Linux has linkat's AT_EMPTY_PATH; an app here has nothing). So it is
+// kept under "unnamed", a directory beside "data" that no guest path reaches.
+// linkat moves it into the tree, and the last close removes it. What a killed
+// process leaves there is swept by the next mount that finds itself alone with
+// the filesystem, as inodes with no name are.
+#define UNNAMED_DIR "../unnamed"
+
+struct unnamed_file {
+    struct list files;
+    struct mount *mount;
+    inode_t inode;
+    char name[32];          // in UNNAMED_DIR
+    bool linkable;          // not opened O_EXCL
+};
+static struct list unnamed_files = LIST_INITIALIZER(unnamed_files);
+static lock_t unnamed_lock = LOCK_INITIALIZER_NAMED("fakefs_unnamed");
+// How many, so that a filesystem with none pays one load.
+static _Atomic unsigned unnamed_count;
+
+// A copy of its entry, taken off the list if `take`.
+static bool unnamed_find(struct mount *mount, inode_t inode, struct unnamed_file *found, bool take) {
+    if (atomic_load(&unnamed_count) == 0)
+        return false;
+    bool is = false;
+    lock(&unnamed_lock, 0);
+    struct unnamed_file *file;
+    list_for_each_entry(&unnamed_files, file, files) {
+        if (file->mount != mount || file->inode != inode)
+            continue;
+        is = true;
+        if (found != NULL)
+            *found = *file;
+        if (take) {
+            list_remove(&file->files);
+            free(file);
+            atomic_fetch_sub(&unnamed_count, 1);
+        }
+        break;
+    }
+    unlock(&unnamed_lock);
+    return is;
+}
+
+static int unnamed_dir_open(struct mount *mount) {
+    return openat(mount->root_fd, UNNAMED_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static void unnamed_remove(struct mount *mount, const char *name) {
+    int dir = unnamed_dir_open(mount);
+    if (dir < 0)
+        return;
+    unlinkat(dir, name, 0);
+    close(dir);
+}
+
+static void unnamed_sweep(struct mount *mount) {
+    int fd = unnamed_dir_open(mount);
+    DIR *dir = fd < 0 ? NULL : fdopendir(fd);
+    if (dir == NULL) {
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL)
+        if (entry->d_name[0] != '.')
+            unlinkat(dirfd(dir), entry->d_name, 0);
+    closedir(dir);
+}
+
 static void fakefs_snapshot_fd_stat(struct fd *fd) {
     if (fd == NULL || fd->mount == NULL || fd->fake_inode == 0)
         return;
@@ -150,6 +224,8 @@ static void fakefs_snapshot_fd_stat(struct fd *fd) {
         return;
 
     fakefs_apply_stat_override(&real_stat, fd->fake_inode, &ishstat);
+    if (unnamed_find(fd->mount, fd->fake_inode, NULL, false))
+        real_stat.nlink = 0;
     fd->stat = real_stat;
 }
 
@@ -232,6 +308,11 @@ static int fakefs_getpath(struct fd *fd, char *buf) {
         return 0;
     }
     if (fd->mount != NULL && fd->fake_inode != 0) {
+        if (fd->fake_open_path != NULL && strlen(fd->fake_open_path) <= MAX_PATH &&
+                unnamed_find(fd->mount, fd->fake_inode, NULL, false)) {
+            strcpy(buf, fd->fake_open_path);
+            return 0;
+        }
         struct fakefs_db *fs = fakefs_db_thread(&fd->mount->fakefs);
         FAKEFS_LOCK_READ(fs);
         // The path it was opened by, while that still names this inode (not
@@ -266,6 +347,15 @@ static int fakefs_getpath(struct fd *fd, char *buf) {
         }
         db_reset(fs, stmt);
         FAKEFS_UNLOCK_READ(fs);
+        // Made with no name, given some, and all of them gone: Linux still says
+        // what it was called at first, and the host only knows where it hid.
+        char own[32];
+        snprintf(own, sizeof(own), "/#%llu", (unsigned long long) fd->fake_inode);
+        const char *last = fd->fake_open_path == NULL ? NULL : strrchr(fd->fake_open_path, '/');
+        if (last != NULL && strcmp(last, own) == 0 && strlen(fd->fake_open_path) <= MAX_PATH) {
+            strcpy(buf, fd->fake_open_path);
+            return 0;
+        }
     }
     int err = realfs_getpath(fd, buf);
     if (err >= 0)
@@ -555,6 +645,124 @@ retry:
     fd->fake_open_path = strdup(path);
     fd->ops = &fakefs_fdops;
     return fd;
+}
+
+struct fd *fakefs_open_unnamed(struct mount *mount, const char *dir, int flags, int mode) {
+    static _Atomic unsigned next_name;
+    struct unnamed_file *file = malloc(sizeof(*file));
+    if (file == NULL)
+        return ERR_PTR(_ENOMEM);
+    if (mkdirat(mount->root_fd, UNNAMED_DIR, 0700) < 0 && errno != EEXIST) {
+        free(file);
+        return ERR_PTR(errno_map());
+    }
+    int host_dir = unnamed_dir_open(mount);
+    int real_fd = -1;
+    // Another process may have this filesystem mounted.
+    while (host_dir >= 0) {
+        snprintf(file->name, sizeof(file->name), "%d-%u", (int) getpid(), next_name++);
+        // Readable and writable whatever the guest asked, so that an open of it
+        // through /proc/self/fd can have what this one has not: see realfs_reopen.
+        real_fd = openat(host_dir, file->name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (real_fd >= 0 || errno != EEXIST)
+            break;
+    }
+    int err = real_fd < 0 ? errno_map() : 0;
+    if (host_dir >= 0)
+        close(host_dir);
+    if (err < 0) {
+        free(file);
+        return ERR_PTR(err);
+    }
+
+    struct fd *fd = fd_create(&fakefs_fdops);
+    char path[MAX_PATH + 32];
+    if (fd == NULL) {
+        close(real_fd);
+        err = _ENOMEM;
+    } else {
+        fd->mount = mount;
+        fd->real_fd = real_fd;
+        fd->dir = NULL;
+        // Its own access mode, not the host descriptor's.
+        fd->realfs_own_offset = true;
+
+        struct ish_stat ishstat = {.mode = mode | S_IFREG, .uid = current->euid, .gid = current->egid};
+        struct fakefs_new_acls acls;
+        struct fakefs_db *fs = fakefs_db_thread(&mount->fakefs);
+        snprintf(path, sizeof(path), "%s/", dir);
+        db_begin_write(fs);
+        fakefs_inherit_group(fs, path, &ishstat.mode, &ishstat.gid);
+        fakefs_acl_inherit(fs, path, &ishstat.mode, &acls);
+        fd->fake_inode = inode_create(fs, &ishstat);
+        fakefs_acl_give(fs, fd->fake_inode, &acls);
+        db_commit(fs);
+        if (fd->fake_inode == 0)
+            err = _EIO;
+    }
+    if (err < 0) {
+        unnamed_remove(mount, file->name);
+        free(file);
+        if (fd != NULL) {
+            fd->mount = NULL;   // the caller's still
+            fd_close(fd);
+        }
+        return ERR_PTR(err);
+    }
+    file->mount = mount;
+    file->inode = fd->fake_inode;
+    file->linkable = !(flags & O_EXCL_);
+    lock(&unnamed_lock, 0);
+    list_add(&unnamed_files, &file->files);
+    atomic_fetch_add(&unnamed_count, 1);
+    unlock(&unnamed_lock);
+
+    // What Linux calls it, where a name is wanted: /proc/self/fd, maps.
+    snprintf(path, sizeof(path), "%s/#%llu", dir, (unsigned long long) fd->fake_inode);
+    fd->fake_open_path = strdup(path);
+    fakefs_snapshot_fd_stat(fd);
+    return fd;
+}
+
+bool fakefs_unnamed_linkable(struct fd *fd) {
+    struct unnamed_file file;
+    return unnamed_find(fd->mount, fd->fake_inode, &file, false) && file.linkable;
+}
+
+int fakefs_link_unnamed(struct fd *fd, const char *dst) {
+    struct mount *mount = fd->mount;
+    struct unnamed_file file;
+    if (!unnamed_find(mount, fd->fake_inode, &file, false) || !file.linkable)
+        return _ENOENT;
+    host_path_t host_dst;
+    int err = fakefs_host_path(dst, host_dst);
+    if (err < 0)
+        return err;
+    int dir = unnamed_dir_open(mount);
+    if (dir < 0)
+        return errno_map();
+    struct fakefs_db *fs = fakefs_db_thread(&mount->fakefs);
+    db_begin_write(fs);
+    err = realfs_link_from(mount, dir, file.name, host_dst);
+    if (err == _EEXIST && path_get_inode(fs, dst) == 0) {
+        // As in fakefs_link: a host file the metadata does not know.
+        db_release_sql(fs);
+        int cleanup_err = realfs.unlink(mount, host_dst);
+        if (cleanup_err == 0 || cleanup_err == _ENOENT)
+            err = realfs_link_from(mount, dir, file.name, host_dst);
+    }
+    if (err < 0) {
+        db_rollback(fs);
+    } else {
+        path_add(fs, dst, fd->fake_inode);
+        db_commit(fs);
+        // A file like any other now. Off the list before the hidden name goes,
+        // or a stat between the two would find it with no links.
+        unnamed_find(mount, fd->fake_inode, NULL, true);
+        unlinkat(dir, file.name, 0);
+    }
+    close(dir);
+    return err;
 }
 
 // WARNING: giant hack, just for file providerws
@@ -872,6 +1080,8 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
         return 0;
     }
     fakefs_apply_stat_override(fake_stat, fd->fake_inode, &ishstat);
+    if (unnamed_find(fd->mount, fd->fake_inode, NULL, false))
+        fake_stat->nlink = 0;
     fd->stat = *fake_stat;
     return 0;
 }
@@ -1148,7 +1358,8 @@ static int fakefs_mount(struct mount *mount) {
     if (err < 0)
         return err;
 
-    fake_db_forget_orphans(db_path);
+    if (fake_db_forget_orphans(db_path))
+        unnamed_sweep(mount);
     err = fake_db_init(&mount->fakefs, db_path, mount->root_fd);
     if (err < 0)
         return err;
@@ -1166,6 +1377,9 @@ static int fakefs_umount(struct mount *mount) {
 }
 
 static void fakefs_inode_orphaned(struct mount *mount, ino_t inode) {
+    struct unnamed_file file;
+    if (unnamed_find(mount, inode, &file, true))
+        unnamed_remove(mount, file.name);
     struct fakefs_db *fs = fakefs_db_thread(&mount->fakefs);
     db_begin_write(fs);
     sqlite3_bind_int64(fs->stmt.try_cleanup_inode, 1, inode);

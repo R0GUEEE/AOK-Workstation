@@ -35,7 +35,7 @@ enum ckpt_backing_kind {
 
 struct ckpt_backing_rec {
     uint32_t kind;
-    uint32_t access;      // CKPT_BACK_READ, CKPT_BACK_WRITE
+    uint32_t access;      // CKPT_BACK_READ, CKPT_BACK_WRITE, CKPT_BACK_NAMELESS
     uint32_t path_len;    // the path follows the record
     uint32_t mode, uid, gid;
     uint64_t blob_len;    // CKPT_BACK_MEMFD: its description follows the path
@@ -386,6 +386,8 @@ static void ckpt_write_backing(struct ckpt_writer *w, const struct ckpt_backing 
         rec.mode = st.mode;
         rec.uid = st.uid;
         rec.gid = st.gid;
+        if (generic_fd_nameless(b->fd))
+            rec.access |= CKPT_BACK_NAMELESS;
     }
     CKPT_TRACE("save backing: kind %u, %llu bytes%s%s\n", rec.kind,
                (unsigned long long) rec.size, b->path != NULL ? ", " : "",

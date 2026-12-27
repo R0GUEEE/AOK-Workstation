@@ -348,7 +348,7 @@ static inode_t next_inode_mark(struct fakefs_db *fs) {
     return mark > UINT32_MAX ? 0 : mark;
 }
 
-inode_t path_create(struct fakefs_db *fs, const char *path, struct ish_stat *stat) {
+inode_t inode_create(struct fakefs_db *fs, struct ish_stat *stat) {
     inode_t inode = 0;
     bool created = false;
     // Each retry re-seeds past every inode in the table, so it can only lose
@@ -378,22 +378,32 @@ inode_t path_create(struct fakefs_db *fs, const char *path, struct ish_stat *sta
         fakefs_db_shared(fs)->next_inode = fakefs_next_inode_init(fs);
     }
     if (!created) {
-        printk("ERROR: fakefs path_create(%s): could not claim a free inode\n", path);
+        printk("ERROR: fakefs inode_create: could not claim a free inode\n");
         return 0;
     }
     // update meta set next_inode = max(coalesce(next_inode, 0), ?)
     sqlite3_bind_int64(fs->stmt.next_inode_put, 1, inode + 1);
     db_exec_reset(fs, fs->stmt.next_inode_put);
-    // insert or replace into paths values (?, ?)
-    bind_path(fs->stmt.path_create_path, 1, path);
-    sqlite3_bind_int64(fs->stmt.path_create_path, 2, inode);
-    db_exec_reset(fs, fs->stmt.path_create_path);
     // A new file has no attributes. Any row still keyed to this number
     // belonged to a file that is gone -- orphans are swept at mount, but a
     // number can come round again before then -- and must not be inherited.
     sqlite3_bind_int64(fs->stmt.xattr_drop_inode, 1, inode);
     db_exec_reset(fs, fs->stmt.xattr_drop_inode);
     return inode;
+}
+
+inode_t path_create(struct fakefs_db *fs, const char *path, struct ish_stat *stat) {
+    inode_t inode = inode_create(fs, stat);
+    if (inode != 0)
+        path_add(fs, path, inode);
+    return inode;
+}
+
+void path_add(struct fakefs_db *fs, const char *path, inode_t inode) {
+    // insert or replace into paths values (?, ?)
+    bind_path(fs->stmt.path_create_path, 1, path);
+    sqlite3_bind_int64(fs->stmt.path_create_path, 2, inode);
+    db_exec_reset(fs, fs->stmt.path_create_path);
 }
 
 ssize_t inode_xattr_get(struct fakefs_db *fs, inode_t inode, const char *name, void *value, size_t size) {

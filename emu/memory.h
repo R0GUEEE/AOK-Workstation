@@ -645,6 +645,9 @@ struct data {
     _Atomic uint32_t *frame_slot;
 
     uintptr_t shared_key;
+    // With it, the segment's key and id, which /proc/<pid>/maps shows.
+    uint32_t shm_key;
+    int shm_id;
     // The host file whose own pages this maps -- a MAP_SHARED file mapping, or
     // a private one that follows its file until a page is written -- and the
     // file offset `data` starts at. Set by host_fd_mmap, which makes every such mapping

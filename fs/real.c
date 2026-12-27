@@ -1583,6 +1583,19 @@ int realfs_path_of_inode(struct mount *mount, uint64_t ino, char *path) {
 #endif
 }
 
+// realfs_link, from a name in a host directory of the caller's own.
+int realfs_link_from(struct mount *mount, int src_dir, const char *src_name, const char *dst) {
+    const char *dst_name;
+    bool dst_owned;
+    int dst_dir = realfs_lookup_at(mount, fix_path(dst), realfs_nofollow_any()->linkat, &dst_name, &dst_owned);
+    if (dst_dir < 0)
+        return errno_map();
+    int res = linkat(src_dir, src_name, dst_dir, dst_name, 0);
+    int err = res < 0 ? errno_map() : 0;
+    realfs_parent_done(dst_dir, dst_owned);
+    return err;
+}
+
 int realfs_link(struct mount *mount, const char *src, const char *dst) {
     bool any = realfs_nofollow_any()->linkat;
     const char *src_name, *dst_name;
@@ -1934,9 +1947,9 @@ int realfs_fsync(struct fd *fd) {
 // it (restoring it races a sibling into an unkillable host read), so the host
 // said O_NONBLOCK about a pipe the guest never made non-blocking, and the
 // get-set-restore idiom wrote that back and left the pipe non-blocking. And
-// O_DIRECTORY, O_NOFOLLOW and O_LARGEFILE are open-time flags Linux reports
+// O_DIRECTORY, O_NOFOLLOW, O_LARGEFILE and O_TMPFILE are open-time flags Linux reports
 // and the host's F_GETFL never keeps.
-#define REALFS_GUEST_FLAGS (O_APPEND_ | O_NONBLOCK_ | O_DIRECTORY_ | O_NOFOLLOW_ | O_LARGEFILE_)
+#define REALFS_GUEST_FLAGS (O_APPEND_ | O_NONBLOCK_ | O_DIRECTORY_ | O_NOFOLLOW_ | O_LARGEFILE_ | O_TMPFILE_)
 
 int realfs_getflags(struct fd *fd) {
     // Not the host's, which are the description it duplicates.
@@ -2028,6 +2041,8 @@ static struct fd *realfs_reopen(struct fd *fd, int flags) {
     reopened->dir = NULL;
     reopened->realfs_own_offset = true;
     reopened->fake_inode = fd->fake_inode;
+    if (fd->fake_open_path != NULL)
+        reopened->fake_open_path = strdup(fd->fake_open_path);
     reopened->stat = fd->stat;
     if (fd->host_fifo != NULL)
         host_fifo_attach(reopened, flags & O_ACCMODE_);

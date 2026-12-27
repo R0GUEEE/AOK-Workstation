@@ -223,6 +223,9 @@ struct ish_stat {
 inode_t path_get_inode(struct fakefs_db *fs, const char *path);
 bool path_read_stat(struct fakefs_db *fs, const char *path, struct ish_stat *stat, uint64_t *inode);
 inode_t path_create(struct fakefs_db *fs, const char *path, struct ish_stat *stat);
+// The two halves of it: an inode with no name yet, and a name for an inode.
+inode_t inode_create(struct fakefs_db *fs, struct ish_stat *stat);
+void path_add(struct fakefs_db *fs, const char *path, inode_t inode);
 
 bool inode_exists(struct fakefs_db *fs, inode_t inode);
 bool inode_read_stat(struct fakefs_db *fs, inode_t inode, struct ish_stat *stat);

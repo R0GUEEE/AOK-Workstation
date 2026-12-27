@@ -26,6 +26,9 @@
 #include <unistd.h>
 
 #define DIR "/root/ckpt_shared."
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
 enum { ANON, NAMED, TWICE, DELETED, MEMFD, VIEW, WRITTEN, SYSV, RUN_SHM, N };
 static const char *const names[N] = {
     "anon", "named-file", "two-mappings", "deleted-file", "memfd", "private-view",
@@ -55,6 +58,29 @@ static int file(const char *path, off_t size, int flags) {
 static void ok(const char *name, int good, const char *when) {
     printf("%s %s %s\n", good ? "OK" : "BAD", name, when);
     fflush(stdout);
+}
+
+// O_TMPFILE files, which may be named after the restore as they could before.
+static int nameless(const char *dir, int flags) {
+    int fd = open(dir, O_TMPFILE | O_RDWR | flags, 0604);
+    if (fd < 0 || write(fd, "nameless", 8) != 8 || lseek(fd, 3, SEEK_SET) != 3)
+        die("O_TMPFILE");
+    return fd;
+}
+static void name(const char *what, int fd, const char *as, int may) {
+    char link[64], buf[16] = "";
+    struct stat st, named;
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    int got = fstat(fd, &st) == 0 && st.st_nlink == 0 && (st.st_mode & 07777) == 0604 &&
+        read(fd, buf, sizeof(buf)) == 5 && strcmp(buf, "eless") == 0 &&
+        (fcntl(fd, F_GETFL) & O_TMPFILE) == O_TMPFILE;
+    int r = linkat(AT_FDCWD, link, AT_FDCWD, as, AT_SYMLINK_FOLLOW);
+    if (may)
+        got = got && r == 0 && stat(as, &named) == 0 && named.st_ino == st.st_ino && named.st_size == 8;
+    else
+        got = got && r == -1 && errno == ENOENT;
+    ok(what, got, "after");
+    unlink(as);
 }
 
 static void write_all(int base) {
@@ -109,6 +135,8 @@ int main(void) {
     unlink(DIR "log");
     unlink(DIR "replaced");
     close(file(DIR "replaced", 5, 0));   // the name is somebody else's now
+
+    int none_root = nameless("/root", 0), none_run = nameless("/run", 0), none_excl = nameless("/root", O_EXCL);
 
     int rw = PROT_READ | PROT_WRITE;
     put[ANON] = see[ANON] = map(4096, rw, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -215,6 +243,9 @@ int main(void) {
        pread(fd_append, buf, 15, 0) == 12 && strcmp(buf, "first second") == 0, "after");
     memset(buf, 0, sizeof(buf));
     ok("replaced-file", pread(fd_replaced, buf, 15, 0) == 3 && strcmp(buf, "old") == 0, "after");
+    name("nameless", none_root, DIR "given", 1);
+    name("nameless-tmpfs", none_run, "/run/ckpt_shared.given", 1);
+    name("nameless-for-good", none_excl, DIR "given", 0);
     struct shmid_ds ds;
     int stat_ok = shmctl(id, IPC_STAT, &ds) == 0;
     ok("sysv-segment", stat_ok && ds.shm_segsz == 5000 && ds.shm_nattch == 4, "after");

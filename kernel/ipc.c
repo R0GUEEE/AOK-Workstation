@@ -283,6 +283,13 @@ static int shmget_internal(dword_t key, size_t size, int flags) {
     return id;
 }
 
+// This memory is that segment's.
+static void shm_mark_data(struct data *data, const struct shm_segment *segment) {
+    data->shared_key = (uintptr_t) segment;
+    data->shm_key = segment->key;
+    data->shm_id = segment->id;
+}
+
 static guest_addr_t shm_region_attach(struct mm *mm, struct shm_segment *segment, guest_addr_t attach_addr, int shmflg) {
     int prot = PROT_READ;
     unsigned mem_flags = P_READ | P_SHARED;
@@ -360,7 +367,7 @@ static guest_addr_t shm_region_attach(struct mm *mm, struct shm_segment *segment
     }
     struct pt_entry *entry = mem_pt(&mm->mem, page);
     if (entry != NULL && entry->data != NULL)
-        entry->data->shared_key = (uintptr_t) segment;
+        shm_mark_data(entry->data, segment);
     if (lock != 0)
         mem_lock_new_range(&mm->mem, page, segment->pages, lock, true);
 
@@ -781,7 +788,7 @@ int shm_ckpt_map(int id, struct mem *mem, page_t start, pages_t pages,
             munmap(mapping, length);
         return err;
     }
-    mem_pt(mem, start)->data->shared_key = (uintptr_t) s;
+    shm_mark_data(mem_pt(mem, start)->data, s);
     return 0;
 }
 
