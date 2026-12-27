@@ -83,13 +83,16 @@ struct sock_ckpt_desc {
     // new struct fd, so every option not recorded here came back at its
     // default -- SO_PASSCRED off under a syslog daemon that asked for its
     // senders' credentials, a buffer size a program had raised, timestamps it
-    // had turned on. The ones AOK keeps itself (passcred, timestampns, and the
+    // had turned on. The ones AOK keeps itself (passcred, and the
     // Linux-shaped buffer sizes getsockopt reports) are copied; the ones the
-    // host keeps (SO_TIMESTAMP, the host buffer sizes) are read off the old
+    // host keeps (the host buffer sizes) are read off the old
     // host socket and set on the new one.
-    uint32_t passcred, timestampns, host_timestamp;
+    uint32_t passcred;
     uint32_t so_rcvbuf, so_sndbuf, so_rcvbuf_set, so_sndbuf_set;
     int32_t host_rcvbuf, host_sndbuf;
+    // Those of fs/sock/opttab.c's table that were set.
+    uint32_t kept_count;
+    struct { uint32_t level, option; int64_t value; } kept[64];
 
     // A bound AF_LOCAL socket's filesystem node: its mode, owner and group.
     // The bind is replayed, which makes a NEW node with the restoring task's
@@ -99,6 +102,10 @@ struct sock_ckpt_desc {
     // built-in /dev/log sink turned into a silent success: logins logged
     // nothing, and nothing said so.
     uint32_t node_known, node_mode, node_uid, node_gid;
+
+    // An AF_LOCAL socket whose peer has closed still names it.
+    uint32_t peer_left, peer_left_len;
+    uint8_t peer_left_name[108];
 };
 
 // Fill *out from a socket that is frozen. Returns 0, or a negative errno if

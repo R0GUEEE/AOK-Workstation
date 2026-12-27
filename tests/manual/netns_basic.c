@@ -71,6 +71,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -581,6 +582,9 @@ int main(void) {
             printf(NAME ": FAIL setup: cannot become uid 1000: %s\n", strerror(errno));
             return 1;
         }
+        // Changing user leaves /proc/self root's, and with it the maps, until
+        // this or an execve.
+        prctl(PR_SET_DUMPABLE, 1);
     }
     outer_uid = geteuid();
     outer_gid = getegid();

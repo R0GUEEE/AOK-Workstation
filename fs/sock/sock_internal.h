@@ -172,6 +172,7 @@ struct audit_features_ {
 
 #define RTA_DST_ 1
 #define RTA_OIF_ 4
+#define RTA_PRIORITY_ 6
 #define RTA_GATEWAY_ 5
 #define RTA_PREFSRC_ 7
 #define RTA_TABLE_ 15
@@ -181,9 +182,12 @@ struct audit_features_ {
 #define RT_SCOPE_HOST_ 254
 
 #define RT_TABLE_MAIN_ 254
+#define RT_TABLE_LOCAL_ 255
 #define RTPROT_KERNEL_ 2
+#define RTPROT_RA_ 9
 #define RTPROT_BOOT_ 3
 #define RTN_UNICAST_ 1
+#define RTN_LOCAL_ 2
 
 #define ARPHRD_ETHER_ 1
 #define ARPHRD_LOOPBACK_ 772
@@ -673,7 +677,6 @@ struct unix_seqpacket_hdr {
     uint32_t len;           // payload bytes after the header
     uint64_t scm_cookie;    // SCM_RIGHTS parcel (unix_dgram_scm registry), or 0
     struct ucred_ cred;     // the sender's, for SO_PASSCRED
-    uint32_t pad;
 };
 
 #define UNIX_SEQPACKET_MAGIC 0x5E9AC4E7
@@ -815,6 +818,47 @@ void unix_seqpacket_discard_queue(struct fd *sock);
 void unix_dgram_discard_queue(struct fd *sock);
 int sock_host_backlog(int domain, int backlog);
 void sock_init_emulation_defaults(struct fd *fd);
+// fs/sock/opttab.c: the options kept in a table. The first two answer whether
+// `option` is one of the table's; then *res is the call's result.
+#define SOCKOPT_KEPT_MAX 64
+struct sockopt_kept {
+    dword_t level, option;
+    int64_t value;
+};
+// What a receive adds to its message's control data (fd->socket.wants).
+enum sock_wants {
+    SOCK_WANTS_PIDFD = 1 << 0,
+    SOCK_WANTS_MARK = 1 << 1,
+    SOCK_WANTS_DST4 = 1 << 2,
+    SOCK_WANTS_DST6 = 1 << 3,
+    SOCK_WANTS_PKTINFO4 = 1 << 4,
+    SOCK_WANTS_PKTINFO6 = 1 << 5,
+    SOCK_WANTS_INQ = 1 << 6,
+    SOCK_WANTS_STAMP = 1 << 7,
+    SOCK_WANTS_STAMPNS = 1 << 8,
+    SOCK_WANTS_STAMP_NEW = 1 << 9,
+    SOCK_WANTS_STAMPNS_NEW = 1 << 10,
+    SOCK_WANTS_ANY_STAMP = SOCK_WANTS_STAMP | SOCK_WANTS_STAMPNS | SOCK_WANTS_STAMP_NEW | SOCK_WANTS_STAMPNS_NEW,
+    // (Packet information is the host's to add.)
+    SOCK_WANTS_EXTRA = ~(SOCK_WANTS_PKTINFO4 | SOCK_WANTS_PKTINFO6),
+};
+bool sockopt_table_set(struct fd *sock, dword_t level, dword_t option,
+        const char *value, dword_t value_len, int *res);
+bool sockopt_table_get(struct fd *sock, dword_t level, dword_t option,
+        void *out, dword_t *out_len, int *res);
+int sockopt_keep(struct fd *sock, dword_t level, dword_t option, int64_t value);
+bool sockopt_kept_value(struct fd *sock, dword_t level, dword_t option, int64_t *value);
+unsigned sockopt_kept_list(struct fd *sock, struct sockopt_kept out[SOCKOPT_KEPT_MAX]);
+void sockopt_kept_restore(struct fd *sock, const struct sockopt_kept *kept, unsigned count);
+void sockopt_kept_inherit(struct fd *from, struct fd *to);
+void sockopt_kept_free(struct fd *sock);
+void sockopt_host_apply(struct fd *sock, dword_t level, dword_t option, int64_t value);
+bool unix_socket_get_peer_cred(struct fd *sock, struct ucred_ *cred);
+// The process a credential was taken from, with a reference, or NULL if it is
+// gone; and a pidfd for it, one for a process that is no more in that case.
+struct task *ucred_process(const struct ucred_ *cred);
+struct fd *ucred_pidfd(const struct ucred_ *cred);
+int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_addr_t sockaddr_len_addr);
 bool sockopt_is_linux_soft_unsupported(dword_t level, dword_t option);
 void scm_free(struct scm *scm);
 struct scm *unix_dgram_scm_take(uint64_t cookie);

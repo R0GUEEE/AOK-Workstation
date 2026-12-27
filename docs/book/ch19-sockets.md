@@ -27,6 +27,16 @@ names and shapes. `SO_BINDTODEVICE` takes an interface *name* on Linux; Darwin
 spells the same intent `IP_BOUND_IF` and takes an interface *index*. That is a
 translation problem, and the translation is `if_nametoindex`.
 
+Most of Linux's options have no name on Darwin at all, and most of those ask
+for nothing: a number is taken, checked and said back. They are one table,
+`fs/sock/opttab.c`, with what each kind of socket has, its first value and its
+limits, measured against Linux 6.18 option by option. The ones that promise
+something are not in the easy half. `SO_PASSPIDFD` has to put a pidfd of the
+sender in front of the reader, also when the sender is gone, so a message keeps
+who sent it and since when that process ran. An option whose promise cannot be
+kept (`UDP_SEGMENT`, `SO_ZEROCOPY`) is refused when it is turned on, because a
+program that is told yes stops doing the work itself.
+
 **Errnos.** Darwin returns errors Linux does not, in situations Linux handles
 differently. `sock_translate_err` is the mapping layer, and Section 19.4 is
 about the day it mapped too eagerly.
@@ -237,7 +247,11 @@ every reader gets the list from, which keeps `SO_BINDTODEVICE`, `ping -I`, and
 everything that reads `/sys/class/net` (Chapter 18) consistent. Those
 links are the host's, so `ip link add` there is `EOPNOTSUPP`; inside a private
 network namespace the links are AOK's own — `lo`, and the veth pairs and dummy
-links of `fs/net_vif.c` — and the same files list those instead.
+links of `fs/net_vif.c` — and the same files list those instead. Each process has
+them as `/proc/<pid>/net`, for its own network, so a container's can be read from
+outside it. The counters in `snmp` and `snmp6` are the host's, for the whole
+machine; Darwin gives an app neither its TCP counters nor its neighbours, so
+those read zero and `arp` is empty.
 
 ## 19.8 What the host gives and what it costs
 

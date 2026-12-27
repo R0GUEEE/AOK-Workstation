@@ -36,7 +36,15 @@ static bool sock_ckpt_addr_is_bound(const void *addr, socklen_t len) {
 // The options a rebuild would otherwise lose; see sock_ckpt_desc.
 static void sock_ckpt_capture_options(struct fd *sock, struct sock_ckpt_desc *out) {
     out->passcred = sock->socket.unix_passcred ? 1 : 0;
-    out->timestampns = sock->socket.so_timestampns ? 1 : 0;
+    lock(&peer_lock, 0);
+    out->peer_left = sock->socket.unix_peer_known ? 1 : 0;
+    out->peer_left_len = sock->socket.unix_peer_name_len;
+    memcpy(out->peer_left_name, sock->socket.unix_peer_name, sizeof(out->peer_left_name));
+    unlock(&peer_lock);
+    _Static_assert(sizeof(out->kept) == SOCKOPT_KEPT_MAX * sizeof(struct sockopt_kept), "one layout");
+    struct sockopt_kept kept[SOCKOPT_KEPT_MAX];
+    out->kept_count = sockopt_kept_list(sock, kept);
+    memcpy(out->kept, kept, out->kept_count * sizeof(kept[0]));
     out->so_rcvbuf = sock->socket.so_rcvbuf;
     out->so_sndbuf = sock->socket.so_sndbuf;
     out->so_rcvbuf_set = sock->socket.so_rcvbuf_set ? 1 : 0;
@@ -45,9 +53,6 @@ static void sock_ckpt_capture_options(struct fd *sock, struct sock_ckpt_desc *ou
         return;
     int v = 0;
     socklen_t len = sizeof(v);
-    if (getsockopt(sock->real_fd, SOL_SOCKET, SO_TIMESTAMP, &v, &len) == 0)
-        out->host_timestamp = v != 0;
-    len = sizeof(v);
     if (sock->socket.so_rcvbuf_set &&
             getsockopt(sock->real_fd, SOL_SOCKET, SO_RCVBUF, &v, &len) == 0)
         out->host_rcvbuf = v;
@@ -61,7 +66,14 @@ void sock_ckpt_apply_options(struct fd *sock, const struct sock_ckpt_desc *desc)
     if (sock == NULL || sock->ops != &socket_fdops)
         return;
     sock->socket.unix_passcred = desc->passcred != 0;
-    sock->socket.so_timestampns = desc->timestampns != 0;
+    if (desc->peer_left && desc->peer_left_len <= sizeof(sock->socket.unix_peer_name)) {
+        sock->socket.unix_peer_name_len = (uint8_t) desc->peer_left_len;
+        memcpy(sock->socket.unix_peer_name, desc->peer_left_name, sizeof(desc->peer_left_name));
+        sock->socket.unix_peer_known = true;
+    }
+    struct sockopt_kept kept[SOCKOPT_KEPT_MAX];
+    memcpy(kept, desc->kept, sizeof(kept));
+    sockopt_kept_restore(sock, kept, desc->kept_count);
     if (desc->so_rcvbuf_set) {
         sock->socket.so_rcvbuf = desc->so_rcvbuf;
         sock->socket.so_rcvbuf_set = true;
@@ -74,10 +86,6 @@ void sock_ckpt_apply_options(struct fd *sock, const struct sock_ckpt_desc *desc)
         return;
     // Best effort, as the original setsockopt was: the host's own limits are
     // its business, and a refusal here costs an option, not the socket.
-    if (desc->host_timestamp) {
-        int on = 1;
-        (void) setsockopt(sock->real_fd, SOL_SOCKET, SO_TIMESTAMP, &on, sizeof(on));
-    }
     if (desc->host_rcvbuf > 0) {
         int v = desc->host_rcvbuf;
         (void) setsockopt(sock->real_fd, SOL_SOCKET, SO_RCVBUF, &v, sizeof(v));
@@ -475,9 +483,11 @@ void sock_ckpt_apply_pair_end(struct fd *sock, const struct sock_ckpt_desc *desc
     sock->socket.unix_cred.pid = desc->cred_pid;
     sock->socket.unix_cred.uid = desc->cred_uid;
     sock->socket.unix_cred.gid = desc->cred_gid;
+    sock->socket.unix_cred.seen = 0;
     sock->socket.unix_peer_cred.pid = desc->peer_pid;
     sock->socket.unix_peer_cred.uid = desc->peer_uid;
     sock->socket.unix_peer_cred.gid = desc->peer_gid;
+    sock->socket.unix_peer_cred.seen = 0;
     sock->socket.unix_peer_cred_valid = desc->peer_cred_valid != 0;
     // The name getsockname reports -- an accepted socket's is its listener's
     // path -- restored as a label only: nothing is bound by it.
@@ -676,7 +686,7 @@ struct fd *sock_ckpt_rebuild(const struct sock_ckpt_desc *desc, int *err) {
             *err = _ENOMEM;
             return NULL;
         }
-        fd->stat.mode = S_IFSOCK | 0666;
+        fd->stat.mode = S_IFSOCK | 0777;
         fd->stat.uid = current != NULL ? current->fsuid : 0;
         fd->stat.gid = current != NULL ? current->fsgid : 0;
         fd->type = S_IFSOCK;

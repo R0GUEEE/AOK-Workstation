@@ -54,4 +54,18 @@ struct host_route_table {
 int host_route_table_collect(struct host_route_table *table);
 void host_route_table_free(struct host_route_table *table);
 
+// The host's IPv6 routes, as Linux would have them: one to each address of its
+// own (`local`), one to each network an address is on, and the default route
+// when the host has one. For free() to free.
+struct host_route6 {
+    char ifname[IFNAMSIZ];
+    uint32_t ifindex;
+    uint8_t destination[16];
+    uint8_t prefix_len;
+    bool local;
+    bool has_gateway;
+    uint8_t gateway[16];
+};
+int host_route6_collect(struct host_route6 **routes, size_t *count);
+
 #endif

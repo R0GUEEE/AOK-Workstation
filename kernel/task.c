@@ -8,6 +8,7 @@
 #include "kernel/user_ns.h"
 #include "kernel/acct.h"
 #include "kernel/pid_ns.h"
+#include "kernel/time_ns.h"
 #include "kernel/ipc_ns.h"
 #include "kernel/calls.h"
 #include "kernel/native.h"

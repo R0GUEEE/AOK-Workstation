@@ -90,6 +90,31 @@ bool proc_entry_may_read(struct proc_entry *entry) {
     return ok;
 }
 
+static int proc_lookup(const char *path, struct proc_entry *entry);
+
+bool proc_permits_own(struct mount *mount, const char *path, struct fd *fd) {
+    if (fd != NULL)
+        mount = fd->mount;
+    if (mount == NULL || mount->fs != &procfs)
+        return false;
+    struct proc_entry entry = {0};
+    if (fd != NULL)
+        entry = fd->proc.entry;
+    else if (path == NULL || proc_lookup(path, &entry) < 0)
+        return false;
+    bool own = false;
+    if (proc_pid_permits_own(entry.meta, entry.parent)) {
+        struct task *task = pid_get_task_global_ref(entry.pid);
+        if (task != NULL) {
+            own = task->group == current->group;
+            task_ref_cnt_mod(task, -1);
+        }
+    }
+    if (fd == NULL)
+        proc_entry_cleanup(&entry);
+    return own;
+}
+
 static int proc_lookup(const char *path, struct proc_entry *entry) {
     entry->meta = &proc_root;
     char component[MAX_NAME + 1];

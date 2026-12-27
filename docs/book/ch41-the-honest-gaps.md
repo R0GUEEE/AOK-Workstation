@@ -16,9 +16,9 @@ inventory:
 
 ## 41.1 Architectural: one machine, and the namespaces a sandbox needs
 
-No cgroup or time namespaces. UTS, IPC, mount, user, pid and network are the
-six there are, the last four added in 559 for one purpose — bubblewrap, and
-through it Codex CLI's command sandbox — and each shaped by the fact that
+All eight kinds of namespace are there: UTS and IPC, then mount, user, pid and
+network, added in 559 for one purpose — bubblewrap, and through it Codex CLI's
+command sandbox — and cgroup and time, added after 578. Each is shaped by the fact that
 underneath there is still one mount table, one pid table and the host's one
 network: a UTS namespace is a hostname in a refcounted struct,
 an IPC namespace is System V shared memory, semaphores and message queues kept
@@ -29,12 +29,11 @@ namespace (559) is a process being root, with every capability, over a world
 of its own and nobody new over the machine; and a pid namespace (559) is a
 set of processes that see only each other, the first of them as pid 1; and a
 network namespace (559) is a loopback interface, and whatever veth pair or
-dummy link it is given, with nothing behind them.
-`setns(2)` joins any of those six — or one nothing is in any more — through
+dummy link it is given, with nothing behind them. A cgroup namespace is where
+in the one hierarchy a process looks from, and a time namespace is two numbers
+added to the clocks that count from boot.
+`setns(2)` joins any of them — or one nothing is in any more — through
 its `/proc/<pid>/ns` file or a pidfd, which is `nsenter` into a sandbox.
-Cgroup and time namespaces are `ENOSYS` to `unshare`, have no
-`/proc/<pid>/ns` file, and `setns` into one is the no-op of joining the only
-one there is.
 
 A network namespace here is the network a sandbox is given so that it has
 none. AOK's sockets are the host's and the host has one network, so a
@@ -53,7 +52,8 @@ are the namespace's own; pathname sockets are the filesystem's, as on Linux.
 A socket keeps the namespace it was made in wherever its descriptor goes.
 The native `curl` and `wget`, which fetch through the host rather than
 through a guest socket, ask the same question by name. `/proc/net`,
-`/sys/class/net` and the interface ioctls show the reader's own namespace.
+`/sys/class/net` and the interface ioctls show the reader's own namespace, and
+`/proc/<pid>/net` that process's.
 
 A user namespace here is narrower than Linux's, always on the refusing side.
 Its capabilities reach the namespaces made inside it (mount, UTS, IPC, pid,
@@ -99,19 +99,17 @@ region of the mount table goes with them. And on its own a mount namespace
 confines nothing — a process in one is still root over the one machine, which
 is why a sandbox asks for a user namespace as well.
 
-Cgroup and time are the kinds with no `/proc/<pid>/ns` file, as on a Linux
-kernel built without them: what is listed there can be made. systemd and
-bubblewrap decide whether a kind exists by checking for that file. Before
-559, while `ns/net` was listed and `unshare(CLONE_NEWNET)` was `ENOSYS`,
+What is listed in `/proc/<pid>/ns` can be made. systemd and bubblewrap decide
+whether a kind exists by checking for that file. Before 559, while `ns/net` was listed and `unshare(CLONE_NEWNET)` was `ENOSYS`,
 every unit with `PrivateNetwork=yes` failed: on Arch that took
 `systemd-hostnamed`, `systemd-localed` and `shadow.service` with it, so
 `hostnamectl` and `localectl` could not start their daemons. And while
 `ns/cgroup` was listed, `bwrap --unshare-all` read it as support, asked for
-the namespace and stopped at "Creating new namespace failed"; without the
-file it runs.
+the namespace and stopped at "Creating new namespace failed". So the file went
+until the namespace came.
 
-`clone` refuses the missing kind (`CLONE_NEWCGROUP`) too, but with `EINVAL`, the answer of a
-Linux kernel built without that namespace type. The two calls give different
+While a kind was missing, `unshare` said `ENOSYS` and `clone` said `EINVAL`, the
+answer of a Linux kernel built without it. The two calls gave different
 errnos on purpose: each is the one its callers read as "no sandbox here, carry
 on". systemd forks its generator sandbox with `clone` and runs the generators
 unsandboxed on `EPERM` or `EINVAL`, while its `unshare` for a service's

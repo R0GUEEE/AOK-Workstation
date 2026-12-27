@@ -1,14 +1,17 @@
 #ifndef KERNEL_CGROUP_H
 #define KERNEL_CGROUP_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include "misc.h"
 
+struct fd;
 struct task;
 struct tgroup;
+struct user_namespace;
 
 // The cgroup v2 hierarchy: which cgroup each process is in, and what a cgroup
 // does to its processes -- cgroup.freeze, cgroup.kill, memory.max, pids.max.
@@ -20,6 +23,7 @@ struct tgroup;
 // guarded by pids_lock. The memory figures are atomic.
 
 struct cgroup;
+struct cgroup_file;
 extern struct cgroup *const cgroup_root;
 struct cgroup *cgroup_retain(struct cgroup *cg);
 void cgroup_release(struct cgroup *cg);     // NULL is fine
@@ -31,9 +35,44 @@ int cgroup_remove(struct cgroup *cg);
 // "/a/b", fixed for the cgroup's life; "/" for the root.
 const char *cgroup_path(const struct cgroup *cg);
 struct cgroup *cgroup_parent(const struct cgroup *cg);
+bool cgroup_within(const struct cgroup *cg, const struct cgroup *top);
+bool cgroup_is_dead(struct cgroup *cg);
+
+// ---- namespaces ----
+// A cgroup namespace (CLONE_NEWCGROUP): a place in the one hierarchy that is
+// shown as "/" to who is in it. It hides nothing by itself. A mount made there
+// shows the hierarchy from there down, and a hierarchy mounted nsdelegate also
+// keeps what is in the namespace from changing that top cgroup's own limits, or
+// moving anything across its edge.
+//
+// NULL is the initial one throughout, as for the other kinds.
+struct cgroup_namespace {
+    atomic_uint refcount;
+    unsigned long inode;            // its identity in /proc/<pid>/ns/cgroup
+    struct user_namespace *user_ns; // the user namespace it was made in, a reference
+    struct cgroup *root;            // a reference
+};
+struct cgroup_namespace *cgroup_ns_retain(struct cgroup_namespace *ns);
+void cgroup_ns_release(struct cgroup_namespace *ns);
+// A new one, at the cgroup `root`, or with NULL the caller's. NULL when out of
+// memory.
+struct cgroup_namespace *cgroup_ns_new(struct user_namespace *owner, struct cgroup *root);
+struct cgroup *cgroup_ns_root(const struct cgroup_namespace *ns);
+// The calling task's; NULL for the initial one, and off a task.
+struct cgroup_namespace *current_cgroup_ns(void);
+// Where `cg` is, seen from `top`: "/", "/a/b", "/../c".
+void cgroup_path_from(struct cgroup *cg, struct cgroup *top, char *buf, size_t size);
+// The hierarchy's mount options, a bit each (fs/tmp/cgroup2.inc has the names).
+// Only the initial namespace can change them.
+#define CGROUP_NSDELEGATE 1u
+extern _Atomic unsigned cgroup_options;
+// May what is in `ns` write `file` of `cg`? EPERM if not.
+int cgroup_file_ns_check(const struct cgroup_file *file, struct cgroup *cg, const struct cgroup_namespace *ns);
+// /sys/kernel/cgroup's files: those it may, and the mount options there are.
+int cgroup_show_delegate(char *buf, size_t size);
+int cgroup2_show_features(char *buf, size_t size); // fs/tmp.c
 
 // ---- interface files ----
-struct cgroup_file;
 // The table, by index; NULL past its end.
 const struct cgroup_file *cgroup_file_at(unsigned i);
 const char *cgroup_file_name(const struct cgroup_file *file);
@@ -57,19 +96,36 @@ unsigned cgroup_file_event_seq(const struct cgroup_file *file, struct cgroup *cg
 // (a reference), then the move.
 int cgroup_move_parse(char *text, pid_t_ *pid, struct cgroup **from);
 int cgroup_move(pid_t_ pid, struct cgroup *to);
+// Whether a process may be moved to `to`, leaving out who asks: ENODEV once it is
+// removed, EBUSY when it shares out controllers. pids_lock held.
+int cgroup_takes_processes_locked(struct cgroup *to);
 // The nearest cgroup both are in or below.
 struct cgroup *cgroup_common_ancestor(struct cgroup *a, struct cgroup *b);
 
 // fs/tmp.c: tell inotify and poll that `file` of `cg` changed. Nothing held.
 void cgroup2_file_changed(struct cgroup *cg, const char *file);
+// fs/tmp.c, for a saved session: which cgroup a cgroup2 mount shows as its root,
+// by its path (NULL for another filesystem's mount), whether that one is there
+// again, and to show it.
+struct mount;
+const char *cgroup2_mount_saved_root(struct mount *mount);
+bool cgroup2_saved_root_there(const char *path);
+void cgroup2_mount_put_back_root(struct mount *mount, const char *path);
+// fs/tmp.c, clone3's CLONE_INTO_CGROUP: the cgroup whose directory `fd` is, a
+// reference in *into, if the caller may start a process (or thread) in it. NULL
+// for the one the caller is in already.
+int cgroup2_fork_into(struct fd *fd, bool thread, struct cgroup **into);
 
 // ---- processes ----
 // fork. First, with nothing held: `task` is counted against pids.max, or refused
 // with EAGAIN, and *kills is where the kills had got to. Then, under pids_lock,
 // the child joins its parent's cgroup: true if that was killed meanwhile, so the
-// child is to be too.
-int cgroup_fork_begin(struct task *task, uint64_t *kills);
+// child is to be too. With `into`, the child joins that one instead, which stays
+// until it has or the task is gone.
+int cgroup_fork_begin(struct task *task, struct cgroup *into, uint64_t *kills);
 bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began);
+// After a fork into another cgroup: it may be populated now. Nothing held.
+void cgroup_note_joined(struct cgroup *cg);
 // A new task, as it is listed.
 void cgroup_task_born(struct task *task);
 // And as its pid is given up, however it ended: pids_lock held.
@@ -78,7 +134,8 @@ void cgroup_task_gone_locked(struct task *task);
 // `cg` is the process's (cgroup_of_group, retained under pids_lock).
 void cgroup_note_exit(struct cgroup *cg);
 struct cgroup *cgroup_of_group(struct tgroup *group);
-// /proc/<pid>/cgroup's path, with Linux's " (deleted)".
+// /proc/<pid>/cgroup's path as the reader's namespace has it, with Linux's
+// " (deleted)".
 void cgroup_path_of_task(struct task *task, char *buf, size_t size);
 
 // ---- cgroup.freeze ----

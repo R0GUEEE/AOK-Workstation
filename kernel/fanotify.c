@@ -1338,6 +1338,8 @@ static int fanotify_close(struct fd *fd) {
     return 0;
 }
 
+static void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf);
+
 static struct fd_ops fanotify_ops = {
     .name = "fanotify",
     .anon_inode_class = "[fanotify]",
@@ -1346,6 +1348,7 @@ static struct fd_ops fanotify_ops = {
     .write = fanotify_write,
     .lseek = fanotify_lseek,
     .poll = fanotify_poll,
+    .show_fdinfo = fanotify_show_fdinfo,
     .ioctl_size = fanotify_ioctl_size,
     .ioctl = fanotify_ioctl,
     .close = fanotify_close,
@@ -1355,7 +1358,7 @@ bool fanotify_fd_is(struct fd *fd) {
     return fd != NULL && fd->ops == &fanotify_ops;
 }
 
-void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+static void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf) {
     struct fan_group *g = fd->data;
     proc_printf(buf, "fanotify flags:%x event-flags:%x\n", g->flags, open_flags_shown(g->event_flags));
     lock(&fan_lock, 0);
@@ -1363,7 +1366,7 @@ void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf) {
     list_for_each_entry(&g->marks, m, on_group) {
         unsigned flags = (m->survives_modify ? FAN_MARK_IGNORED_SURV_MODIFY_ : 0) |
             (m->evictable ? FAN_MARK_EVICTABLE_ : 0) | (m->ignore_flags ? FAN_MARK_IGNORE_ : 0);
-        unsigned dev = (unsigned) dev_major(m->dev) << 20 | (unsigned) dev_minor(m->dev);
+        unsigned dev = dev_kernel(m->dev);
         if (m->type == FAN_ON_INODE)
             proc_printf(buf, "fanotify ino:%llx sdev:%x", (unsigned long long) m->ino, dev);
         else if (m->type == FAN_ON_MOUNT)

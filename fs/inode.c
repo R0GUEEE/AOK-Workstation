@@ -22,6 +22,16 @@ static struct inode_data *inode_get_data(struct mount *mount, ino_t ino) {
     return NULL;
 }
 
+void inode_for_each(void (*each)(struct inode_data *inode, void *arg), void *arg) {
+    for (int i = 0; i < INODES_HASH_SIZE; i++) {
+        if (list_null(&inodes_hash[i]))
+            continue;
+        struct inode_data *inode;
+        list_for_each_entry(&inodes_hash[i], inode, chain)
+            each(inode, arg);
+    }
+}
+
 struct inode_data *inode_get_unlocked(struct mount *mount, ino_t ino) {
     struct inode_data *inode = inode_get_data(mount, ino);
     if (inode == NULL) {
@@ -38,6 +48,7 @@ struct inode_data *inode_get_unlocked(struct mount *mount, ino_t ino) {
         cond_init(&inode->flock_unlock);
         list_init(&inode->posix_locks);
         list_init(&inode->flock_locks);
+        list_init(&inode->lock_blocked);
         list_init(&inode->chain);
         lock_init(&inode->lock, "inode_data\0");
         list_add(&inodes_hash[ino % INODES_HASH_SIZE], &inode->chain);

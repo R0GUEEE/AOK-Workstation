@@ -28,10 +28,10 @@ struct fd *adhoc_fd_create(const struct fd_ops *ops) {
     // can tell sockets/pipes/eventfds apart. st_dev is 0 for these, so they
     // never collide with real-fs inodes.
     fd->stat.inode = __atomic_add_fetch(&adhoc_inode_seq, 1, __ATOMIC_RELAXED);
-    // An anon_inode fd is a REGULAR file to stat(2). Linux makes these with
-    // alloc_anon_inode, which sets S_IFREG|S_IRUSR|S_IWUSR; leaving the mode 0
-    // reports a file with NO type bits at all, which is not a thing a file can
-    // be. coreutils calls it "weird file"; lsof 4.99.4 SEGVs on it -- statting
+    // An anon_inode fd is a REGULAR file to stat(2). To Linux it is one inside
+    // (alloc_anon_inode sets S_IFREG|S_IRUSR|S_IWUSR), but stat is told 0600
+    // with no type (measured on 6.18), and AOK keeps the type: with the mode 0
+    // it once reported, coreutils calls it "weird file"; lsof 4.99.4 SEGVs on it -- statting
     // dbus-daemon's epoll fd killed `lsof' outright, on every device, and took
     // the whole listing with it because one bad fd ends the run:
     //
@@ -43,8 +43,13 @@ struct fd *adhoc_fd_create(const struct fd_ops *ops) {
     // Sockets and pipes set S_IFSOCK/S_IFIFO themselves and are left alone --
     // the namer below keys off those bits, so defaulting them would rename
     // every socket to anon_inode.
-    if (ops != NULL && ops->anon_inode_class != NULL)
+    if (ops != NULL && ops->anon_inode_class != NULL) {
         fd->stat.mode = S_IFREG | 0600;
+        // And open for both, which F_GETFL and the /proc/<pid>/fd link say.
+        // inotify and the namespace files are Linux's read-only ones, and say
+        // so themselves.
+        fd->flags = O_RDWR_;
+    }
     return fd;
 }
 

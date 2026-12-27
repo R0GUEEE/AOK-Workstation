@@ -392,13 +392,14 @@ unsigned checkpoint_gpu_holders(char *names, size_t size) {
     return count;
 }
 
-// In a mount, user, pid or network namespace of its own: a sandbox (bwrap,
-// codex), or a systemd service with PrivateTmp= and the like. None of the
-// four is in an image, and the writer refuses such a task (ckpt_write_task);
+// In a mount, user, pid, network, cgroup or time namespace of its own: a sandbox
+// (bwrap, codex), or a systemd service with PrivateTmp= and the like. None of
+// the six is in an image, and the writer refuses such a task (ckpt_write_task);
 // a leave-out save leaves it out instead, like a GPU program.
 static bool ckpt_task_sandboxed(const struct task *t) {
     return t->mnt_ns != NULL || t->user_ns != NULL || t->pid_ns != NULL ||
-            t->pid_ns_for_children != NULL || t->net_ns != NULL;
+            t->pid_ns_for_children != NULL || t->net_ns != NULL || t->cgroup_ns != NULL ||
+            t->time_ns != NULL || t->time_ns_for_children != NULL;
 }
 
 unsigned checkpoint_sandboxed(char *names, size_t size) {

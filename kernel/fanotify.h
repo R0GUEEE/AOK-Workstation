@@ -78,7 +78,6 @@ void fanotify_mount_gone(int id);
 void fanotify_pause(bool pause);
 
 bool fanotify_fd_is(struct fd *fd);
-void fanotify_show_fdinfo(struct fd *fd, struct proc_data *buf);
 char *fanotify_ckpt_describe(struct fd *fd, size_t *len); // malloc'd
 struct fd *fanotify_ckpt_new(const char *blob, size_t len);
 

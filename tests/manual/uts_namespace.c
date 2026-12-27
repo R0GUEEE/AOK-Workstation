@@ -140,28 +140,19 @@ static void check_ns_probe(void) {
     }
 }
 
-// Every namespace this kernel does not provide has to refuse the same way.
+// Every kind of namespace is either there or refused as a missing feature, never
+// as a malformed request.
 //
-// The errno itself is not portable -- on a real Linux run as root each of
-// these SUCCEEDS -- so what is asserted is the agreement between them, which
-// holds on both kernels. That is also exactly the property that broke:
-// CLONE_NEWTIME was missing from unshare's flag tables entirely, so six of
-// the seven answered "not implemented" and the seventh answered "invalid
-// argument". A command naming several namespaces at once then reported a
-// malformed argument rather than a missing feature, which is a very
-// different thing to be told:
+// CLONE_NEWTIME was missing from unshare's flag tables entirely, so while six
+// kinds answered "not implemented" the seventh answered "invalid argument". A
+// command naming several namespaces at once then reported a malformed argument
+// rather than a missing feature, which is a very different thing to be told:
 //
 //   unshare -U -u -m -i -n -p -C -T --map-auto --fork /bin/bash
 //   unshare: unshare failed: Invalid argument
 //
-// Reported from a device, and the -T is what decided the message.
-//
-// CLONE_NEWIPC left this list when IPC namespaces became real (kernel/ipc_ns.h)
-// -- as root it now succeeds here, as the UTS namespace does -- and
-// CLONE_NEWNS when mount namespaces did (kernel/mnt_ns.h), CLONE_NEWUSER
-// with user namespaces (kernel/user_ns.h), CLONE_NEWPID with pid namespaces
-// (kernel/pid_ns.h), and CLONE_NEWNET with network namespaces
-// (kernel/net_ns.h). What is left is cgroup and time.
+// Reported from a device, and the -T is what decided the message. AOK has all
+// of them now; the last were cgroup and time.
 #define UNSHARE_NEWTIME 0x00000080
 #define UNSHARE_NEWCGROUP 0x02000000
 
@@ -191,21 +182,16 @@ static void check_unshare_consistency(void) {
         {"CLONE_NEWCGROUP", UNSHARE_NEWCGROUP},
         {"CLONE_NEWTIME", UNSHARE_NEWTIME},
     };
-    int first = unshare_result(ns[0].flag);
-    int agree = 1;
-    for (unsigned i = 1; i < sizeof(ns) / sizeof(ns[0]); i++) {
+    int root = geteuid() == 0;
+    for (unsigned i = 0; i < sizeof(ns) / sizeof(ns[0]); i++) {
         int r = unshare_result(ns[i].flag);
-        if (r != first) {
-            printf("FAIL unshare_flags_disagree: %s gives %s, %s gives %s\n",
-                   ns[0].name, first == 0 ? "success" : strerror(first),
-                   ns[i].name, r == 0 ? "success" : strerror(r));
-            agree = 0;
+        if (r == (root ? 0 : EPERM) || r == ENOSYS) {
+            test_logf("ok   %s: %s\n", ns[i].name, r == 0 ? "success" : strerror(r));
+        } else {
+            printf("FAIL unshare_%s: got %s\n", ns[i].name, r == 0 ? "success" : strerror(r));
             failures_total++;
         }
     }
-    if (agree)
-        test_logf("ok   every unimplemented namespace refuses alike (%s)\n",
-                  first == 0 ? "all supported here" : strerror(first));
 
     // ...and a bit that is not a namespace at all is a malformed request, on
     // both kernels. This is the answer CLONE_NEWTIME was wrongly getting, so

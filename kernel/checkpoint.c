@@ -108,7 +108,7 @@
 #include "util/sync.h"
 
 #define CKPT_MAGIC "AOKCKPT"
-#define CKPT_VERSION 30  // 30: fanotify; 29: Landlock, and the inode numbers of a tmpfs; 28: pids.max and its counts, sealed memory; 27: cgroups, and who is in them; 26: a tmpfs file's extended attributes and ACLs; 25: the mounts a program made, and a chroot is still one after a restore; 24: shared memory travels once and comes back shared, deleted files with their contents, empty pages not at all; 23: an executable that is a memfd travels as one; 22: a memfd's identity and position; 21: the capability bounding set; 20: NX -- 64-bit guests return from signals through a [sigpage], and the personality; 19: seccomp mode and filters, dumpable; 18: a queued signal says whether it is a POSIX timer's own; 17: no_new_privs; 16: the executable behind /proc/<pid>/exe, capabilities, supplementary groups; 15: the root it was saved from; 14: timers, queued signals, the deadline a frozen wait carries; timerfd as a deadline; 13: the guest's clocks, task start times, timerfd guest clock; 12: a terminal record names its terminal; 11: socket options and unix node attributes; 10: threads and shared objects; 9: socket pairs; 8: anon fds + epoll section; 7: pty slave owner; 6: tmpfs contents; 4: ckpt_task.native_standin_child
+#define CKPT_VERSION 31  // 31: coredump_filter; 30: fanotify; 29: Landlock, and the inode numbers of a tmpfs; 28: pids.max and its counts, sealed memory; 27: cgroups, and who is in them; 26: a tmpfs file's extended attributes and ACLs; 25: the mounts a program made, and a chroot is still one after a restore; 24: shared memory travels once and comes back shared, deleted files with their contents, empty pages not at all; 23: an executable that is a memfd travels as one; 22: a memfd's identity and position; 21: the capability bounding set; 20: NX -- 64-bit guests return from signals through a [sigpage], and the personality; 19: seccomp mode and filters, dumpable; 18: a queued signal says whether it is a POSIX timer's own; 17: no_new_privs; 16: the executable behind /proc/<pid>/exe, capabilities, supplementary groups; 15: the root it was saved from; 14: timers, queued signals, the deadline a frozen wait carries; timerfd as a deadline; 13: the guest's clocks, task start times, timerfd guest clock; 12: a terminal record names its terminal; 11: socket options and unix node attributes; 10: threads and shared objects; 9: socket pairs; 8: anon fds + epoll section; 7: pty slave owner; 6: tmpfs contents; 4: ckpt_task.native_standin_child
                          // 5: ckpt_map.kind, reservations saved as reservations
 // How long the freezer waits for a task to reach a syscall boundary.
 //
@@ -485,6 +485,9 @@ struct ckpt_task {
     // The process is not dumpable (struct tgroup's undumpable): a restore must
     // not open it up to its user's ptrace and /proc.
     uint32_t undumpable;
+    // struct tgroup's two beside it.
+    uint32_t exec_in_user_ns;
+    uint32_t coredump_filter_diff;
     // personality(2), the process's: READ_IMPLIES_EXEC decides whether what
     // it maps from now on is executable, so a pre-NX program restored without
     // it would fault on code that ran before the save. (An image from before

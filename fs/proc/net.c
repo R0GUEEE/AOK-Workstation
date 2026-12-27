@@ -60,12 +60,11 @@
 
 static int net_iface_host_snapshot(struct net_iface_stats *out, int max, bool recent);
 
-static int net_iface_snapshot_(struct net_iface_stats *out, int max, bool recent) {
-    // The reader's network: in a private network namespace that is "lo" and
+static int net_iface_snapshot_(struct net_namespace *net_ns, struct net_iface_stats *out, int max, bool recent) {
+    // One network's: in a private network namespace that is "lo" and
     // nothing of the host's (kernel/net_ns.h), then its veth and dummy links
     // (fs/net_vif.h). Up or down as the namespace has them; a veth counts
     // what crosses it, the loopback nothing.
-    struct net_namespace *net_ns = current_net_ns();
     if (net_ns != NULL) {
         if (out != NULL && max >= 1) {
             memset(&out[0], 0, sizeof(out[0]));
@@ -101,11 +100,15 @@ static int net_iface_snapshot_(struct net_iface_stats *out, int max, bool recent
 }
 
 int net_iface_snapshot(struct net_iface_stats *out, int max) {
-    return net_iface_snapshot_(out, max, false);
+    return net_iface_snapshot_(current_net_ns(), out, max, false);
+}
+
+int net_iface_snapshot_in(struct net_namespace *ns, struct net_iface_stats *out, int max) {
+    return net_iface_snapshot_(ns, out, max, false);
 }
 
 int net_iface_snapshot_recent(struct net_iface_stats *out, int max) {
-    return net_iface_snapshot_(out, max, true);
+    return net_iface_snapshot_(current_net_ns(), out, max, true);
 }
 
 static int net_iface_host_list(struct net_iface_stats *out, int max) {
@@ -229,12 +232,42 @@ static int net_iface_host_snapshot(struct net_iface_stats *out, int max, bool re
 
 #pragma mark - /proc/net
 
+// Every file here is about one network: that of the process whose directory it
+// is in, which /proc/net makes the reader's.
+//
+// The network of the task an entry names, a reference. False when it has none
+// any more.
+static bool entry_net_ns(struct proc_entry *entry, struct net_namespace **ns) {
+    *ns = NULL;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return false;
+    // Not a plain lock: see task_lock_unless_exiting. (Another thread of a
+    // process whose first one has ended is asked by its own number.)
+    bool ok = !task->exiting && task_lock_unless_exiting(task);
+    if (ok) {
+        *ns = net_ns_retain(task->net_ns);
+        unlock(&task->general_lock);
+    }
+    proc_put_task(task);
+    return ok;
+}
+
+#define NET_FILE(show_in) \
+    static int show_in##_file(struct proc_entry *entry, struct proc_data *buf) { \
+        struct net_namespace *ns; \
+        if (!entry_net_ns(entry, &ns)) \
+            return _EINVAL; \
+        int err = show_in(ns, buf); \
+        net_ns_release(ns); \
+        return err; \
+    }
+
 /*
  00000000000000000000000000000001 01 80 10 80       lo
  */
-static int proc_show_if_inet6(struct proc_entry * UNUSED(entry), struct proc_data *buf) {
+static int net_show_if_inet6(struct net_namespace *net_ns, struct proc_data *buf) {
     // A private network namespace: its loopback's ::1, once it has it.
-    struct net_namespace *net_ns = current_net_ns();
     if (net_ns != NULL) {
         if (atomic_load(&net_ns->lo_addr6))
             proc_printf(buf, "00000000000000000000000000000001 01 80 10 80       lo\n");
@@ -305,26 +338,7 @@ static int proc_show_if_inet6(struct proc_entry * UNUSED(entry), struct proc_dat
     return 0;
 }
 
-static int proc_show_arp(struct proc_entry * UNUSED(entry), struct proc_data *buf) {
-    /*
-     IP address       HW type     Flags       HW address            Mask     Device
-     10.211.55.1      0x1         0x2         00:1c:42:00:00:18     *        eth0
-     */
-    proc_printf(buf, "IP address       HW type     Flags       HW address            Mask     Device\n");
-    // (No neighbours in a private network namespace: it has only "lo".)
-    if (current_net_ns() != NULL)
-        return 0;
-    proc_printf(buf, "192.168.1.1      0x1         0x2         00:BE:EF:CA:FE:00     *        en0\n");
-    return 0;
-}
-
-static int proc_show_raw(struct proc_entry *UNUSED(entry), struct proc_data *UNUSED(buf)) {
-    return 0;
-}
-
-static int proc_show_raw6(struct proc_entry *UNUSED(entry), struct proc_data *UNUSED(buf)) {
-    return 0;
-}
+NET_FILE(net_show_if_inet6)
 
 // The socket tables below all list the same thing -- every socket some
 // process has open -- so they share one walk with sock_diag (ss), and take
@@ -373,16 +387,25 @@ static bool proc_net_addr(const struct sockaddr_storage *addr, bool v6,
 #define PROC_NET_TCP4_WIDTH 149
 #define PROC_NET_UDP4_WIDTH 127
 
-static int proc_show_inet_sockets(struct proc_data *buf, int domain, int type) {
+// UDP's other two tables, and those of the sockets that speak ICMP: "raw" ones,
+// and the datagram ones ping uses without privilege. Each has a protocol where
+// UDP has a port, or the identifier it pings with.
+#define PROTO_ICMP_ 1
+#define PROTO_UDP_ 17
+#define PROTO_ICMPV6_ 58
+#define PROTO_UDPLITE_ 136
+
+static int net_show_inet_sockets(struct net_namespace *ns, struct proc_data *buf, int domain, int type, int protocol) {
     struct sock_snapshot sockets = {};
-    int err = sock_snapshot_collect(&sockets, domain, type);
+    int err = sock_snapshot_collect_in(&sockets, ns, domain, type);
     if (err < 0) {
         sock_snapshot_release(&sockets);
         return err;
     }
     bool v6 = domain == AF_INET6_;
-    bool tcp = type == SOCK_STREAM_;
-    int width = v6 ? 0 : tcp ? PROC_NET_TCP4_WIDTH : PROC_NET_UDP4_WIDTH;
+    bool tcp = type == SOCK_STREAM_, raw = type == SOCK_RAW_;
+    bool ping = type == SOCK_DGRAM_ && (protocol == PROTO_ICMP_ || protocol == PROTO_ICMPV6_);
+    int width = v6 || raw ? 0 : tcp ? PROC_NET_TCP4_WIDTH : PROC_NET_UDP4_WIDTH;
 
     // The header is how a reader decides the FORMAT, so the v6 files need the
     // v6 one -- `remote_address' rather than `rem_address', and address columns
@@ -410,16 +433,18 @@ static int proc_show_inet_sockets(struct proc_data *buf, int domain, int type) {
               "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
             : "  sl  local_address                         remote_address                        "
               "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops";
+    if (!v6 && (raw || ping))
+        header++; // (these two are not indented)
     proc_printf(buf, "%-*s\n", width, header);
 
     unsigned row = 0;
     for (unsigned i = 0; i < sockets.count; i++) {
         struct fd *fd = sockets.fds[i];
-        struct sockaddr_storage local = {};
-        struct sockaddr_storage peer = {};
-        socklen_t local_len = sizeof(local);
-        socklen_t peer_len = sizeof(peer);
-        if (getsockname(fd->real_fd, (struct sockaddr *) &local, &local_len) < 0)
+        if (type == SOCK_DGRAM_ && (fd->socket.protocol != 0 ? fd->socket.protocol : PROTO_UDP_) != protocol)
+            continue;
+        struct sockaddr_storage local, peer;
+        bool has_peer;
+        if (!sock_inet_names(fd, &local, &peer, &has_peer))
             continue;
         uint32_t local_addr[4] = {};
         uint32_t peer_addr[4] = {};
@@ -427,11 +452,12 @@ static int proc_show_inet_sockets(struct proc_data *buf, int domain, int type) {
         uint16_t peer_port = 0;
         if (!proc_net_addr(&local, v6, local_addr, &local_port))
             continue;
-        bool has_peer = getpeername(fd->real_fd, (struct sockaddr *) &peer, &peer_len) == 0 &&
-            proc_net_addr(&peer, v6, peer_addr, &peer_port);
+        has_peer = has_peer && proc_net_addr(&peer, v6, peer_addr, &peer_port);
         int state = tcp ? sock_tcp_state(fd) : (has_peer ? 0x01 : 0x07);
 
-        if (!sock_inet_is_listed(type, state, (const struct sockaddr *) &local))
+        if (raw)
+            local_port = (uint16_t) (fd->socket.protocol & 0xff);
+        else if (!ping && !sock_inet_is_listed(type, state, (const struct sockaddr *) &local))
             continue;
 
         char line[256];
@@ -467,25 +493,25 @@ static int proc_show_inet_sockets(struct proc_data *buf, int domain, int type) {
     return 0;
 }
 
-static int proc_show_tcp(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    return proc_show_inet_sockets(buf, AF_INET_, SOCK_STREAM_);
-}
+#define NET_SOCKETS_FILE(name, domain, type, protocol) \
+    static int name(struct net_namespace *ns, struct proc_data *buf) { \
+        return net_show_inet_sockets(ns, buf, domain, type, protocol); \
+    } \
+    NET_FILE(name)
+NET_SOCKETS_FILE(net_show_tcp, AF_INET_, SOCK_STREAM_, 0)
+NET_SOCKETS_FILE(net_show_tcp6, AF_INET6_, SOCK_STREAM_, 0)
+NET_SOCKETS_FILE(net_show_udp, AF_INET_, SOCK_DGRAM_, PROTO_UDP_)
+NET_SOCKETS_FILE(net_show_udp6, AF_INET6_, SOCK_DGRAM_, PROTO_UDP_)
+NET_SOCKETS_FILE(net_show_udplite, AF_INET_, SOCK_DGRAM_, PROTO_UDPLITE_)
+NET_SOCKETS_FILE(net_show_udplite6, AF_INET6_, SOCK_DGRAM_, PROTO_UDPLITE_)
+NET_SOCKETS_FILE(net_show_icmp, AF_INET_, SOCK_DGRAM_, PROTO_ICMP_)
+NET_SOCKETS_FILE(net_show_icmp6, AF_INET6_, SOCK_DGRAM_, PROTO_ICMPV6_)
+NET_SOCKETS_FILE(net_show_raw, AF_INET_, SOCK_RAW_, 0)
+NET_SOCKETS_FILE(net_show_raw6, AF_INET6_, SOCK_RAW_, 0)
 
-static int proc_show_tcp6(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    return proc_show_inet_sockets(buf, AF_INET6_, SOCK_STREAM_);
-}
-
-static int proc_show_udp(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    return proc_show_inet_sockets(buf, AF_INET_, SOCK_DGRAM_);
-}
-
-static int proc_show_udp6(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    return proc_show_inet_sockets(buf, AF_INET6_, SOCK_DGRAM_);
-}
-
-static int proc_show_unix(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+static int net_show_unix(struct net_namespace *ns, struct proc_data *buf) {
     struct sock_snapshot sockets = {};
-    int err = sock_snapshot_collect(&sockets, AF_LOCAL_, -1);
+    int err = sock_snapshot_collect_in(&sockets, ns, AF_LOCAL_, -1);
     if (err < 0) {
         sock_snapshot_release(&sockets);
         return err;
@@ -527,8 +553,8 @@ static int proc_show_unix(struct proc_entry *UNUSED(entry), struct proc_data *bu
         }
 
         // unix_seq_show's "%pK: %08X %08X %08X %04X %02X %5lu".
-        proc_printf(buf, "%08x: %08X %08X %08X %04X %02X %5lu",
-                i, 0u, 0u, flags, type, st, sock_inode(fd));
+        proc_printf(buf, "%016x: %08X %08X %08X %04X %02X %5lu",
+                0, st == 3 ? 3u : 2u, 0u, flags, type, st, sock_inode(fd));
         if (path[0] != '\0')
             proc_printf(buf, " %s", path);
         proc_printf(buf, "\n");
@@ -537,12 +563,23 @@ static int proc_show_unix(struct proc_entry *UNUSED(entry), struct proc_data *bu
     return 0;
 }
 
-static int proc_show_route(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    proc_printf(buf, "Iface    Destination    Gateway     Flags    RefCnt    Use    Metric    Mask        MTU    Window    IRTT \n");
+NET_FILE(net_show_unix)
+
+// One line, padded as fib_route_seq_show pads it.
+static void net_print_route(struct proc_data *buf, const char *name, uint32_t destination, uint32_t gateway,
+        unsigned flags, uint32_t mask, unsigned mtu) {
+    char line[160];
+    snprintf(line, sizeof(line), "%s\t%08X\t%08X\t%04X\t%d\t%u\t%d\t%08X\t%d\t%u\t%u",
+            name, destination, gateway, flags, 0, 0u, 0, mask, (int) mtu, 0u, 0u);
+    proc_printf(buf, "%-127s\n", line);
+}
+
+static int net_show_route(struct net_namespace *net_ns, struct proc_data *buf) {
+    proc_printf(buf, "%-127s\n",
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT");
     struct host_route_table routes = {};
     // A private network namespace lists the routes of its own links (the
     // loopback's own are in the local table, which this never shows).
-    struct net_namespace *net_ns = current_net_ns();
     if (net_ns != NULL) {
         struct net_vif_route vroutes[PROC_NET_DEV_MAX_IFACES * 2];
         int n = net_vif_routes(net_ns, vroutes, PROC_NET_DEV_MAX_IFACES * 2);
@@ -556,31 +593,23 @@ static int proc_show_route(struct proc_entry *UNUSED(entry), struct proc_data *b
             if (r->has_gateway)
                 memcpy(&gateway, r->gateway, 4);
             unsigned flags = 0x1 | (r->has_gateway ? 0x2 : 0);     // RTF_UP, RTF_GATEWAY
-            proc_printf(buf, "%-6s  %08X  %08X  %04X  %d  %d  %d  %08X  %u  %d  %d\n",
-                    vif.name, dst, gateway, flags, 0, 0, 0, mask, 0u, 0, 0);
+            net_print_route(buf, vif.name, dst, gateway, flags, mask, 0);
         }
     }
     if (net_ns == NULL && host_route_table_collect(&routes) == 0) {
         for (size_t i = 0; i < routes.count; i++) {
             const struct host_route_entry *route = &routes.entries[i];
-            // The whole name, as Linux prints it: a precision here cut
-            // pdp_ip0 or bridge100 to six characters, naming no interface.
-            proc_printf(buf, "%-6s  %08X  %08X  %04X  %d  %d  %d  %08X  %u  %d  %d\n",
-                    route->ifname,
-                    route->destination_be,
-                    route->gateway_be,
-                    route->proc_flags,
-                    0, 0, 0,
-                    route->mask_be,
-                    route->mtu,
-                    0, 0);
+            net_print_route(buf, route->ifname, route->destination_be, route->gateway_be,
+                    route->proc_flags, route->mask_be, route->mtu);
         }
         host_route_table_free(&routes);
     }
     return 0;
 }
 
-static int proc_show_dev(struct proc_entry * UNUSED(entry), struct proc_data *buf) {
+NET_FILE(net_show_route)
+
+static int net_show_dev(struct net_namespace *ns, struct proc_data *buf) {
     proc_printf(buf, "Inter-|   Receive                            "
                  "                    |  Transmit\n"
                  " face |bytes    packets errs drop fifo frame "
@@ -590,7 +619,7 @@ static int proc_show_dev(struct proc_entry * UNUSED(entry), struct proc_data *bu
     // The same snapshot /sys/class/net is built from, so the two cannot
     // disagree about which interfaces exist or what their counters say.
     struct net_iface_stats ifaces[PROC_NET_DEV_MAX_IFACES];
-    int count = net_iface_snapshot(ifaces, PROC_NET_DEV_MAX_IFACES);
+    int count = net_iface_snapshot_in(ns, ifaces, PROC_NET_DEV_MAX_IFACES);
     if (count > PROC_NET_DEV_MAX_IFACES)
         count = PROC_NET_DEV_MAX_IFACES;
 
@@ -632,68 +661,112 @@ static int proc_show_dev(struct proc_entry * UNUSED(entry), struct proc_data *bu
     return 0;
 }
 
-#define PROC_NET_LEN sizeof(proc_net_entries) / sizeofproc_net_entries
-/*
-dr-xr-xr-x 5 root root 0 Jun  5 10:55 dev_snmp6
-dr-xr-xr-x 3 root root 0 Jun  5 10:55 ipconfig
-dr-xr-xr-x 3 root root 0 Jun  5 10:55 netfilter
-dr-xr-xr-x 4 root root 0 Jun  5 10:55 nfsfs
-dr-xr-xr-x 8 root root 0 Jun  5 10:55 rpc
-dr-xr-xr-x 5 root root 0 Jun  5 10:55 stat
-dr-xr-xr-x 3 root root 0 Jun  5 10:55 vlan
-*/
-static bool net_show_net_snmp6(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
+NET_FILE(net_show_dev)
+
+// fs/proc/net_tables.c
+NET_FILE(net_show_arp)
+NET_FILE(net_show_dev_mcast)
+NET_FILE(net_show_fib_trie)
+NET_FILE(net_show_flowlabel)
+NET_FILE(net_show_igmp)
+NET_FILE(net_show_igmp6)
+NET_FILE(net_show_ipv6_route)
+NET_FILE(net_show_netlink)
+NET_FILE(net_show_netstat)
+NET_FILE(net_show_nothing)
+NET_FILE(net_show_psched)
+NET_FILE(net_show_snmp)
+NET_FILE(net_show_snmp6)
+NET_FILE(net_show_sockstat)
+NET_FILE(net_show_sockstat6)
+NET_FILE(net_show_softnet_stat)
+
+// dev_snmp6 has a file for each interface.
+static void net_dev_snmp6_getname(struct proc_entry *entry, char *buf) {
+    strcpy(buf, entry->name);
+}
+
+static int net_dev_snmp6_show(struct proc_entry *entry, struct proc_data *buf) {
+    net_show_dev_snmp6(entry->fd, buf);
     return 0;
 }
 
-static bool net_show_ipconfig(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
+static struct proc_dir_entry net_dev_snmp6_file = {NULL, S_IFREG, .getname = net_dev_snmp6_getname,
+    .show = net_dev_snmp6_show, .of_root = true};
+
+static bool net_dev_snmp6_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    struct net_namespace *ns;
+    if (*index >= PROC_NET_DEV_MAX_IFACES || !entry_net_ns(entry, &ns))
+        return false;
+    struct net_iface_stats ifaces[PROC_NET_DEV_MAX_IFACES];
+    unsigned long count = (unsigned long) net_iface_snapshot_in(ns, ifaces, PROC_NET_DEV_MAX_IFACES);
+    net_ns_release(ns);
+    if (*index >= count)
+        return false;
+    const struct net_iface_stats *iface = &ifaces[(*index)++];
+    *next_entry = (struct proc_entry) {&net_dev_snmp6_file, .pid = entry->pid, .fd = (sdword_t) iface->index,
+        .name = strdup(iface->name)};
+    return next_entry->name != NULL;
 }
 
-static bool net_show_netfilter(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
-}
-
-static bool net_show_nfsfs(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
-}
-
-static bool net_show_rpc(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
-}
-
-static bool net_show_stat(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
-}
-
-static bool net_show_vlan(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index), struct proc_entry *UNUSED(next_entry)) {
-    return 0;
+static bool net_empty_readdir(struct proc_entry *UNUSED(entry), unsigned long *UNUSED(index),
+        struct proc_entry *UNUSED(next_entry)) {
+    return false;
 }
 
 struct proc_children proc_net_children = PROC_CHILDREN({
-    {"arp", .show = proc_show_arp},
-    {"ipconfig", S_IFDIR, .readdir = net_show_ipconfig},
-    {"net_snmp6", S_IFDIR, .readdir = net_show_net_snmp6},
-    {"netfilter", S_IFDIR, .readdir = net_show_netfilter},
-    {"nfsfs", S_IFDIR, .readdir = net_show_nfsfs},
-    {"raw", .show = proc_show_raw},
-    {"raw6", .show = proc_show_raw6},
-    {"rpc", S_IFDIR, .readdir = net_show_rpc},
-    {"stat", S_IFDIR, .readdir = net_show_stat},
-    {"tcp", .show = proc_show_tcp},
-    {"tcp6", .show = proc_show_tcp6},
-    {"udp", .show = proc_show_udp},
-    {"udp6", .show = proc_show_udp6},
-    {"unix", .show = proc_show_unix},
-    {"vlan", S_IFDIR, .readdir = net_show_vlan},
-    //{"defaults",  .show = proc_show_dev},
-    {"dev", .show = proc_show_dev},
-    {"route", .show = proc_show_route },
-    {"if_inet6", .show = proc_show_if_inet6 },
+    {"anycast6", .show = net_show_nothing_file, .of_root = true},
+    {"arp", .show = net_show_arp_file, .of_root = true},
+    {"dev", .show = net_show_dev_file, .of_root = true},
+    {"dev_mcast", .show = net_show_dev_mcast_file, .of_root = true},
+    {"dev_snmp6", S_IFDIR, .readdir = net_dev_snmp6_readdir, .of_root = true},
+    {"fib_trie", .show = net_show_fib_trie_file, .of_root = true},
+    {"icmp", .show = net_show_icmp_file, .of_root = true},
+    {"icmp6", .show = net_show_icmp6_file, .of_root = true},
+    {"if_inet6", .show = net_show_if_inet6_file, .of_root = true},
+    {"igmp", .show = net_show_igmp_file, .of_root = true},
+    {"igmp6", .show = net_show_igmp6_file, .of_root = true},
+    {"ip6_flowlabel", .show = net_show_flowlabel_file, .of_root = true},
+    {"ipv6_route", .show = net_show_ipv6_route_file, .of_root = true},
+    {"netfilter", S_IFDIR, .readdir = net_empty_readdir, .of_root = true},
+    {"netlink", .show = net_show_netlink_file, .of_root = true},
+    {"netstat", .show = net_show_netstat_file, .of_root = true},
+    {"psched", .show = net_show_psched_file, .of_root = true},
+    {"raw", .show = net_show_raw_file, .of_root = true},
+    {"raw6", .show = net_show_raw6_file, .of_root = true},
+    {"route", .show = net_show_route_file, .of_root = true},
+    {"snmp", .show = net_show_snmp_file, .of_root = true},
+    {"snmp6", .show = net_show_snmp6_file, .of_root = true},
+    {"sockstat", .show = net_show_sockstat_file, .of_root = true},
+    {"sockstat6", .show = net_show_sockstat6_file, .of_root = true},
+    {"softnet_stat", .show = net_show_softnet_stat_file, .of_root = true},
+    {"stat", S_IFDIR, .readdir = net_empty_readdir, .of_root = true},
+    {"tcp", .show = net_show_tcp_file, .of_root = true},
+    {"tcp6", .show = net_show_tcp6_file, .of_root = true},
+    {"udp", .show = net_show_udp_file, .of_root = true},
+    {"udp6", .show = net_show_udp6_file, .of_root = true},
+    {"udplite", .show = net_show_udplite_file, .of_root = true},
+    {"udplite6", .show = net_show_udplite6_file, .of_root = true},
+    {"unix", .show = net_show_unix_file, .of_root = true},
 });
 
-void proc_net_init(struct proc_dir_entry *root_entry) {
-    if (root_entry == NULL)
+bool proc_net_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
+    // Nothing for a process that has ended, whose network went with it.
+    if (*index == 0) {
+        struct net_namespace *ns;
+        if (!entry_net_ns(entry, &ns))
+            return false;
+        net_ns_release(ns);
+    }
+    if (*index >= proc_net_children.count)
+        return false;
+    *next_entry = (struct proc_entry) {&proc_net_children.entries[(*index)++], .pid = entry->pid};
+    return true;
+}
+
+void proc_net_init(struct proc_dir_entry *net_dir) {
+    if (net_dir == NULL)
         return;
-    proc_set_children_parent(&proc_net_children, root_entry);
+    proc_set_children_parent(&proc_net_children, net_dir);
+    net_dev_snmp6_file.parent = proc_children_find(&proc_net_children, "dev_snmp6");
 }

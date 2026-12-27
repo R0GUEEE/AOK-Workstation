@@ -45,6 +45,7 @@ static void exec_apply_native_process_state(struct mm *new_mm) {
     unlock(&current->general_lock);
     if (old_mm != NULL)
         mm_release(old_mm);
+    time_ns_exec();
 
     // cloexec: the trigger above, and the reason this function exists.
     fdtable_do_cloexec(current->files);
@@ -394,4 +395,5 @@ static void exec_set_dumpable(bool unreadable, const struct exec_setid *plan) {
             current->euid != current->uid || current->egid != current->gid ||
             exec_plan_gains(plan);
     atomic_store(&current->group->undumpable, undumpable);
+    atomic_store(&current->group->exec_in_user_ns, current->user_ns != NULL);
 }

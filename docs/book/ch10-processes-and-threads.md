@@ -156,7 +156,8 @@ a private network namespace is a loopback interface, and whatever veth pair
 or dummy link it is given, with nothing behind them, whose sockets are never
 allowed to touch the host (`kernel/net_ns.h`;
 Chapter 41 says exactly what that does and does not carry).
-`CLONE_NEWCGROUP` is refused.
+`CLONE_NEWCGROUP` makes the child's own cgroup the top of the hierarchy it sees,
+and `CLONE_NEWTIME` moves the clocks that count from boot (`kernel/time_ns.h`).
 
 That is enough for a sandbox — bubblewrap runs, and Codex CLI's commands with
 it — and not for a container, and the reason is architectural rather than

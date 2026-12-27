@@ -23,6 +23,11 @@ static inline int dev_minor(dev_t_ dev) {
     return ((dev & 0xfff00000) >> 12) | (dev & 0xff);
 }
 
+// As the kernel itself holds one, which is what fdinfo's sdev: prints.
+static inline unsigned dev_kernel(dev_t_ dev) {
+    return (unsigned) dev_major(dev) << 20 | (unsigned) dev_minor(dev);
+}
+
 static inline dev_t dev_real_from_fake(dev_t_ dev) {
     return makedev(dev_major(dev), dev_minor(dev));
 }

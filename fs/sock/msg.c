@@ -416,6 +416,22 @@ static bool sock_cmsg_translate_payload(int level, int type, const void *data, s
         return true;
     }
 
+#ifdef IP_PKTINFO
+    if (level == IPPROTO_IP && type == IP_PKTINFO && data_len == 12 && scratch_cap >= 12) {
+        // The interface, the address to answer from, and the one it was sent
+        // to. The host leaves the second empty; when it was sent to an address
+        // of ours, that is the one.
+        memcpy(scratch, data, 12);
+        uint32_t from, to;
+        memcpy(&from, scratch + 4, 4);
+        memcpy(&to, scratch + 8, 4);
+        if (from == 0 && to != INADDR_BROADCAST && !IN_MULTICAST(ntohl(to)))
+            memcpy(scratch + 4, &to, 4);
+        *fake_data = scratch;
+        return true;
+    }
+#endif
+
     if (level == IPPROTO_IPV6 && type == IPV6_RECVERR_) {
         size_t need = sizeof(struct sock_extended_err_) + sizeof(struct sockaddr_in6_);
         if (data_len < sizeof(struct sock_extended_err_) + sizeof(struct sockaddr_in6))
@@ -451,7 +467,7 @@ static void free_msghdr_iov(struct iovec *iov, size_t iovlen) {
     free(iov);
 }
 
-static bool unix_socket_get_peer_cred(struct fd *sock, struct ucred_ *cred) {
+bool unix_socket_get_peer_cred(struct fd *sock, struct ucred_ *cred) {
     bool have_cred = false;
     lock(&peer_lock, 0);
     if (sock->socket.unix_peer_cred_valid) {
@@ -486,10 +502,10 @@ static int sendmsg_scm_count(enum guest_abi abi, const uint8_t *msg_control, siz
                 return _EINVAL;
             num_fds += data_len / sizeof(fd_t);
         } else if (cmsg.type == SCM_CREDENTIALS_) {
-            if (data_len != sizeof(struct ucred_))
+            if (data_len != UCRED_SIZE)
                 return _EINVAL;
-            struct ucred_ cred;
-            memcpy(&cred, cmsg_data, sizeof(cred));
+            struct ucred_ cred = {0};
+            memcpy(&cred, cmsg_data, UCRED_SIZE);
             int err = scm_check_creds(&cred, sent_cred);
             if (err < 0)
                 return err;
@@ -1158,6 +1174,152 @@ static ssize_t recvmsg_ipv6_errqueue(struct fd *sock, struct msghdr *msg, int re
     }
 }
 
+// The messages AOK adds itself, for options the host does not have
+// (fd->socket.wants, set by fs/sock/opttab.c).
+struct extra_cmsgs {
+    unsigned count;
+    struct extra_cmsg {
+        int level, type;
+        unsigned len;
+        uint8_t data[32];
+    } msg[8];
+};
+
+static void extra_add(struct extra_cmsgs *extra, int level, int type, const void *data, unsigned len) {
+    if (extra->count == sizeof(extra->msg) / sizeof(extra->msg[0]))
+        return;
+    struct extra_cmsg *m = &extra->msg[extra->count++];
+    m->level = level;
+    m->type = type;
+    m->len = len;
+    memcpy(m->data, data, len);
+}
+
+// SO_TIMESTAMP and its three variants: when the message came, by the host's
+// account of it if there is one (a datagram's), else now.
+static void extra_timestamp(struct extra_cmsgs *extra, unsigned wants, enum guest_abi abi, const struct timeval *host) {
+    struct timespec now;
+    if (host != NULL)
+        now = (struct timespec) {host->tv_sec, host->tv_usec * 1000};
+    else
+        clock_gettime(CLOCK_REALTIME, &now);
+    bool nano = wants & (SOCK_WANTS_STAMPNS | SOCK_WANTS_STAMPNS_NEW);
+    bool wide = wants & (SOCK_WANTS_STAMP_NEW | SOCK_WANTS_STAMPNS_NEW);
+    int type = nano ? (wide ? SO_TIMESTAMPNS_NEW_ : SO_TIMESTAMPNS_) : (wide ? SO_TIMESTAMP_NEW_ : SO_TIMESTAMP_);
+    int64_t v[2] = {now.tv_sec, nano ? now.tv_nsec : now.tv_nsec / 1000};
+    if (abi == GUEST_ABI_I386 && !wide) {
+        int32_t narrow[2] = {(int32_t) v[0], (int32_t) v[1]};
+        extra_add(extra, SOL_SOCKET_, type, narrow, sizeof(narrow));
+    } else {
+        extra_add(extra, SOL_SOCKET_, type, v, sizeof(v));
+    }
+}
+
+// IP_RECVORIGDSTADDR and its IPv6 twin: the address in the host's packet
+// information, with the port the socket has.
+static void extra_orig_dst(struct extra_cmsgs *extra, struct fd *sock, const void *addr, bool v6) {
+    struct sockaddr_storage local;
+    socklen_t len = sizeof(local);
+    if (getsockname(sock->real_fd, (struct sockaddr *) &local, &len) < 0)
+        return;
+    if (v6 && local.ss_family == AF_INET6) {
+        struct sockaddr_in6_ dst = {.sin6_family = AF_INET6_};
+        dst.sin6_port = ((struct sockaddr_in6 *) &local)->sin6_port;
+        memcpy(&dst.sin6_addr, addr, 16);
+        extra_add(extra, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR_, &dst, sizeof(dst));
+    } else if (!v6) {
+        struct { uint16_t family, port; uint8_t addr[4], zero[8]; } dst = {.family = AF_INET_};
+        dst.port = local.ss_family == AF_INET6 ? ((struct sockaddr_in6 *) &local)->sin6_port :
+            ((struct sockaddr_in *) &local)->sin_port;
+        memcpy(dst.addr, addr, 4);
+        extra_add(extra, IPPROTO_IP, IP_RECVORIGDSTADDR_, &dst, sizeof(dst));
+    }
+}
+
+// The host's packet information, asked for but not by the guest.
+static bool host_cmsg_unasked(const struct fd *sock, const struct cmsghdr *cmsg) {
+    unsigned wants = sock->socket.wants;
+#ifdef IP_PKTINFO
+    if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO)
+        return (wants & SOCK_WANTS_DST4) && !(wants & SOCK_WANTS_PKTINFO4);
+#endif
+#ifdef __APPLE__
+    if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == 46)
+        return (wants & (SOCK_WANTS_DST6 | SOCK_WANTS_PKTINFO4)) && !(wants & SOCK_WANTS_PKTINFO6);
+#endif
+    return false;
+}
+
+static void recvmsg_collect_extra(struct fd *sock, enum guest_abi abi, struct msghdr *msg,
+        ssize_t got, struct extra_cmsgs *extra) {
+    unsigned wants = sock->socket.wants;
+    extra->count = 0;
+    // (Packet information is the host's to say, but for IPv4's at an IPv6
+    // socket.)
+    if (!(wants & SOCK_WANTS_EXTRA) &&
+            !((wants & SOCK_WANTS_PKTINFO4) && sock->socket.domain == AF_INET6_))
+        return;
+    bool stream = sock->socket.type == SOCK_STREAM_, local = sock->socket.domain == AF_LOCAL_;
+    // (A stream's stamp is its bytes'; its end has none.)
+    if ((wants & SOCK_WANTS_ANY_STAMP) && !(stream && (local || got <= 0))) {
+        struct timeval host, *have = NULL;
+        for (struct cmsghdr *c = host_cmsg_first(msg); c != NULL; c = host_cmsg_next(msg, c))
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMP && c->cmsg_len >= CMSG_LEN(sizeof(host))) {
+                memcpy(&host, CMSG_DATA(c), sizeof(host));
+                have = &host;
+            }
+        extra_timestamp(extra, wants, abi, have);
+    }
+    if ((wants & SOCK_WANTS_MARK) && !local && !stream) {
+        dword_t mark = 0; // nothing marks a packet here
+        extra_add(extra, SOL_SOCKET_, SO_MARK_, &mark, sizeof(mark));
+    }
+    if (wants & (SOCK_WANTS_DST4 | SOCK_WANTS_DST6 | SOCK_WANTS_PKTINFO4)) {
+        for (struct cmsghdr *c = host_cmsg_first(msg); c != NULL; c = host_cmsg_next(msg, c)) {
+#ifdef IP_PKTINFO
+            // struct in_pktinfo: the interface, a source to answer from, and
+            // the destination.
+            if ((wants & SOCK_WANTS_DST4) && c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
+                    c->cmsg_len >= CMSG_LEN(12))
+                extra_orig_dst(extra, sock, (uint8_t *) CMSG_DATA(c) + 8, false);
+#endif
+#ifdef __APPLE__
+            if ((wants & SOCK_WANTS_DST6) && c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == 46 &&
+                    c->cmsg_len >= CMSG_LEN(20))
+                extra_orig_dst(extra, sock, CMSG_DATA(c), true);
+            // An IPv4 datagram at an IPv6 socket that asked about those too.
+            if (sock->socket.domain == AF_INET6_ && c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == 46 &&
+                    c->cmsg_len >= CMSG_LEN(20) && IN6_IS_ADDR_V4MAPPED((struct in6_addr *) CMSG_DATA(c))) {
+                const uint8_t *host = CMSG_DATA(c);
+                if (wants & SOCK_WANTS_DST4)
+                    extra_orig_dst(extra, sock, host + 12, false);
+                if (wants & SOCK_WANTS_PKTINFO4) {
+                    uint8_t info[12];
+                    memcpy(info, host + 16, 4);
+                    memcpy(info + 4, host + 12, 4);
+                    memcpy(info + 8, host + 12, 4);
+                    extra_add(extra, IPPROTO_IP, IP_PKTINFO_, info, sizeof(info));
+                }
+            }
+#endif
+        }
+    }
+    if ((wants & SOCK_WANTS_INQ) && stream && !local) {
+        // What is left to be read, or 1 for the end of the stream.
+        int left = 0;
+        char byte;
+        (void) ioctl(sock->real_fd, FIONREAD, &left);
+        if (left == 0 && recv(sock->real_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0)
+            left = 1;
+        extra_add(extra, IPPROTO_TCP, TCP_INQ_, &left, sizeof(left));
+    }
+    if ((wants & SOCK_WANTS_PIDFD) && local) {
+        // Its place; the descriptor is made once there is room for it.
+        fd_t none = -1;
+        extra_add(extra, SOL_SOCKET_, SCM_PIDFD_, &none, sizeof(none));
+    }
+}
+
 // recvmsg's control data for the guest: the host's messages translated, the
 // descriptors a parcel passed installed as SCM_RIGHTS -- the stream's `scm`
 // in place of the host's sentinel, and a datagram's `dgram_scm` -- and the
@@ -1165,7 +1327,7 @@ static ssize_t recvmsg_ipv6_errqueue(struct fd *sock, struct msghdr *msg, int re
 // the datagram carried one, else the connected peer's). Written to the
 // guest's buffer and its length into `msg_fake`; MSG_CTRUNC_ instead when
 // it all does not fit in `guest_controllen_max`. 0, or ENOMEM or EFAULT.
-static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghdr *msg,
+static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghdr *msg, ssize_t got,
         struct cmsghdr *cmsg, bool have_rights, struct scm *scm, struct scm *dgram_scm,
         bool want_passcred, bool have_dgram_cred, const struct ucred_ *dgram_cred,
         uint_t guest_controllen_max, int scm_install_flags,
@@ -1173,12 +1335,17 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
     size_t guest_msg_control_len = 0;
     size_t required_msg_control = 0;
     struct ucred_ cred = {};
+    struct extra_cmsgs extra;
+    recvmsg_collect_extra(sock, abi, msg, got, &extra);
+    for (unsigned i = 0; i < extra.count; i++)
+        required_msg_control += guest_cmsg_space(abi, extra.msg[i].len);
     // Prefer the per-datagram sender cred that traveled with this exact
     // datagram (many-senders-one-receiver sockets like systemd's notify
     // socket have no meaningful connected-peer cred); fall back to the
     // connected peer's for stream/connected sockets.
     bool have_passcred = false;
-    if (want_passcred) {
+    bool want_pidfd = sock->socket.wants & SOCK_WANTS_PIDFD;
+    if (want_passcred || want_pidfd) {
         if (have_dgram_cred) {
             cred = *dgram_cred;
             have_passcred = true;
@@ -1186,6 +1353,8 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
             have_passcred = unix_socket_get_peer_cred(sock, &cred);
         }
     }
+    struct ucred_ sender = have_passcred ? cred : (struct ucred_) {0};
+    have_passcred = have_passcred && want_passcred;
 
     for (struct cmsghdr *iter = cmsg; iter != NULL; iter = host_cmsg_next(msg, iter)) {
         if (iter->cmsg_len < CMSG_LEN(0))
@@ -1197,6 +1366,8 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
                 required_msg_control += guest_cmsg_space(abi, sizeof(fd_t) * scm->num_fds);
             continue;
         }
+        if (host_cmsg_unasked(sock, iter))
+            continue;
         const void *fake_data;
         size_t fake_data_len;
         int fake_level;
@@ -1212,7 +1383,7 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
     if (dgram_scm != NULL)
         required_msg_control += guest_cmsg_space(abi, sizeof(fd_t) * dgram_scm->num_fds);
     if (have_passcred)
-        required_msg_control += guest_cmsg_space(abi, sizeof(cred));
+        required_msg_control += guest_cmsg_space(abi, UCRED_SIZE);
 
     if (required_msg_control > guest_controllen_max) {
         msg_fake->msg_flags |= MSG_CTRUNC_;
@@ -1220,6 +1391,23 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
         uint8_t *guest_msg_control = calloc(1, required_msg_control);
         if (guest_msg_control == NULL)
             return _ENOMEM;
+        // As Linux orders them: the socket's own, the IP level's, and last the
+        // sender's pidfd.
+        for (unsigned i = 0; i < extra.count; i++)
+            if (extra.msg[i].level == SOL_SOCKET_ && extra.msg[i].type != SCM_PIDFD_)
+                (void) guest_cmsg_append(abi, guest_msg_control, required_msg_control, &guest_msg_control_len,
+                        extra.msg[i].level, extra.msg[i].type, extra.msg[i].data, extra.msg[i].len);
+        if (have_passcred) {
+            // As the receiver's namespaces name the sender.
+            cred.pid = current_pid_shown_or_zero(cred.pid);
+            if (cred.uid != (uid_t_) -1)
+                cred.uid = current_uid_shown(cred.uid);
+            if (cred.gid != (uid_t_) -1)
+                cred.gid = current_gid_shown(cred.gid);
+            bool appended = guest_cmsg_append(abi, guest_msg_control, required_msg_control, &guest_msg_control_len,
+                    SOL_SOCKET_, SCM_CREDENTIALS_, &cred, UCRED_SIZE);
+            assert(appended);
+        }
         for (struct cmsghdr *iter = cmsg; iter != NULL; iter = host_cmsg_next(msg, iter)) {
             if (iter->cmsg_len < CMSG_LEN(0))
                 continue;
@@ -1239,6 +1427,8 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
                 assert(appended);
                 continue;
             }
+            if (host_cmsg_unasked(sock, iter))
+                continue;
             int fake_level = sock_cmsg_level_to_fake(iter->cmsg_level);
             const void *fake_data;
             size_t fake_data_len;
@@ -1265,16 +1455,18 @@ static int recvmsg_put_control(struct fd *sock, enum guest_abi abi, struct msghd
                     SOL_SOCKET_, SCM_RIGHTS_, fds, sizeof(fd_t) * dgram_scm->num_fds);
             assert(appended);
         }
-        if (have_passcred) {
-            // As the receiver's namespaces name the sender.
-            cred.pid = current_pid_shown_or_zero(cred.pid);
-            if (cred.uid != (uid_t_) -1)
-                cred.uid = current_uid_shown(cred.uid);
-            if (cred.gid != (uid_t_) -1)
-                cred.gid = current_gid_shown(cred.gid);
-            bool appended = guest_cmsg_append(abi, guest_msg_control, required_msg_control, &guest_msg_control_len,
-                    SOL_SOCKET_, SCM_CREDENTIALS_, &cred, sizeof(cred));
-            assert(appended);
+        for (unsigned i = 0; i < extra.count; i++) {
+            struct extra_cmsg *m = &extra.msg[i];
+            if (m->level == SOL_SOCKET_ && m->type != SCM_PIDFD_)
+                continue;
+            if (m->type == SCM_PIDFD_ && m->level == SOL_SOCKET_) {
+                // (An error is said in the descriptor's place.)
+                struct fd *pidfd = ucred_pidfd(&sender);
+                fd_t f = IS_ERR(pidfd) ? (fd_t) PTR_ERR(pidfd) : f_install(pidfd, O_CLOEXEC_);
+                memcpy(m->data, &f, sizeof(f));
+            }
+            (void) guest_cmsg_append(abi, guest_msg_control, required_msg_control, &guest_msg_control_len,
+                    m->level, m->type, m->data, m->len);
         }
         if (user_write(msg_fake->msg_control, guest_msg_control, guest_msg_control_len)) {
             free(guest_msg_control);
@@ -1461,6 +1653,9 @@ static int_t sys_recvmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
         size_t real_msg_controllen = guest_controllen_max;
         if (sock->socket.domain == AF_LOCAL_ && real_msg_controllen < sizeof(local_rights_msg_control))
             real_msg_controllen = sizeof(local_rights_msg_control);
+        // Room for what only AOK asked the host for.
+        if (sock->socket.wants & SOCK_WANTS_EXTRA)
+            real_msg_controllen += 128;
         real_msg_control = calloc(1, real_msg_controllen);
         if (real_msg_control == NULL) {
             free(msg_iov_fake);
@@ -1806,8 +2001,8 @@ out_recvmsg_done:
     }
 
     if (res >= 0 && msg_fake.msg_control != 0 &&
-            (cmsg != NULL || want_passcred || dgram_scm != NULL)) {
-        err = recvmsg_put_control(sock, abi, &msg, cmsg, have_rights, scm, dgram_scm,
+            (cmsg != NULL || want_passcred || dgram_scm != NULL || (sock->socket.wants & SOCK_WANTS_EXTRA))) {
+        err = recvmsg_put_control(sock, abi, &msg, res, cmsg, have_rights, scm, dgram_scm,
                 want_passcred, have_dgram_cred, &dgram_hdr.cred, guest_controllen_max,
                 scm_install_flags, &msg_fake);
         if (err < 0) {

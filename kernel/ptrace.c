@@ -2716,6 +2716,24 @@ dword_t sys_ptrace_guest(dword_t request, dword_t pid, guest_addr_t addr, guest_
             return res;
         }
 
+        // Where the thread's rseq area is, for a debugger or CRIU: all zeroes
+        // when it has none. As much of it as there is room for, and always
+        // the size of the whole.
+        case PTRACE_GET_RSEQ_CONFIGURATION_: {
+            STRACE("ptrace(PTRACE_GET_RSEQ_CONFIGURATION, %d, %#llx, %#llx)", pid,
+                    (unsigned long long) addr, (unsigned long long) data);
+            struct task *child = find_child(pid);
+            if (!child) return _ESRCH;
+            struct {
+                qword_t pointer;
+                dword_t size, signature, flags, pad;
+            } conf = {child->rseq_area, child->rseq_len, child->rseq_sig, 0, 0};
+            unlock(&child->ptrace.lock);
+            if (user_write(data, &conf, addr < sizeof(conf) ? (size_t) addr : sizeof(conf)))
+                return _EFAULT;
+            return sizeof(conf);
+        }
+
         // A request this kernel does not know: EIO, as Linux's ptrace_request
         // answers one -- once the target has passed ptrace_check_attach, which
         // is ESRCH for anything that is not our stopped tracee. EPERM told a

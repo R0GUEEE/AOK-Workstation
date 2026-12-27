@@ -7,6 +7,7 @@
 #endif
 #include "kernel/net_ns.h"
 #include "kernel/pid_ns.h"
+#include "kernel/time_ns.h"
 #include "kernel/user_ns.h"
 #include "emu/memory.h"
 #include "kernel/ipc_ns.h"
@@ -16,6 +17,7 @@
 #include "kernel/calls.h"
 #include "fs/proc.h"
 #include "fs/fd.h"
+#include "fs/inode.h"
 #include "fs/mmap_cache.h"
 #include "fs/tty.h"
 #include "fs/poll.h"
@@ -45,7 +47,7 @@ static char proc_task_state_char_from_snapshot(pid_t_ pid, bool zombie, bool io_
 // namespace the task has a number in, from the reader's down to its own
 // (NStgid, NSpid, NSpgid, NSsid): one number for a task in the reader's
 // namespace, "<pid> 1" for the init of one made below it.
-static void proc_status_ns_ids(struct proc_data *buf, const char *key, struct task *task, pid_t_ id) {
+void proc_show_ns_ids(struct proc_data *buf, const char *key, struct task *task, pid_t_ id) {
     struct pid_namespace *below[PID_NS_MAX_LEVEL + 1];
     unsigned depth = 0;
     struct pid_namespace *reader = current_pid_ns();
@@ -57,7 +59,7 @@ static void proc_status_ns_ids(struct proc_data *buf, const char *key, struct ta
     proc_printf(buf, "\n");
 }
 
-static struct task *proc_get_task(struct proc_entry *entry) {
+struct task *proc_get_task(struct proc_entry *entry) {
     // Zombies included. An exited-but-unreaped process still has a /proc entry
     // on Linux -- that is where ps gets the "Z" it shows and where a monitor
     // notices something died and was never reaped. AOK answered ENOENT for the
@@ -73,7 +75,7 @@ static struct task *proc_get_task(struct proc_entry *entry) {
     }
     return task;
 }
-static void proc_put_task(struct task *task) {
+void proc_put_task(struct task *task) {
     if (task != NULL)
         task_ref_cnt_mod(task, -1);
 }
@@ -381,7 +383,9 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
         env_start = mm->env_start;
         env_end = mm->env_end;
     }
-    uint64_t start_time_ticks = task->start_time_ticks;
+    // As uptime in the reader's time namespace: how long ago it started is
+    // the difference of the two.
+    uint64_t start_time_ticks = task->start_time_ticks + (uint64_t) (time_ns_uptime_offset() / 10000000);
     pid = task->pid;
     strncpy(comm, task->comm, sizeof(task->comm));
     comm[sizeof(task->comm)] = '\0';
@@ -592,6 +596,37 @@ static int proc_pid_setgroups_update(struct proc_entry *entry, struct proc_data 
     return err;
 }
 
+// /proc/<pid>/timens_offsets: the offsets of the time namespace the process
+// makes its children in (kernel/time_ns.h).
+static bool proc_pid_time_ns(struct proc_entry *entry, struct time_namespace **held) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return false;
+    bool alive = task_lock_unless_exiting(task);
+    if (alive) {
+        *held = time_ns_retain(time_ns_for_children(task));
+        unlock(&task->general_lock);
+    }
+    proc_put_task(task);
+    return alive;
+}
+static int proc_pid_timens_offsets_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct time_namespace *ns;
+    if (!proc_pid_time_ns(entry, &ns))
+        return _ESRCH;
+    time_ns_show_offsets(ns, buf);
+    time_ns_release(ns);
+    return 0;
+}
+static int proc_pid_timens_offsets_update(struct proc_entry *entry, struct proc_data *data) {
+    struct time_namespace *ns;
+    if (!proc_pid_time_ns(entry, &ns))
+        return _ESRCH;
+    int err = time_ns_write_offsets(ns, data->data, data->size, data->fd);
+    time_ns_release(ns);
+    return err;
+}
+
 static int proc_pid_oom_score_adj_update(struct proc_entry *entry, struct proc_data *data) {
     size_t start = 0;
     size_t end = data->size;
@@ -787,6 +822,67 @@ static int proc_pid_comm_show(struct proc_entry *entry, struct proc_data *buf) {
     return 0;
 }
 
+// Linux's comm_write: any thread of the process names any other, by its first 15
+// bytes and as they are, a newline included; another process's is EINVAL, whoever
+// asks. (Opening it for writing is the owner's; proc_permits_own.)
+static int proc_pid_comm_update(struct proc_entry *entry, struct proc_data *data) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    int err = _EINVAL;
+    if (task->group == current->group) {
+        char name[sizeof(task->comm)] = {0};
+        size_t len = data->size < sizeof(name) - 1 ? data->size : sizeof(name) - 1;
+        memcpy(name, data->data, len);
+        err = _ESRCH;
+        if (task_lock_unless_exiting(task)) {
+            strncpy(task->comm, name, sizeof(task->comm));
+            unlock(&task->general_lock);
+            err = 0;
+        }
+    }
+    proc_put_task(task);
+    return err;
+}
+
+// Which mappings a core dump would hold, a bit for each kind. Kept and handed
+// down as Linux does; a program that sets it (systemd's CoredumpFilter=) looks
+// for the file first.
+#define COREDUMP_FILTER_DEFAULT 0x33
+static int proc_pid_coredump_filter_show(struct proc_entry *entry, struct proc_data *buf) {
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    // (Nothing in it once the memory is gone.)
+    if (!task->exiting && !task->zombie)
+        proc_printf(buf, "%08x\n", atomic_load(&task->group->coredump_filter_diff) ^ COREDUMP_FILTER_DEFAULT);
+    proc_put_task(task);
+    return 0;
+}
+static int proc_pid_coredump_filter_update(struct proc_entry *entry, struct proc_data *data) {
+    char text[32], *end;
+    if (data->size >= sizeof(text))
+        return _EINVAL;
+    memcpy(text, data->data, data->size);
+    text[data->size] = '\0';
+    if (data->size > 0 && text[data->size - 1] == '\n')
+        text[data->size - 1] = '\0';
+    if (text[0] < '0' || text[0] > '9')
+        return _EINVAL;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 0);
+    if (*end != '\0')
+        return _EINVAL;
+    if (errno != 0 || value > UINT32_MAX)
+        return _ERANGE;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return _ESRCH;
+    atomic_store(&task->group->coredump_filter_diff, ((unsigned) value & 0x1ff) ^ COREDUMP_FILTER_DEFAULT);
+    proc_put_task(task);
+    return 0;
+}
+
 static int proc_pid_environ_show(struct proc_entry *entry, struct proc_data *buf) {
     // A kernel thread, and (below) a task past exit_mm, have no environment to
     // show: Linux opens the file and reads nothing. Only a reader the file's
@@ -916,10 +1012,10 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     for (unsigned i = 0; i < task->ngroups; i++)
         proc_printf(buf, "%s%u", i == 0 ? "" : " ", current_gid_shown(task->groups[i]));
     proc_printf(buf, "\n");
-    proc_status_ns_ids(buf, "NStgid", task, task->tgid);
-    proc_status_ns_ids(buf, "NSpid", task, task->pid);
-    proc_status_ns_ids(buf, "NSpgid", task, task->group->pgid);
-    proc_status_ns_ids(buf, "NSsid", task, task->group->sid);
+    proc_show_ns_ids(buf, "NStgid", task, task->tgid);
+    proc_show_ns_ids(buf, "NSpid", task, task->pid);
+    proc_show_ns_ids(buf, "NSpgid", task, task->group->pgid);
+    proc_show_ns_ids(buf, "NSsid", task, task->group->sid);
     proc_printf(buf, "VmPeak:\t%lu kB\n", (unsigned long) usage.vm_peak * page_kb);
     proc_printf(buf, "VmSize:\t%lu kB\n", (unsigned long) usage.vm * page_kb);
     proc_printf(buf, "VmLck:\t%lu kB\n", (unsigned long) usage.locked * page_kb);
@@ -1895,7 +1991,6 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
     }
     fd = fd_retain(fd);
     unlock(&files->lock);
-    fdtable_release(files);
     proc_printf(buf, "pos:\t%lu\n", fd->offset);
     proc_printf(buf, "flags:\t0%o\n", fd_getflags(fd));
     // The mount the file is on, by the same ID mountinfo and statx give it.
@@ -1906,15 +2001,14 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
     // origin the bind aliases, not the mount it was opened on.
     proc_printf(buf, "mnt_id:\t%d\n", fd->mnt_id != 0 ? fd->mnt_id
                                    : fd->mount != NULL ? mount_id(fd->mount) : MOUNT_ID_HIDDEN);
-    // Real Linux appends a "Pid:" line for pidfds (fs/proc/fd.c's
-    // pidfd_show_fdinfo); glibc's pidfd_get_pid() reads exactly this as its
-    // fallback when the PIDFD_GET_INFO ioctl isn't supported, and treats a
-    // missing line as "not a pidfd" (-ENOTTY). See fd_pidfd_pid's comment.
-    pid_t_ pidfd_pid = fd_pidfd_pid(fd);
-    if (pidfd_pid != -1)
-        proc_printf(buf, "Pid:\t%d\n", current_pid_shown(pidfd_pid));
-    if (fanotify_fd_is(fd))
-        fanotify_show_fdinfo(fd, buf);
+    uint64_t ino;
+    dev_t_ dev;
+    fd_identity(fd, &ino, &dev);
+    proc_printf(buf, "ino:\t%llu\n", (unsigned long long) ino);
+    fd_show_locks(fd, files, buf);
+    if (fd->ops->show_fdinfo != NULL)
+        fd->ops->show_fdinfo(fd, buf);
+    fdtable_release(files);
     fd_close(fd);
     proc_put_task(task);
     return 0;
@@ -2002,17 +2096,10 @@ static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index
     return true;
 }
 
-// iSH implements no Linux namespaces at all: clone()/unshare() reject every
-// CLONE_NEW* flag outright (kernel/fork.c), so every task lives in exactly one
-// global namespace of each kind. Real Linux reports that same situation (no
-// namespaces in use) with symlinks to the initial namespaces' well-known inode
-// numbers, so we can report the identical values for every task rather than
-// inventing per-task ones.
-// The CLONE_NEW* flag each kind corresponds to, which is what NS_GET_NSTYPE
-// reports. Defined here rather than shared with kernel/fork.c's copies
-// because that file's are its own argument-validation constants; these are
-// wire values handed to the guest. CLONE_NEWTIME has no entry there at all,
-// since unshare rejects it along with the rest.
+// The CLONE_NEW* flag each kind of namespace corresponds to, which is what
+// NS_GET_NSTYPE reports. Defined here rather than shared with kernel/fork.c's
+// copies because that file's are its own argument-validation constants; these
+// are wire values handed to the guest.
 #define CLONE_NEWTIME_ 0x00000080
 #define CLONE_NEWNS_ 0x00020000
 #define CLONE_NEWCGROUP_ 0x02000000
@@ -2024,7 +2111,7 @@ static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index
 
 struct proc_ns_type {
     const char *name;
-    unsigned long inode;
+    unsigned long inode;            // the initial one's, Linux's fixed number
     unsigned nstype;
 };
 
@@ -2035,19 +2122,20 @@ struct proc_ns_type {
 // shadow and coredump all failed at step NETWORK. The two change together;
 // tests/manual/namespace_errno.c holds them to it.
 //
-// The same goes for every other kind: what is listed here can be made. So
-// there is no "cgroup" and no "time" (nor "time_for_children") -- AOK has
-// neither kind, and a kernel built without them has no file for them. While
-// they were listed, bubblewrap's --unshare-cgroup-try (and so --unshare-all)
-// read ns/cgroup as "supported", asked for CLONE_NEWCGROUP and stopped at
-// "Creating new namespace failed"; systemd's ProtectControlGroups=private
-// reads it the same way.
+// The same goes for every other kind: what is listed here can be made. While
+// "cgroup" was listed and could not be, bubblewrap's --unshare-cgroup-try (and
+// so --unshare-all) read it as "supported", asked for CLONE_NEWCGROUP and
+// stopped at "Creating new namespace failed"; systemd's
+// ProtectControlGroups=private reads it the same way.
 static const struct proc_ns_type proc_ns_types[] = {
+    {"cgroup", 4026531835, CLONE_NEWCGROUP_},
     {"ipc", 4026531839, CLONE_NEWIPC_},
     {"mnt", 4026531840, CLONE_NEWNS_},
     {"net", 4026531992, CLONE_NEWNET_},
     {"pid", 4026531836, CLONE_NEWPID_},
     {"pid_for_children", 4026531836, CLONE_NEWPID_},
+    {"time", 4026531834, CLONE_NEWTIME_},
+    {"time_for_children", 4026531834, CLONE_NEWTIME_},
     {"user", 4026531837, CLONE_NEWUSER_},
     {"uts", 4026531838, CLONE_NEWUTS_},
 };
@@ -2073,20 +2161,16 @@ static void proc_pid_ns_getname(struct proc_entry *entry, char *buf) {
     snprintf(buf, 256, "%s", proc_ns_types[entry->fd].name);
 }
 
-// The inode number of `task`'s namespace of the kind at `index`. UTS and IPC
-// namespaces are real, and each has its own; for every other kind there is
-// only the initial one, and Linux's number for it. 0 when the task is in
-// do_exit's teardown, which is releasing its namespaces. With `ns_out`, a
-// real namespace is also retained and returned through it (NULL for the
-// other kinds), taken under the same lock as its number so the two agree.
+// The inode number of `task`'s namespace of the kind at `index`. 0 when the
+// task is in do_exit's teardown, which is releasing its namespaces. With
+// `ns_out`, the namespace is also retained and returned through it (NULL for
+// the initial one, but for UTS and IPC), taken under the same lock as its
+// number so the two agree.
 static unsigned long proc_ns_inode_retain(struct task *task, unsigned index, void **ns_out) {
     unsigned long inode = proc_ns_types[index].inode;
     unsigned nstype = proc_ns_types[index].nstype;
     if (ns_out != NULL)
         *ns_out = NULL;
-    if (nstype != CLONE_NEWUTS_ && nstype != CLONE_NEWIPC_ && nstype != CLONE_NEWNS_ &&
-            nstype != CLONE_NEWUSER_ && nstype != CLONE_NEWPID_ && nstype != CLONE_NEWNET_)
-        return inode;
     // Not a plain lock: see task_lock_unless_exiting.
     if (!task_lock_unless_exiting(task))
         return 0;
@@ -2117,6 +2201,25 @@ static unsigned long proc_ns_inode_retain(struct task *task, unsigned index, voi
             inode = task->net_ns->inode;
         if (ns_out != NULL)
             *ns_out = net_ns_retain(task->net_ns);
+        unlock(&task->general_lock);
+        return inode;
+    }
+    if (nstype == CLONE_NEWCGROUP_) {
+        if (task->cgroup_ns != NULL)
+            inode = task->cgroup_ns->inode;
+        if (ns_out != NULL)
+            *ns_out = cgroup_ns_retain(task->cgroup_ns);
+        unlock(&task->general_lock);
+        return inode;
+    }
+    if (nstype == CLONE_NEWTIME_) {
+        // As for the pid kind: the one it is in, or its next child's.
+        struct time_namespace *time_ns = strcmp(proc_ns_types[index].name, "time_for_children") == 0 ?
+            time_ns_for_children(task) : task->time_ns;
+        if (time_ns != NULL)
+            inode = time_ns->inode;
+        if (ns_out != NULL)
+            *ns_out = time_ns_retain(time_ns);
         unlock(&task->general_lock);
         return inode;
     }
@@ -2163,6 +2266,20 @@ static void proc_ns_release(unsigned index, void *ns) {
         pid_ns_release(ns);
     else if (proc_ns_types[index].nstype == CLONE_NEWNET_)
         net_ns_release(ns);
+    else if (proc_ns_types[index].nstype == CLONE_NEWCGROUP_)
+        cgroup_ns_release(ns);
+    else if (proc_ns_types[index].nstype == CLONE_NEWTIME_)
+        time_ns_release(ns);
+}
+
+// What a link to one says before its number: the KIND, so that
+// pid_for_children reads "pid:[...]", as on Linux. The first entry of each kind
+// in the table carries its plain name.
+static const char *proc_ns_kind_name(unsigned index) {
+    unsigned i = 0;
+    while (proc_ns_types[i].nstype != proc_ns_types[index].nstype)
+        i++;
+    return proc_ns_types[i].name;
 }
 
 static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
@@ -2175,7 +2292,7 @@ static int proc_pid_ns_readlink(struct proc_entry *entry, char *buf) {
     proc_put_task(task);
     if (inode == 0)
         return _ESRCH;
-    snprintf(buf, MAX_PATH, "%s:[%lu]", proc_ns_types[entry->fd].name, inode);
+    snprintf(buf, MAX_PATH, "%s:[%lu]", proc_ns_kind_name((unsigned) entry->fd), inode);
     return 0;
 }
 
@@ -2321,6 +2438,10 @@ static int proc_ns_ioctl(struct fd *fd, int cmd, void *arg) {
                     owner = ((struct pid_namespace *) ns)->user_ns;
                 else if (nstype == CLONE_NEWNET_)
                     owner = ((struct net_namespace *) ns)->user_ns;
+                else if (nstype == CLONE_NEWCGROUP_)
+                    owner = ((struct cgroup_namespace *) ns)->user_ns;
+                else if (nstype == CLONE_NEWTIME_)
+                    owner = ((struct time_namespace *) ns)->user_ns;
             }
             if (!user_ns_in(owner, current_user_ns()))
                 return _EPERM;
@@ -2368,6 +2489,7 @@ static struct fd *proc_ns_fd_for_index(unsigned index, unsigned long inode, void
         return ERR_PTR(_ENOMEM);
     }
     fd->stat.mode = S_IFREG | 0444;
+    fd->flags = O_RDONLY_ | (task_is_64bit(current) ? O_LARGEFILE_ : 0);
     fd->stat.inode = inode;
     fd->nsfs.type_index = index;
     fd->nsfs.ns = ns;
@@ -2377,17 +2499,7 @@ static struct fd *proc_ns_fd_for_index(unsigned index, unsigned long inode, void
 bool proc_ns_fd_link(struct fd *fd, char *buf, size_t size) {
     if (fd->ops != &proc_ns_fdops || fd->nsfs.type_index >= PROC_NS_TYPES_LEN)
         return false;
-    // Named by the KIND, so pid_for_children's fd reads "pid:", as on Linux:
-    // the first entry of each kind in the table carries its plain name.
-    unsigned nstype = proc_ns_types[fd->nsfs.type_index].nstype;
-    const char *name = proc_ns_types[fd->nsfs.type_index].name;
-    for (unsigned i = 0; i < PROC_NS_TYPES_LEN; i++) {
-        if (proc_ns_types[i].nstype == nstype) {
-            name = proc_ns_types[i].name;
-            break;
-        }
-    }
-    snprintf(buf, size, "%s:[%lu]", name, (unsigned long) fd->stat.inode);
+    snprintf(buf, size, "%s:[%lu]", proc_ns_kind_name(fd->nsfs.type_index), (unsigned long) fd->stat.inode);
     return true;
 }
 
@@ -2402,7 +2514,8 @@ bool proc_ns_fd_is_initial(struct fd *fd) {
         return ns == NULL || ns == &init_ipc_ns;
     if (nstype == CLONE_NEWNS_)
         return ns == NULL || ns == &init_mnt_ns;
-    if (nstype == CLONE_NEWUSER_ || nstype == CLONE_NEWPID_ || nstype == CLONE_NEWNET_)
+    if (nstype == CLONE_NEWUSER_ || nstype == CLONE_NEWPID_ || nstype == CLONE_NEWNET_ ||
+            nstype == CLONE_NEWCGROUP_ || nstype == CLONE_NEWTIME_)
         return ns == NULL;
     return true;
 }
@@ -2520,7 +2633,9 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"auxv", S_IFREG | 0400, .show = proc_pid_auxv_show, .ptrace_read = true},
     {"cgroup", .show = proc_pid_cgroup_show},
     {"cmdline", .show = proc_pid_cmdline_show},
-    {"comm", .show = proc_pid_comm_show},
+    {"comm", S_IFREG | 0644, .show = proc_pid_comm_show, .update = proc_pid_comm_update},
+    {"coredump_filter", S_IFREG | 0644, .show = proc_pid_coredump_filter_show,
+        .update = proc_pid_coredump_filter_update},
     {"cwd", S_IFLNK, .readlink = proc_pid_cwd_readlink, .ptrace_read = true},
     // 0400 like Linux, not the 0444 default.
     {"environ", S_IFREG | 0400, .show = proc_pid_environ_show, .ptrace_read = true},
@@ -2538,6 +2653,7 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
         .ptrace_read = true},
     {"mountinfo", .show = proc_show_mountinfo},
     {"mounts", .show = proc_show_mounts},
+    {"net", S_IFDIR, .children = &proc_net_children, .readdir = proc_net_readdir},
     // 0511 like Linux: anyone may pass through, only the owner may list.
     {"ns", S_IFDIR | 0511, .readdir = proc_pid_ns_readdir},
     // 0644, as Linux has it: writing is how a process lowers its own OOM
@@ -2554,13 +2670,38 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"statm", .show = proc_pid_statm_show},
     {"status", .show = proc_pid_status_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir},
+    {"timens_offsets", S_IFREG | 0644, .show = proc_pid_timens_offsets_show, .update = proc_pid_timens_offsets_update},
     {"uid_map", S_IFREG | 0644, .show = proc_pid_uid_map_show, .update = proc_pid_uid_map_update},
 });
 
 struct proc_dir_entry proc_pid = {NULL, S_IFDIR,
     .children = &proc_pid_children, .getname = proc_pid_getname};
 
-static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK,
+// Linux's tid_fd_update_inode: the link's bits say what the descriptor was
+// opened for, and are none for one opened with O_PATH.
+static mode_t_ proc_pid_fd_getmode(struct proc_entry *entry) {
+    mode_t_ mode = 0700;
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return mode;
+    struct fdtable *files = proc_task_files_retain(task);
+    if (files != NULL) {
+        // No reference to the file is taken: the caller can hold inodes_lock,
+        // under which the last one must not be given back.
+        lock(&files->lock, 0);
+        struct fd *fd = fdtable_get(files, entry->fd);
+        int flags = fd != NULL ? fd_getflags(fd) : O_RDWR_;
+        unlock(&files->lock);
+        fdtable_release(files);
+        if (flags >= 0)
+            mode = flags & O_PATH_ ? 0 : (flags & O_ACCMODE_) == O_RDONLY_ ? 0500 :
+                (flags & O_ACCMODE_) == O_WRONLY_ ? 0300 : 0700;
+    }
+    proc_put_task(task);
+    return mode;
+}
+
+static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK, .getmode = proc_pid_fd_getmode,
     .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink};
 
 static struct proc_dir_entry proc_pid_fdinfo_entry = {NULL, S_IFREG,
@@ -2571,6 +2712,10 @@ static struct proc_dir_entry proc_pid_ns_entry = {NULL, S_IFLNK,
 
 static struct proc_dir_entry proc_pid_task = {NULL, S_IFDIR,
     .readdir = proc_pid_task_dir_readdir, .getname = proc_pid_task_getname};
+
+bool proc_pid_permits_own(const struct proc_dir_entry *meta, const struct proc_dir_entry *parent) {
+    return meta == proc_pid_fd.parent || (parent == &proc_pid_task && meta->update == proc_pid_comm_update);
+}
 
 void proc_pid_init(void) {
     struct proc_dir_entry *fd_dir;
@@ -2591,6 +2736,8 @@ void proc_pid_init(void) {
     task_dir = proc_children_find(&proc_pid_children, "task");
     if (task_dir != NULL)
         proc_pid_task.parent = task_dir;
+
+    proc_net_init(proc_children_find(&proc_pid_children, "net"));
 
     ns_dir = proc_children_find(&proc_pid_children, "ns");
     if (ns_dir != NULL)

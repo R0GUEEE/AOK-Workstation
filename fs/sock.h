@@ -40,6 +40,10 @@ struct sock_snapshot {
     unsigned cap;
 };
 int sock_snapshot_collect(struct sock_snapshot *snapshot, int domain, int type);
+// The same for the sockets of `ns` instead of the caller's own; here a domain of
+// -1 takes every domain.
+struct net_namespace;
+int sock_snapshot_collect_in(struct sock_snapshot *snapshot, struct net_namespace *ns, int domain, int type);
 void sock_snapshot_release(struct sock_snapshot *snapshot);
 
 // A socket's inode number -- fstat's st_ino, and the N in /proc/<pid>/fd's
@@ -50,6 +54,12 @@ uid_t_ sock_uid(const struct fd *sock);
 // 10), and the bytes waiting to be read on a socket.
 int sock_tcp_state(struct fd *sock);
 int sock_recv_queue(struct fd *sock);
+// An IP socket's two ends as its owner knows them (getsockname, getpeername), in
+// host layout, whatever the host's own socket underneath is: one of a private
+// network namespace is a unix socket there. `has_peer` says whether there is
+// a peer. False for one that has no address to give.
+struct sockaddr_storage;
+bool sock_inet_names(struct fd *sock, struct sockaddr_storage *local, struct sockaddr_storage *peer, bool *has_peer);
 // Whether Linux would list an IP socket, in that state and with that (host)
 // local address, in /proc/net and sock_diag at all.
 bool sock_inet_is_listed(int type, int state, const struct sockaddr *local);
@@ -210,6 +220,9 @@ struct amd64_mmsghdr_ {
 static_assert(sizeof(struct amd64_mmsghdr_) == 64, "amd64_mmsghdr size");
 #define SCM_RIGHTS_ 1
 #define SCM_CREDENTIALS_ 2
+#define SCM_PIDFD_ 4
+// The part of a struct ucred_ (fs/fd.h) that is Linux's struct ucred.
+#define UCRED_SIZE 12
 // copied and ported from musl
 #define CMSG_LEN_(cmsg) (((cmsg)->len + sizeof(dword_t) - 1) & ~(dword_t)(sizeof(dword_t) - 1))
 #define CMSG_NEXT_(cmsg) ((uint8_t *)(cmsg) + CMSG_LEN_(cmsg))
@@ -337,14 +350,13 @@ static inline int sock_flags_to_real(int fake) {
     return real;
 }
 static inline int sock_flags_from_real(int real) {
+    // What came with the message. The host hands back what the call asked for
+    // as well (MSG_PEEK, MSG_DONTWAIT, MSG_WAITALL); Linux does not.
     int fake = 0;
     if (real & MSG_OOB) fake |= MSG_OOB_;
-    if (real & MSG_PEEK) fake |= MSG_PEEK_;
     if (real & MSG_CTRUNC) fake |= MSG_CTRUNC_;
     if (real & MSG_TRUNC) fake |= MSG_TRUNC_;
-    if (real & MSG_DONTWAIT) fake |= MSG_DONTWAIT_;
     if (real & MSG_EOR) fake |= MSG_EOR_;
-    if (real & MSG_WAITALL) fake |= MSG_WAITALL_;
     if (real & ~(MSG_OOB|MSG_PEEK|MSG_CTRUNC|MSG_TRUNC|MSG_DONTWAIT|MSG_EOR|MSG_WAITALL))
         TRACE("unimplemented socket flags %d\n", real);
     return fake;
@@ -390,6 +402,7 @@ static inline int sock_flags_from_real(int real) {
 #define SO_INCOMING_CPU_ 49
 #define SO_ZEROCOPY_ 60
 #define SO_TIMESTAMPING_ 37
+#define SO_TIMESTAMPING_NEW_ 65
 #define SO_BINDTOIFINDEX_ 62
 #define SO_ATTACH_FILTER_ 26
 #define SO_DETACH_FILTER_ 27
@@ -404,6 +417,9 @@ static inline int sock_flags_from_real(int real) {
 #define SO_TIMESTAMPNS_ 35
 #define SO_MARK_ 36
 #define SO_BUSY_POLL_ 46
+#define SO_PREFER_BUSY_POLL_ 69
+#define SO_BUSY_POLL_BUDGET_ 70
+#define SO_NETNS_COOKIE_ 71
 
 #define SO_PEERSEC_ 31
 #define SO_SNDBUFFORCE_ 32
@@ -412,6 +428,18 @@ static inline int sock_flags_from_real(int real) {
 #define SO_PROTOCOL_ 38
 #define SO_DOMAIN_ 39
 #define SO_PEERGROUPS_ 59
+#define SO_PEERNAME_ 28
+#define SO_LOCK_FILTER_ 44
+#define SO_MAX_PACING_RATE_ 47
+#define SO_MEMINFO_ 55
+#define SO_COOKIE_ 57
+#define SO_TXTIME_ 61
+#define SO_TIMESTAMP_NEW_ 63
+#define SO_TIMESTAMPNS_NEW_ 64
+#define SO_TXREHASH_ 74
+#define SO_RCVMARK_ 75
+#define SO_PASSPIDFD_ 76
+#define SO_PEERPIDFD_ 77
 #define SO_RCVTIMEO_ 66
 #define SO_SNDTIMEO_ 67
 #define IP_TOS_ 1
@@ -427,6 +455,10 @@ static inline int sock_flags_from_real(int real) {
 #define IP_RECVERR_ 11
 #define IP_RECVTTL_ 12
 #define IP_MTU_ 14
+#define IP_FREEBIND_ 15
+#define IP_TRANSPARENT_ 19
+#define IP_RECVORIGDSTADDR_ 20
+#define IP_UNICAST_IF_ 50
 #define IP_RECVTOS_ 13
 #define TCP_NODELAY_ 1
 #define TCP_MAXSEG_ 2
@@ -443,6 +475,9 @@ static inline int sock_flags_from_real(int real) {
 #define TCP_INFO_ 11
 #define TCP_CONGESTION_ 13
 #define TCP_FASTOPEN_ 23
+#define TCP_TIMESTAMP_ 24
+#define TCP_NOTSENT_LOWAT_ 25
+#define TCP_INQ_ 36
 #define IPV6_MTU_DISCOVER_ 23
 #define IPV6_MTU_ 24
 #define IPV6_UNICAST_HOPS_ 16
@@ -452,6 +487,11 @@ static inline int sock_flags_from_real(int real) {
 #define IPV6_V6ONLY_ 26
 #define IPV6_RECVPKTINFO_ 49
 #define IPV6_TCLASS_ 67
+#define IPV6_DONTFRAG_ 62
+#define IPV6_RECVTCLASS_ 66
+#define IPV6_ADDR_PREFERENCES_ 72
+#define IPV6_RECVORIGDSTADDR_ 74
+#define IPV6_UNICAST_IF_ 76
 #define ICMP6_FILTER_ 1
 
 // Options whose value Linux always reports as exactly 0 or 1. BSD returns the
@@ -488,6 +528,7 @@ static inline bool sock_opt_is_boolean(int fake, int level) {
         } break;
         case IPPROTO_IPV6: switch (fake) {
             case IPV6_V6ONLY_:
+            case IPV6_RECVTCLASS_:
                 return true;
         } break;
     }
@@ -570,6 +611,13 @@ static inline int sock_opt_to_real(int fake, int level) {
             case IPV6_UNICAST_HOPS_: return IPV6_UNICAST_HOPS;
             case IPV6_RECVHOPLIMIT_: return IPV6_RECVHOPLIMIT;
             case IPV6_TCLASS_: return IPV6_TCLASS;
+            // (By value on Darwin, as IPV6_RECVPKTINFO below.) How a QUIC
+            // library reads the congestion marks.
+#ifdef IPV6_RECVTCLASS
+            case IPV6_RECVTCLASS_: return IPV6_RECVTCLASS;
+#elif defined(__APPLE__)
+            case IPV6_RECVTCLASS_: return 35;
+#endif
             case IPV6_V6ONLY_: return IPV6_V6ONLY;
             // The IPv6 twin of IP_PKTINFO. systemd-resolved's LLMNR/mDNS and
             // DNS-stub IPv6 UDP sockets set this via systemd's socket_set_recvpktinfo()

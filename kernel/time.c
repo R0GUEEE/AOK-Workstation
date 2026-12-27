@@ -16,6 +16,7 @@
 #include "kernel/resource.h"
 #include "kernel/time.h"
 #include "fs/poll.h"
+#include "fs/proc.h"
 #include "util/timer.h"
 #include <limits.h>
 #include <sys/poll.h>
@@ -2426,6 +2427,7 @@ static int_t sys_timerfd_settime_common(fd_t f, int_t flags, guest_addr_t new_va
 
     lock(&fd->lock, 0);
     fd->timerfd.abstime = (flags & TIMER_ABSTIME_) != 0;
+    fd->timerfd.settime_flags = (uint_t) flags;
     err = timer_set(fd->timerfd.timer, spec, &old_spec);
     // Linux timerfd_settime resets the expiration counter on EVERY call,
     // armed or disarmed -- so a disarm (it_value = 0) also clears readiness.
@@ -2542,12 +2544,26 @@ static int timerfd_close(struct fd *fd) {
     return 0;
 }
 
+static void timerfd_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    struct timer_spec spec = timerfd_current_spec(fd);
+    lock(&fd->lock, 0);
+    uint64_t ticks = fd->timerfd.expirations;
+    unsigned flags = fd->timerfd.settime_flags;
+    unlock(&fd->lock);
+    proc_printf(buf, "clockid: %d\nticks: %llu\nsettime flags: 0%o\n"
+                "it_value: (%llu, %llu)\nit_interval: (%llu, %llu)\n",
+                (int) fd->timerfd.clock, (unsigned long long) ticks, flags,
+                (unsigned long long) spec.value.tv_sec, (unsigned long long) spec.value.tv_nsec,
+                (unsigned long long) spec.interval.tv_sec, (unsigned long long) spec.interval.tv_nsec);
+}
+
 static struct fd_ops timerfd_ops = {
     .name = "timerfd",
     .anon_inode_class = "[timerfd]",
     .read = timerfd_read,
     .poll = timerfd_poll,
     .close = timerfd_close,
+    .show_fdinfo = timerfd_show_fdinfo,
 };
 
 // ---- checkpoint (kernel/timer_ckpt.h, kernel/anonfd_ckpt.h) ---------------
@@ -2616,15 +2632,14 @@ enum timer_ckpt_clock timer_ckpt_clock_for(uint_t clock, bool abstime) {
     }
 }
 
-// Now, on the clock a carried value is measured on.
+// Now, on the clock a carried value is measured on: the machine's, whatever
+// time namespace the task that asked for the save is in.
 static int64_t timer_ckpt_now_ns(enum timer_ckpt_clock kind) {
-    clockid_t host = CLOCK_MONOTONIC;
     switch (kind) {
         case TIMER_CKPT_MONOTONIC:
-            return timespec_ns(guest_clock_now(CLOCK_MONOTONIC_, CLOCK_MONOTONIC));
+            return timespec_ns(guest_clock_machine_now(CLOCK_MONOTONIC_));
         case TIMER_CKPT_BOOTTIME:
-            clockid_to_real(CLOCK_BOOTTIME_, &host);
-            return timespec_ns(guest_clock_now(CLOCK_BOOTTIME_, host));
+            return timespec_ns(guest_clock_machine_now(CLOCK_BOOTTIME_));
         case TIMER_CKPT_REALTIME:
             return timespec_ns(timespec_now(CLOCK_REALTIME));
         case TIMER_CKPT_CPU:
@@ -2923,6 +2938,7 @@ struct fd *timerfd_ckpt_new(const struct timerfd_ckpt *d) {
     fd->timerfd.expirations = d->expirations;
     fd->timerfd.clock = d->clock;
     fd->timerfd.abstime = d->abstime != 0;
+    fd->timerfd.settime_flags = d->abstime != 0 ? TIMER_ABSTIME_ : 0;
     // Armed now, while its process is still being rebuilt: expiring counts on
     // the descriptor and signals nobody.
     if (d->t.armed)

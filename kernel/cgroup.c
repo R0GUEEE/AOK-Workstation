@@ -14,11 +14,13 @@
 #include "kernel/cgroup.h"
 #include "kernel/checkpoint.h"
 #include "kernel/errno.h"
+#include "kernel/ipc_ns.h" // ns_alloc_inum
 #include "kernel/mm.h"
 #include "kernel/pid_ns.h"
 #include "kernel/signal.h"
 #include "kernel/swap.h"
 #include "kernel/task.h"
+#include "kernel/user_ns.h"
 #include "util/list.h"
 
 enum { CTL_CPU = 1, CTL_IO = 2, CTL_MEMORY = 4, CTL_PIDS = 8 };
@@ -40,6 +42,7 @@ struct cgroup {
     atomic_uint refs;
     struct cgroup *parent;              // a reference
     struct list children, siblings;     // no references: gone from here at rmdir
+    unsigned joining;                   // children on their way in (cgroup_fork_begin)
     char *path;
     bool dead;
     bool freeze;                        // cgroup.freeze, this cgroup's own
@@ -104,7 +107,7 @@ struct cgroup *cgroup_parent(const struct cgroup *cg) {
     return cg->parent;
 }
 
-static bool cgroup_within(const struct cgroup *cg, const struct cgroup *top) {
+bool cgroup_within(const struct cgroup *cg, const struct cgroup *top) {
     while (cg != NULL && cg != top)
         cg = cg->parent;
     return cg == top;
@@ -114,6 +117,71 @@ struct cgroup *cgroup_common_ancestor(struct cgroup *a, struct cgroup *b) {
     while (!cgroup_within(b, a))
         a = a->parent;
     return a;
+}
+
+bool cgroup_is_dead(struct cgroup *cg) {
+    complex_lockt(&pids_lock, 0);
+    bool dead = cg->dead;
+    unlock(&pids_lock);
+    return dead;
+}
+
+// ---------------------------------------------------------------- namespaces
+
+_Atomic unsigned cgroup_options;
+
+struct cgroup_namespace *cgroup_ns_retain(struct cgroup_namespace *ns) {
+    if (ns != NULL)
+        atomic_fetch_add(&ns->refcount, 1);
+    return ns;
+}
+
+void cgroup_ns_release(struct cgroup_namespace *ns) {
+    if (ns != NULL && atomic_fetch_sub(&ns->refcount, 1) == 1) {
+        user_ns_release(ns->user_ns);
+        cgroup_release(ns->root);
+        free(ns);
+    }
+}
+
+struct cgroup_namespace *cgroup_ns_new(struct user_namespace *owner, struct cgroup *root) {
+    struct cgroup_namespace *ns = malloc(sizeof(*ns));
+    if (ns == NULL)
+        return NULL;
+    if (root != NULL) {
+        cgroup_retain(root);
+    } else {
+        complex_lockt(&pids_lock, 0);
+        root = cgroup_of_group(current->group);
+        unlock(&pids_lock);
+    }
+    *ns = (struct cgroup_namespace) {
+        .inode = ns_alloc_inum(), .user_ns = user_ns_retain(owner), .root = root,
+    };
+    atomic_init(&ns->refcount, 1);
+    return ns;
+}
+
+struct cgroup *cgroup_ns_root(const struct cgroup_namespace *ns) {
+    return ns != NULL ? ns->root : cgroup_root;
+}
+
+struct cgroup_namespace *current_cgroup_ns(void) {
+    return current != NULL ? current->cgroup_ns : NULL;
+}
+
+void cgroup_path_from(struct cgroup *cg, struct cgroup *top, char *buf, size_t size) {
+    struct cgroup *common = cgroup_common_ancestor(top, cg);
+    size_t len = 0;
+    if (size != 0)
+        buf[0] = '\0';
+    for (struct cgroup *up = top; up != common && len < size; up = up->parent)
+        len += (size_t) snprintf(buf + len, size - len, "/..");
+    if (cg != common && len < size)
+        len += (size_t) snprintf(buf + len, size - len, "%s",
+                cg->path + (common->parent != NULL ? strlen(common->path) : 0));
+    if (len == 0)
+        snprintf(buf, size, "/");
 }
 
 // A process with no cgroup of its own recorded is in the root.
@@ -128,7 +196,10 @@ struct cgroup *cgroup_of_group(struct tgroup *group) {
 void cgroup_path_of_task(struct task *task, char *buf, size_t size) {
     complex_lockt(&pids_lock, 0);
     struct cgroup *cg = task->group != NULL ? group_cgroup(task->group) : cgroup_root;
-    snprintf(buf, size, "%s%s", cg->path, cg->dead ? " (deleted)" : "");
+    cgroup_path_from(cg, cgroup_ns_root(current_cgroup_ns()), buf, size);
+    size_t len = strlen(buf);
+    if (cg->dead)
+        snprintf(buf + len, size - len, " (deleted)");
     unlock(&pids_lock);
 }
 
@@ -281,6 +352,7 @@ void cgroup_task_born(struct task *task) {
     atomic_store_explicit(&task->cgroup_parked, false, memory_order_relaxed);
     task->cgroup_mem_look = false;
     task->cgroup_pids = NULL;
+    task->cgroup_into = NULL;
     task_follow_cgroup_locked(task, task->group != NULL ? group_cgroup(task->group) : cgroup_root);
 }
 
@@ -322,7 +394,17 @@ static void pids_count_in_locked(struct task *task, struct cgroup *home) {
     }
 }
 
+// It is in, or never will be.
+static void joined_locked(struct task *task) {
+    if (task->cgroup_into == NULL)
+        return;
+    task->cgroup_into->joining--;
+    cgroup_release(task->cgroup_into);
+    task->cgroup_into = NULL;
+}
+
 void cgroup_task_gone_locked(struct task *task) {
+    joined_locked(task);
     pids_count_in_locked(task, NULL);
 }
 
@@ -345,12 +427,21 @@ static void pids_reset_locked(struct cgroup *cg) {
     cg->pids_refused = false;
 }
 
-int cgroup_fork_begin(struct task *task, uint64_t *kills) {
+int cgroup_fork_begin(struct task *task, struct cgroup *into, uint64_t *kills) {
     struct cgroup *home, *full = NULL;
     bool first = false;
     complex_lockt(&pids_lock, 0);
     *kills = kill_seq;
-    home = pids_home(group_cgroup(current->group));
+    if (into != NULL) {
+        int err = cgroup_takes_processes_locked(into);
+        if (err < 0) {
+            unlock(&pids_lock);
+            return err;
+        }
+        task->cgroup_into = cgroup_retain(into);
+        into->joining++;
+    }
+    home = pids_home(into != NULL ? into : group_cgroup(current->group));
     if (home == NULL || home == task->cgroup_pids) {
         unlock(&pids_lock);
         return 0;
@@ -390,15 +481,20 @@ int cgroup_fork_begin(struct task *task, uint64_t *kills) {
 }
 
 bool cgroup_fork_locked(struct tgroup *parent, struct tgroup *child, struct task *task, uint64_t began) {
-    struct cgroup *cg = group_cgroup(parent);
+    struct cgroup *cg = task->cgroup_into != NULL ? task->cgroup_into : group_cgroup(parent);
     if (child != NULL)
         child->cgroup = cgroup_retain(cg);
+    joined_locked(task); // (the child has it now, or the parent has)
     task_follow_cgroup_locked(task, cg);
     pids_count_in_locked(task, pids_home(cg));  // moved since it was counted
     for (; cg != NULL; cg = cg->parent)
         if (cg->kill_gen > began)
             return true;
     return false;
+}
+
+void cgroup_note_joined(struct cgroup *cg) {
+    events_update(cg, false);
 }
 
 // The tree's threads, or its processes' leaders, each with a reference.
@@ -468,7 +564,7 @@ struct cgroup *cgroup_create(struct cgroup *parent, const char *name) {
     unlock(&pids_lock);
     if (dead) {
         cgroup_release(cg);
-        return ERR_PTR(_ENODEV);
+        return ERR_PTR(_ENOENT);
     }
     return cg;
 }
@@ -492,7 +588,7 @@ int cgroup_remove(struct cgroup *cg) {
     complex_lockt(&pids_lock, 0);
     bool populated, frozen;
     cgroup_state_locked(cg, &populated, &frozen);
-    if (cg->parent == NULL || populated || !list_empty(&cg->children)) {
+    if (cg->parent == NULL || populated || cg->joining != 0 || !list_empty(&cg->children)) {
         err = _EBUSY;
     } else if (!cg->dead) {
         cg->dead = true;
@@ -564,6 +660,15 @@ static bool has_populated_child(struct cgroup *cg) {
     return false;
 }
 
+int cgroup_takes_processes_locked(struct cgroup *to) {
+    if (to->dead)
+        return _ENODEV;
+    if (to->parent != NULL && ((to->subtree_control & CTL_DOMAIN) ||
+                (to->subtree_control != 0 && has_populated_child(to))))
+        return _EBUSY;
+    return 0;
+}
+
 int cgroup_move(pid_t_ pid, struct cgroup *to) {
     int err = 0;
     struct cgroup *from = NULL;
@@ -577,10 +682,7 @@ int cgroup_move(pid_t_ pid, struct cgroup *to) {
         err = _ENODEV;
     else if (group_cgroup(group) == to || list_empty(&group->threads))
         ;   // there already, or a zombie, which is nowhere
-    else if (to->parent != NULL && ((to->subtree_control & CTL_DOMAIN) ||
-                (to->subtree_control != 0 && has_populated_child(to))))
-        err = _EBUSY;
-    else {
+    else if ((err = cgroup_takes_processes_locked(to)) == 0) {
         from = cgroup_of_group(group);
         cgroup_release(group->cgroup);
         group->cgroup = cgroup_retain(to);
@@ -1576,6 +1678,26 @@ int cgroup_file_write(const struct cgroup_file *file, struct cgroup *cg, char *t
     if (!cgroup_file_present(file, cg))
         return _ENODEV;
     return file->write != NULL ? file->write(cg, text) : _EINVAL;
+}
+
+// The files that are a namespace's own to use at its top.
+static bool file_delegated(const struct cgroup_file *file) {
+    return file->show == show_procs || file->show == show_threads || file->show == show_subtree_control ||
+        file->show == show_oom_group;
+}
+
+int cgroup_file_ns_check(const struct cgroup_file *file, struct cgroup *cg, const struct cgroup_namespace *ns) {
+    if (ns == NULL || ns->root != cg || !(atomic_load(&cgroup_options) & CGROUP_NSDELEGATE))
+        return 0;
+    return file_delegated(file) ? 0 : _EPERM;
+}
+
+int cgroup_show_delegate(char *buf, size_t size) {
+    size_t len = 0;
+    for (unsigned i = 0; i < array_size(files); i++)
+        if (file_delegated(&files[i]) && len < size)
+            len += (size_t) snprintf(buf + len, size - len, "%s\n", files[i].name);
+    return (int) len;
 }
 
 bool cgroup_file_is_procs(const struct cgroup_file *file) {

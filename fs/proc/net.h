@@ -25,13 +25,30 @@ struct net_iface_stats {
 // be NULL to count only) and returns the total number of interfaces, which can
 // exceed `max` -- though never 64, the most a host's list is kept to.
 int net_iface_snapshot(struct net_iface_stats *out, int max);
+// The same for the interfaces of `ns` instead of the caller's network.
+struct net_namespace;
+int net_iface_snapshot_in(struct net_namespace *ns, struct net_iface_stats *out, int max);
 // The same, but it may be the last snapshot taken if that is a few milliseconds
 // old: for which interfaces exist and in what order, never for their counters.
 // See NET_IFACE_RECENT_NS in fs/proc/net.c.
 int net_iface_snapshot_recent(struct net_iface_stats *out, int max);
-#include <stddef.h>
-#include <stdbool.h>
 
-//extern static ssize_t proc_show_dev(struct proc_entry * UNUSED(entry), char *buf);
-extern bool proc_net_readdir(struct proc_entry * UNUSED(entry), unsigned long *index, struct proc_entry *next_entry);
-//extern bool (*remove_user_default)(const char *name);
+// The tables of fs/proc/net_tables.c, each about the network `ns`.
+struct proc_data;
+int net_show_arp(struct net_namespace *ns, struct proc_data *buf);
+int net_show_dev_mcast(struct net_namespace *ns, struct proc_data *buf);
+int net_show_fib_trie(struct net_namespace *ns, struct proc_data *buf);
+int net_show_flowlabel(struct net_namespace *ns, struct proc_data *buf);
+int net_show_igmp(struct net_namespace *ns, struct proc_data *buf);
+int net_show_igmp6(struct net_namespace *ns, struct proc_data *buf);
+int net_show_ipv6_route(struct net_namespace *ns, struct proc_data *buf);
+int net_show_netlink(struct net_namespace *ns, struct proc_data *buf);
+int net_show_netstat(struct net_namespace *ns, struct proc_data *buf);
+int net_show_nothing(struct net_namespace *ns, struct proc_data *buf);
+int net_show_psched(struct net_namespace *ns, struct proc_data *buf);
+int net_show_snmp(struct net_namespace *ns, struct proc_data *buf);
+int net_show_snmp6(struct net_namespace *ns, struct proc_data *buf);
+int net_show_sockstat(struct net_namespace *ns, struct proc_data *buf);
+int net_show_sockstat6(struct net_namespace *ns, struct proc_data *buf);
+int net_show_softnet_stat(struct net_namespace *ns, struct proc_data *buf);
+void net_show_dev_snmp6(int ifindex, struct proc_data *buf);

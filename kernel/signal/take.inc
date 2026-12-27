@@ -582,12 +582,18 @@ static int signalfd_close(struct fd *fd) {
     return 0;
 }
 
+static void signalfd_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    struct signalfd_state *state = fd->data;
+    proc_printf(buf, "sigmask:\t%016llx\n", (unsigned long long) (state != NULL ? state->mask : 0));
+}
+
 static struct fd_ops signalfd_ops = {
     .name = "signalfd",
     .anon_inode_class = "[signalfd]",
     .read = signalfd_read,
     .poll = signalfd_poll,
     .close = signalfd_close,
+    .show_fdinfo = signalfd_show_fdinfo,
 };
 
 int_t sys_signalfd4(int_t fd_no, addr_t mask_addr, dword_t sigsetsize, int_t flags) {

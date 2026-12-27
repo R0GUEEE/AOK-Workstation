@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include "fs/poll.h"
+#include "fs/proc.h"
 #include "kernel/pid_ns.h"
 #include "kernel/user_ns.h"
 #include "kernel/rseq.h"

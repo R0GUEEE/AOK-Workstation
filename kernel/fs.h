@@ -146,6 +146,9 @@ int generic_statat_ext(struct fd *at, const char *path, struct statbuf *stat, in
 int generic_statat_full(struct fd *at, const char *path, struct statbuf *stat, int flags, bool *is_mount_root, int *mnt_id);
 // fstat with the mount's anonymous st_dev stamped when the fs leaves dev 0
 int generic_fstat(struct fd *fd, struct statbuf *stat);
+// Which file a descriptor is, as stat would name it, without asking a FUSE
+// daemon. Zeros where it cannot be told.
+void fd_identity(struct fd *fd, uint64_t *ino, dev_t_ *dev);
 // stat(2)/lstat(2)-following a /proc/PID/fd/N magic symlink: reports the
 // pointee's real attributes via generic_fstat rather than chasing its
 // descriptive (non-path) readlink target. False if path isn't such an
@@ -431,6 +434,13 @@ int mount_id(struct mount *mount);
 // name; and what it is mounted on, for which the caller holds mounts_lock.
 bool proc_mount_point_in_root(const char *point, const char *root, char *out);
 const char *mount_fs_name(const struct mount *mount);
+// Its options as they are listed, "" for none. A cgroup2 mount's are the
+// hierarchy's, the same for every mount of it: they are written to buf.
+#define MOUNT_INFO_SHOWN_MAX 128
+const char *mount_info_shown(struct mount *mount, char *buf, size_t size);
+// Which cgroup a cgroup2 mount, or a bind of one, shows as its root, seen from the
+// reader's cgroup namespace. False for any other filesystem.
+bool mount_cgroup_root_shown(struct mount *mount, char *buf, size_t size);
 int proc_mountinfo_parent_id(struct mount *target);
 // Rewrite an origin-relative path to its full path through `bind`, a bind
 // mount of `origin` the caller holds a reference on. A lazily unmounted bind
@@ -784,6 +794,8 @@ extern const struct fs_ops cgroupfs;
 extern const struct fs_ops cgroup2fs;
 extern const struct fs_ops fusefs;
 extern const struct fs_ops mqueuefs;
+// Whether `fd` is a message queue that still has its name.
+bool mqueue_fd_linked(struct fd *fd);
 extern const struct fs_ops overlayfs;
 void fs_register(const struct fs_ops *fs);
 const struct fs_ops *fs_lookup(const char *name); // by registered name, NULL if unknown

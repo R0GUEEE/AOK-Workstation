@@ -358,6 +358,7 @@ int unix_send_unconnected_err(struct fd *sock, int err) {
         return err;
     if (sock->socket.type == SOCK_DGRAM_ && sock->socket.dgram_peer_set) {
         sock->socket.dgram_peer_set = false;
+        sock->socket.unix_peer_known = false;
         return _ECONNREFUSED;
     }
     return _ENOTCONN;
@@ -1067,6 +1068,19 @@ static ssize_t sock_ioctl_size(int cmd) {
     }
 }
 
+// Linux says how many descriptors wait to be received on a Unix socket.
+static void sock_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    if (fd->socket.domain != AF_LOCAL_)
+        return;
+    unsigned fds = 0;
+    struct scm *scm;
+    lock(&fd->lock, 0);
+    list_for_each_entry(&fd->socket.unix_scm, scm, queue)
+        fds += scm->num_fds;
+    unlock(&fd->lock);
+    proc_printf(buf, "scm_fds: %u\n", fds);
+}
+
 static int sock_getflags(struct fd *fd) {
     if (fd->real_fd < 0)
         return fd->flags;
@@ -1098,7 +1112,7 @@ static int sock_setflags(struct fd *fd, dword_t flags) {
 
 static int sock_close(struct fd *fd) {
     sockrestart_end_listen(fd);
-    if (fd->socket.domain == AF_LOCAL_ && fd->socket.listening)
+    if (fd->socket.domain == AF_LOCAL_ && (fd->socket.listening || fd->socket.type == SOCK_DGRAM_))
         unix_listener_unregister(fd);
     if (fd->socket.domain == AF_NETLINK_) {
         netlink_notify_unregister(fd);
@@ -1115,8 +1129,12 @@ static int sock_close(struct fd *fd) {
         unix_token_unregister_sender(fd);
     lock(&peer_lock, 0);
     struct fd *peer = fd->socket.unix_peer;
-    if (peer != NULL)
+    if (peer != NULL) {
         peer->socket.unix_peer = NULL;
+        peer->socket.unix_peer_known = true;
+        peer->socket.unix_peer_name_len = fd->socket.unix_name_len;
+        memcpy(peer->socket.unix_peer_name, fd->socket.unix_name, fd->socket.unix_name_len);
+    }
     unlock(&peer_lock);
     if (fd->socket.domain == AF_LOCAL_) {
         lock(&fd->lock, 0);
@@ -1141,6 +1159,7 @@ static int sock_close(struct fd *fd) {
     }
     net_ns_release(fd->socket.net_ns);
     fd->socket.net_ns = NULL;
+    sockopt_kept_free(fd);
     landlock_release(fd->socket.landlock);
     fd->socket.landlock = NULL;
     if (fd->real_fd < 0)
@@ -1160,6 +1179,7 @@ const struct fd_ops socket_fdops = {
     .decides_restart = true,
     .close = sock_close,
     .poll = sock_poll,
+    .show_fdinfo = sock_show_fdinfo,
     .getflags = sock_getflags,
     .setflags = sock_setflags,
     .ioctl_size = sock_ioctl_size,

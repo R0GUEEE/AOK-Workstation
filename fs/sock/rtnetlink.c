@@ -897,9 +897,56 @@ static int netlink_append_route_route(struct fd *sock, const struct nlmsghdr_ *r
             req_hdr->nlmsg_seq, payload, payload_len);
 }
 
+// An IPv6 one, as rt6_fill_node puts it: the metrics are Linux's for a route an
+// address makes, a router's advertisement makes, and one to the host itself.
+static int netlink_append_route6_route(struct fd *sock, const struct nlmsghdr_ *req_hdr,
+        const struct host_route6 *route) {
+    char payload[256] = {};
+    size_t payload_len = sizeof(struct rtmsg_);
+    struct rtmsg_ *msg = (struct rtmsg_ *) payload;
+    uint32_t table = route->local ? RT_TABLE_LOCAL_ : RT_TABLE_MAIN_;
+    uint32_t metric = route->local ? 0 : route->has_gateway ? 1024 : 256;
+    msg->rtm_family = AF_INET6_;
+    msg->rtm_dst_len = route->prefix_len;
+    msg->rtm_table = (uint8_t) table;
+    msg->rtm_protocol = route->has_gateway ? RTPROT_RA_ : RTPROT_KERNEL_;
+    msg->rtm_scope = RT_SCOPE_UNIVERSE_;
+    msg->rtm_type = route->local ? RTN_LOCAL_ : RTN_UNICAST_;
+    int err = netlink_append_attr_raw(payload, sizeof(payload), &payload_len, RTA_TABLE_, &table, sizeof(table));
+    if (err >= 0 && route->prefix_len != 0)
+        err = netlink_append_attr_raw(payload, sizeof(payload), &payload_len, RTA_DST_, route->destination, 16);
+    if (err >= 0)
+        err = netlink_append_attr_raw(payload, sizeof(payload), &payload_len, RTA_PRIORITY_, &metric, sizeof(metric));
+    if (err >= 0 && route->has_gateway)
+        err = netlink_append_attr_raw(payload, sizeof(payload), &payload_len, RTA_GATEWAY_, route->gateway, 16);
+    if (err >= 0)
+        err = netlink_append_attr_raw(payload, sizeof(payload), &payload_len, RTA_OIF_, &route->ifindex, sizeof(route->ifindex));
+    if (err < 0)
+        return err;
+    return netlink_append_nlmsg(sock, RTM_NEWROUTE_, NLM_F_MULTI_, req_hdr->nlmsg_seq, payload, payload_len);
+}
+
+static int netlink_append_route6_routes(struct fd *sock, const struct nlmsghdr_ *req_hdr) {
+    struct host_route6 *routes = NULL;
+    size_t count = 0;
+    if (host_route6_collect(&routes, &count) != 0)
+        return _EIO;
+    int err = 0;
+    for (size_t i = 0; err >= 0 && i < count; i++)
+        err = netlink_append_route6_route(sock, req_hdr, &routes[i]);
+    free(routes);
+    return err;
+}
+
 static int netlink_append_route_routes(struct fd *sock, const struct nlmsghdr_ *req_hdr,
         const void *payload, size_t payload_len) {
     uint8_t family = netlink_route_request_family(payload, payload_len);
+    // (The IPv6 routes go with a dump alone: a get of one is answered from the
+    // IPv4 table or not at all.)
+    if (family == AF_INET6_ && (req_hdr->nlmsg_flags & NLM_F_DUMP_)) {
+        int err = netlink_append_route6_routes(sock, req_hdr);
+        return err < 0 ? err : netlink_append_done(sock, req_hdr->nlmsg_seq);
+    }
     if (family != AF_UNSPEC && family != 0 && family != AF_INET_)
         return netlink_append_done(sock, req_hdr->nlmsg_seq);
 
@@ -914,6 +961,8 @@ static int netlink_append_route_routes(struct fd *sock, const struct nlmsghdr_ *
             break;
     }
     host_route_table_free(&routes);
+    if (err >= 0 && family == AF_UNSPEC && (req_hdr->nlmsg_flags & NLM_F_DUMP_))
+        err = netlink_append_route6_routes(sock, req_hdr);
     if (err >= 0)
         err = netlink_append_done(sock, req_hdr->nlmsg_seq);
     return err;

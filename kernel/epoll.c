@@ -1,6 +1,8 @@
 #include "kernel/calls.h"
 #include "kernel/checkpoint.h"
 #include "fs/poll.h"
+#include "fs/dev.h"
+#include "fs/proc.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -515,11 +517,51 @@ static int epoll_poll(struct fd *fd) {
     return res;
 }
 
+// A line for each file watched: the descriptor it was added by, what is asked
+// (an error and a hangup always are) and what comes back with it, and which
+// file that is. The files are asked about once the poll's lock is given up.
+static void epoll_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    struct poll *poll = fd->epollfd.poll;
+    struct member { struct fd *fd; fd_t f; int types; uint64_t data; } *members = NULL;
+    size_t n = 0, room = 0;
+    lock(&poll->lock, 0);
+    struct poll_fd *pf;
+    list_for_each_entry(&poll->poll_fds, pf, fds)
+        if (pf->fd != NULL)
+            room++;
+    if (room > 0)
+        members = calloc(room, sizeof(*members));
+    if (members != NULL) {
+        list_for_each_entry(&poll->poll_fds, pf, fds) {
+            if (pf->fd == NULL)
+                continue;
+            // The registration goes when its file's last descriptor does, so a
+            // file here may be on its way out: not one to take a reference to.
+            struct fd *held = fd_retain_if_live(pf->fd);
+            if (held != NULL)
+                members[n++] = (struct member) {held, pf->guest_fd, pf->types, pf->info.num};
+        }
+    }
+    unlock(&poll->lock);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t ino;
+        dev_t_ dev;
+        fd_identity(members[i].fd, &ino, &dev);
+        proc_printf(buf, "tfd: %8d events: %8x data: %16llx  pos:%lld ino:%llx sdev:%x\n",
+                    members[i].f, (unsigned) members[i].types | POLL_ERR | POLL_HUP,
+                    (unsigned long long) members[i].data, (long long) members[i].fd->offset,
+                    (unsigned long long) ino, dev_kernel(dev));
+        fd_close(members[i].fd);
+    }
+    free(members);
+}
+
 static struct fd_ops epoll_ops = {
     .name = "epoll",
     .anon_inode_class = "[eventpoll]",
     .poll = epoll_poll,
     .close = epoll_close,
+    .show_fdinfo = epoll_show_fdinfo,
 };
 
 // ---- checkpoint (kernel/anonfd_ckpt.h) ------------------------------------

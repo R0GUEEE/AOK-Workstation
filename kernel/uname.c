@@ -2,6 +2,7 @@
 #include <string.h>
 #include "kernel/user_ns.h"
 #include "kernel/ipc_ns.h"
+#include "kernel/time_ns.h"
 #include "kernel/calls.h"
 #include "kernel/uts.h"
 #include "kernel/hostinfo.h"
@@ -372,7 +373,7 @@ dword_t sys_sysinfo_guest(guest_addr_t info_addr) {
     // /proc/uptime. Measured on Linux 6.12: boottime 1647044.474,
     // sysinfo.uptime 1647045. From the nanosecond clock rather than
     // uptime_ticks, because rounding up needs the fraction the ticks drop.
-    uint64_t uptime_s = (guest_uptime_ns() + 999999999ull) / 1000000000ull;
+    uint64_t uptime_s = (guest_uptime_ns() + (uint64_t) time_ns_uptime_offset() + 999999999ull) / 1000000000ull;
     uint64_t loads[3];
     get_guest_loadavg(loads);
 

@@ -9,8 +9,10 @@
 #include "kernel/personality.h"
 #include "fs/fd.h"
 #include "emu/memory.h"
+#include "emu/host_fault.h"
 #include "platform/platform.h"
 #include "kernel/mm.h"
+#include "kernel/memfd_secret.h"
 #include "jit/jit.h"
 #include "kernel/resource.h"
 #include "kernel/swap.h"
@@ -1721,6 +1723,8 @@ dword_t sys_mseal(addr_t addr, dword_t len, dword_t flags) {
 #define MADV_KEEPONFORK_ 19
 #define MADV_COLD_ 20
 #define MADV_PAGEOUT_ 21
+#define MADV_POPULATE_READ_ 22
+#define MADV_POPULATE_WRITE_ 23
 
 // The advices Linux refuses on a locked mapping, with EINVAL: the ones that
 // would drop its pages or send them toward swap, which is what the lock rules
@@ -1765,11 +1769,56 @@ static bool madvise_advice_valid(dword_t advice) {
         case 19:  // MADV_KEEPONFORK
         case 20:  // MADV_COLD
         case 21:  // MADV_PAGEOUT
+        case 22:  // MADV_POPULATE_READ
+        case 23:  // MADV_POPULATE_WRITE
         case 25:  // MADV_COLLAPSE
             return true;
         default:
             return false;
     }
+}
+
+// A page is there when the host's is. The write is one no other thread's can be
+// lost to.
+static void populate_touch_read(void *byte) {
+    (void) *(volatile char *) byte;
+}
+static void populate_touch_write(void *byte) {
+    __atomic_fetch_add((char *) byte, 0, __ATOMIC_RELAXED);
+}
+
+// MADV_POPULATE_READ and _WRITE (5.14): have every page there now, as if it had
+// been read or written, with nothing in it changed. It ends at the first page
+// that could not be: ENOMEM for one not mapped, EINVAL for one that may not be
+// read or written, EFAULT for one past the end of its file (which a program
+// would meet as SIGBUS).
+static int madvise_populate(struct mem *mem, page_t start, page_t end, bool write) {
+    // A few at a time, since whoever changes the address space waits for this.
+    for (page_t page = start; page < end; ) {
+        page_t stop = end - page > 64 ? page + 64 : end;
+        int err = 0;
+        mem_read_lock_quiesce_aware(mem);
+        for (; page < stop && err == 0; page++) {
+            unsigned flags;
+            bool may_fault;
+            void *host;
+            void (*touch)(void *) = write ? populate_touch_write : populate_touch_read;
+            if (page >= mem->page_limit || !mprotect_page_flags(mem, page, &flags))
+                err = _ENOMEM;
+            else if (!(flags & (write ? P_WRITE : P_READ)) || mem_entry_is_secret(mem_pt(mem, page)))
+                err = _EINVAL;
+            else if ((host = mem_ptr_may_fault(mem, (guest_addr_t) page << PAGE_BITS,
+                            write ? MEM_WRITE : MEM_READ, &may_fault)) == NULL ||
+                    (may_fault && !host_call_guarded(touch, host, host, 1, NULL, 0, NULL, 0)))
+                err = _EFAULT;
+            else if (!may_fault)
+                touch(host);
+        }
+        mem_read_unlock_quiesce_aware(mem);
+        if (err < 0)
+            return err;
+    }
+    return 0;
 }
 
 dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
@@ -1781,8 +1830,13 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
     if (PGOFFSET(addr) != 0)
         return _EINVAL;
     pages_t pages = PAGE_ROUND_UP(len);
+    // A length that rounds to nothing, or goes round the end of memory.
+    if ((pages == 0 && len != 0) || addr + (pages << PAGE_BITS) < addr)
+        return _EINVAL;
     if (pages == 0)
         return 0;
+    if (advice == MADV_POPULATE_READ_ || advice == MADV_POPULATE_WRITE_)
+        return madvise_populate(current->mem, PAGE(addr), PAGE(addr) + pages, advice == MADV_POPULATE_WRITE_);
 
     // MADV_DONTNEED and MADV_FREE are the two advices with destructive
     // semantics that software actually depends on -- notably jemalloc, which

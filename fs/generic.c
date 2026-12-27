@@ -1372,6 +1372,9 @@ void generic_mark_deleted(struct fd *fd, char *path, size_t size) {
         return;
     if (len >= slen && strcmp(path + len - slen, suffix) == 0)
         return;
+    // A message queue's name is in no directory a path walk reaches.
+    if (mqueue_fd_linked(fd))
+        return;
     if (!generic_path_names_fd(path, fd))
         memcpy(path + len, suffix, slen + 1);
 }

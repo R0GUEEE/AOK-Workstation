@@ -4,6 +4,7 @@
 #include "fs/stat.h"
 #include "fs/proc.h"
 #include "kernel/task.h"
+#include "kernel/user_ns.h"
 
 mode_t_ proc_entry_mode(struct proc_entry *entry) {
     mode_t_ mode = entry->meta->mode;
@@ -23,6 +24,8 @@ mode_t_ proc_entry_mode(struct proc_entry *entry) {
 int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
     memset(stat, 0, sizeof(*stat));
     stat->mode = proc_entry_mode(entry);
+    if (entry->meta != NULL && entry->meta->getmode != NULL)
+        stat->mode = (stat->mode & S_IFMT) | entry->meta->getmode(entry);
     // Every procfs inode reported nlink 0, which is what a DELETED inode looks
     // like: `find` and `du` read it, and tools checking "is this still there"
     // read it. A file or symlink has one link; a directory has at least two
@@ -41,7 +44,7 @@ int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
                     stat->nlink++;
     }
 
-    struct task *task = pid_get_task_global_ref(entry->pid);
+    struct task *task = entry->meta->of_root ? NULL : pid_get_task_global_ref(entry->pid);
     if (task != NULL) {
         // generic_openat() holds inodes_lock across stat/open/fstat. Never
         // block procfs stat on a task lock while that global lock is held, or
@@ -53,13 +56,27 @@ int proc_entry_stat(struct proc_entry *entry, struct statbuf *stat) {
         // user was refused its own /proc/self/environ, and a setuid program's
         // entries belonged to the user who ran it rather than to the
         // identity it runs as -- which is also what ps reports as its owner.
-        if (trylock(&task->general_lock) == 0) {
-            stat->uid = task->euid;
-            stat->gid = task->egid;
-            unlock(&task->general_lock);
-        } else {
-            stat->uid = task->euid;
-            stat->gid = task->egid;
+        stat->uid = task->euid;
+        stat->gid = task->egid;
+        // But root's when the process is not to be inspected (undumpable), or
+        // is a zombie: the root of the user namespace its program was started
+        // in. All but the directories anybody may list, /proc/<pid> itself and
+        // task, which say whose process it is (task_dump_owner again).
+        if ((stat->mode & (S_IFMT | 0777)) != (S_IFDIR | 0555)) {
+            bool undumpable = task->group != NULL && atomic_load(&task->group->undumpable);
+            if (undumpable || task->zombie) {
+                stat->uid = stat->gid = 0;
+                if (undumpable && atomic_load(&task->group->exec_in_user_ns) &&
+                        trylock(&task->general_lock) == 0) {
+                    uid_t_ uid = user_ns_make_kuid(task->user_ns, 0);
+                    uid_t_ gid = user_ns_make_kgid(task->user_ns, 0);
+                    unlock(&task->general_lock);
+                    if (uid != USER_NS_INVALID_ID)
+                        stat->uid = uid;
+                    if (gid != USER_NS_INVALID_ID)
+                        stat->gid = gid;
+                }
+            }
         }
         task_ref_cnt_mod(task, -1);
     } // else the memset above will have initialized memory to zero, which is the root uid/gid

@@ -21,6 +21,13 @@ static int_t io_restart_or_eintr(int_t res, bool fd_decides_restart) {
     return fd_decides_restart ? res : signal_restart_or_eintr(res);
 }
 
+// The answer for a file with no read or no write: EBADF for a descriptor not
+// opened for it (`other` is the mode that is only for the other one), EINVAL
+// for one that was, an epoll or a pidfd.
+static int fd_cannot(struct fd *fd, int other) {
+    return (fd_getflags(fd) & O_ACCMODE_) == other ? _EBADF : _EINVAL;
+}
+
 // *decides_restart reports the fd's fd_ops.decides_restart, for the dispatcher,
 // which never sees the struct fd.
 static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size, bool *decides_restart) {
@@ -43,7 +50,7 @@ static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size, bool *decides_re
             fd->ops->lseek(fd, res, LSEEK_CUR);
         }
     } else {
-        return _EBADF;
+        return fd_cannot(fd, O_WRONLY_);
     }
     io_delay_end(delay_start);
 
@@ -256,7 +263,7 @@ static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size, bool *decides_r
             fd->ops->lseek(fd, res, LSEEK_CUR);
         }
     } else {
-        return _EBADF;
+        return fd_cannot(fd, O_RDONLY_);
     }
     io_delay_end(delay_start);
     io_account_write(fd, res);

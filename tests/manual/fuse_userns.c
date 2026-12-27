@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <dirent.h>
@@ -189,6 +190,9 @@ int main(void) {
         printf(NAME ": FAIL setup: cannot become uid 1000: %s\n", strerror(errno));
         return 1;
     }
+    // Changing user leaves /proc/self root's, and with it the maps, until
+    // this or an execve.
+    prctl(PR_SET_DUMPABLE, 1);
     uid_t uid = geteuid();
     gid_t gid = getegid();
     char dir[] = "/tmp/fuse_userns.XXXXXX";

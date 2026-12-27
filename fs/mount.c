@@ -1,6 +1,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "kernel/calls.h"
+#include "kernel/cgroup.h"
 #include "kernel/fs.h"
 #include "fs/overlay.h"
 #include "fs/path.h"

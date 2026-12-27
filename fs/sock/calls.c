@@ -1,4 +1,6 @@
 #include "fs/sock/sock_internal.h"
+#include "kernel/anonfd_ckpt.h"
+#include "platform/platform.h"
 
 // Consumes SOCK_FD, the host socket, whatever happens: on success it belongs
 // to the new descriptor, and on failure it is closed here. A failed f_install
@@ -90,7 +92,7 @@ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
         struct fd *fd = adhoc_fd_create(&socket_fdops);
         if (fd == NULL)
             return _ENOMEM;
-        fd->stat.mode = S_IFSOCK | 0666;
+        fd->stat.mode = S_IFSOCK | 0777;
         // Same ownership as the socket() path above: the creator's, not root's.
         fd->stat.uid = current->fsuid;
         fd->stat.gid = current->fsgid;
@@ -407,6 +409,8 @@ static int sock_landlock_tcp(struct fd *sock, bool is_bind, guest_addr_t addr, u
     return landlock_check_tcp(sock->socket.domain, is_bind, raw, len);
 }
 
+static void unix_listener_register(struct fd *sock);
+
 static int_t sys_bind_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t sockaddr_len) {
     STRACE("bind(%d, 0x%llx, %d)", sock_fd, (unsigned long long) sockaddr_addr, sockaddr_len);
     int_t sock_err;
@@ -515,6 +519,8 @@ static int_t sys_bind_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t so
     }
     if (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_)
         sock->socket.inet_bound = true;
+    if (sock->socket.type == SOCK_DGRAM_)
+        unix_listener_register(sock);
     sockrestart_note_bound(sock);
     return 0;
 }
@@ -527,12 +533,38 @@ int_t sys_bind_guest(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t sockaddr_l
     return sys_bind_common(sock_fd, sockaddr_addr, sockaddr_len);
 }
 
+static uint32_t ucred_now(void) {
+    uint32_t now = (uint32_t) get_uptime().uptime_ticks;
+    return now != 0 ? now : 1;
+}
+
+struct task *ucred_process(const struct ucred_ *cred) {
+    if (cred->pid <= 0)
+        return NULL;
+    struct task *task = pid_get_task_zombie_global_ref(cred->pid);
+    if (task != NULL && cred->seen != 0 && task->start_time_ticks > cred->seen) {
+        task_ref_cnt_mod(task, -1);
+        task = NULL;
+    }
+    return task;
+}
+
+struct fd *ucred_pidfd(const struct ucred_ *cred) {
+    struct task *task = ucred_process(cred);
+    if (task == NULL)
+        return pidfd_ckpt_new_unbound();
+    struct fd *fd = pidfd_create(task);
+    task_ref_cnt_mod(task, -1);
+    return fd;
+}
+
 static void fill_cred(struct ucred_ *cred) {
     // The process id, as Linux reports it, not the id of whichever thread is
     // sending or connecting.
     cred->pid = current->tgid;
     cred->uid = current->euid;
     cred->gid = current->egid;
+    cred->seen = ucred_now();
 }
 
 // The credentials that go with a MESSAGE whose sender named none: its real
@@ -544,6 +576,7 @@ static void fill_msg_cred(struct ucred_ *cred) {
     cred->pid = current->tgid;
     cred->uid = current->uid;
     cred->gid = current->gid;
+    cred->seen = ucred_now();
 }
 
 // AF_UNIX stream/seqpacket listeners by host address, with the credentials of
@@ -561,6 +594,10 @@ struct unix_listener_cred {
     struct fd *sock;
     char path[sizeof(((struct sockaddr_un *) 0)->sun_path)];
     struct ucred_ cred;
+    // The guest's name for it, for getpeername. (Bound datagram sockets are
+    // here for that alone.)
+    uint8_t name_len;
+    char name[108];
 };
 static lock_t unix_listener_lock = LOCK_INITIALIZER;
 static struct list unix_listeners = LIST_INITIALIZER(unix_listeners);
@@ -578,7 +615,7 @@ void unix_listener_unregister(struct fd *sock) {
 }
 
 static void unix_listener_register(struct fd *sock) {
-    if (sock->socket.domain != AF_LOCAL_ || sock->socket.type == SOCK_DGRAM_)
+    if (sock->socket.domain != AF_LOCAL_)
         return;
     struct sockaddr_un addr = {};
     socklen_t len = sizeof(addr);
@@ -592,25 +629,38 @@ static void unix_listener_register(struct fd *sock) {
     entry->sock = sock;
     memcpy(entry->path, addr.sun_path, sizeof(entry->path) - 1);
     fill_cred(&entry->cred);
+    entry->name_len = sock->socket.unix_name_len;
+    memcpy(entry->name, sock->socket.unix_name, entry->name_len);
     lock(&unix_listener_lock, 0);
     list_add(&unix_listeners, &entry->link);
     unlock(&unix_listener_lock);
 }
 
-// The listener's credentials for a client that just connected to host path
-// `path`, if a guest listener is registered there.
-static bool unix_listener_cred_for(const char *path, struct ucred_ *cred) {
+// The listener's credentials for a client, `sock`, that just connected to host
+// path `path`, if a guest listener is registered there; and its name, kept.
+static bool unix_listener_cred_for(struct fd *sock, const char *path, struct ucred_ *cred) {
     bool found = false;
+    char name[108];
+    uint8_t name_len = 0;
     lock(&unix_listener_lock, 0);
     struct unix_listener_cred *entry;
     list_for_each_entry(&unix_listeners, entry, link) {
         if (strcmp(entry->path, path) == 0) {
             *cred = entry->cred;
+            name_len = entry->name_len;
+            memcpy(name, entry->name, name_len);
             found = true;
             break;
         }
     }
     unlock(&unix_listener_lock);
+    if (found) {
+        lock(&peer_lock, 0);
+        sock->socket.unix_peer_known = true;
+        sock->socket.unix_peer_name_len = name_len;
+        memcpy(sock->socket.unix_peer_name, name, name_len);
+        unlock(&peer_lock);
+    }
     return found;
 }
 
@@ -656,6 +706,7 @@ int scm_check_creds(const struct ucred_ *cred, struct ucred_ *sent) {
     sent->pid = pid;
     sent->uid = uid;
     sent->gid = gid;
+    sent->seen = ucred_now();
     return 0;
 }
 
@@ -1075,6 +1126,7 @@ static int sock_disconnect(struct fd *sock) {
         sock->socket.unix_peer = NULL;
         unlock(&peer_lock);
     }
+    sock->socket.unix_peer_known = false;
     return 0;
 }
 
@@ -1356,10 +1408,10 @@ static int_t sys_connect_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t
         // The listener's credentials are the client's SO_PEERCRED from now
         // on, accepted or not (see unix_listener_register).
         // `sockaddr` is the HOST address here (Darwin's starts with sun_len).
-        if (sock->socket.type != SOCK_DGRAM_ &&
-                ((struct sockaddr *) &sockaddr)->sa_family == AF_UNIX) {
+        if (((struct sockaddr *) &sockaddr)->sa_family == AF_UNIX) {
             struct ucred_ listener_cred;
-            if (unix_listener_cred_for(((struct sockaddr_un *) &sockaddr)->sun_path, &listener_cred)) {
+            if (unix_listener_cred_for(sock, ((struct sockaddr_un *) &sockaddr)->sun_path, &listener_cred) &&
+                    sock->socket.type != SOCK_DGRAM_) {
                 lock(&peer_lock, 0);
                 if (!sock->socket.unix_peer_cred_valid) {
                     sock->socket.unix_peer_cred = listener_cred;
@@ -1825,6 +1877,11 @@ static int_t sys_accept4_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_
         net_ns_release(client_fd->socket.net_ns);
         client_fd->socket.net_ns = net_ns_retain(sock->socket.net_ns);
     }
+    if (client_fd != NULL)
+        sockopt_kept_inherit(sock, client_fd);
+    // One that connected and has gone before this has a peer all the same.
+    if (client_fd != NULL && sock->socket.domain == AF_LOCAL_)
+        client_fd->socket.unix_peer_known = true;
     // ...and, there, has its listener's address: the binding stays the
     // listener's, and this one only reports it.
     if (client_fd != NULL && sock->socket.net_emul) {
@@ -1869,17 +1926,20 @@ int_t sys_accept4_guest(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_addr_t s
     return sys_accept4_common(sock_fd, sockaddr_addr, sockaddr_len_addr, flags);
 }
 
-static void copy_unix_name(char *sockaddr, dword_t *sockaddr_len, struct fd *sock) {
+static void put_unix_name(char *sockaddr, dword_t *sockaddr_len, const char *name, size_t name_len) {
     struct sockaddr_ *fake_addr = (void *) sockaddr;
     fake_addr->family = PF_LOCAL_;
 
     size_t data_len = *sockaddr_len - offsetof(struct sockaddr_, data);
-    size_t name_len = sock->socket.unix_name_len;
     if (name_len > data_len)
         name_len = data_len;
     memset(fake_addr->data, 0, data_len);
-    memcpy(fake_addr->data, sock->socket.unix_name, name_len);
+    memcpy(fake_addr->data, name, name_len);
     *sockaddr_len = offsetof(struct sockaddr_, data) + name_len;
+}
+
+static void copy_unix_name(char *sockaddr, dword_t *sockaddr_len, struct fd *sock) {
+    put_unix_name(sockaddr, sockaddr_len, sock->socket.unix_name, sock->socket.unix_name_len);
 }
 
 static int copy_unix_peer_name(char *sockaddr, dword_t *sockaddr_len, struct fd *sock) {
@@ -1891,9 +1951,12 @@ static int copy_unix_peer_name(char *sockaddr, dword_t *sockaddr_len, struct fd 
     struct fd *peer = sock->socket.unix_peer;
     if (peer != NULL)
         copy_unix_name(sockaddr, sockaddr_len, peer);
+    bool left = peer == NULL && sock->socket.unix_peer_known;
+    if (left)
+        put_unix_name(sockaddr, sockaddr_len, sock->socket.unix_peer_name, sock->socket.unix_peer_name_len);
     unlock(&peer_lock);
 
-    return peer == NULL ? _ENOTCONN : 0;
+    return peer == NULL && !left ? _ENOTCONN : 0;
 }
 
 // The length getsockname reports for a socket with no address. These are
@@ -2051,7 +2114,7 @@ int_t sys_getsockname_guest(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_addr
     return sys_getsockname_common(sock_fd, sockaddr_addr, sockaddr_len_addr);
 }
 
-static int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_addr_t sockaddr_len_addr) {
+int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_addr_t sockaddr_len_addr) {
     STRACE("getpeername(%d, 0x%llx, 0x%llx)", sock_fd,
             (unsigned long long) sockaddr_addr,
             (unsigned long long) sockaddr_len_addr);
@@ -2078,7 +2141,7 @@ static int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, gu
 
     // A restore rebuilt this one with its peer already gone, which is what
     // ENOTCONN means. Asking the host would name the closed socketpair end.
-    if (sock->socket.ckpt_hungup)
+    if (sock->socket.ckpt_hungup && !sock->socket.unix_peer_known)
         return _ENOTCONN;
 
     if (sock->socket.domain == AF_NETLINK_) {

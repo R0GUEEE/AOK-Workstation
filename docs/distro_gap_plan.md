@@ -1,9 +1,10 @@
 # Finding kernel gaps with other distributions
 
 A plan, 2026-12-25. **Steps 1 and 2 are done** (2026-12-25): `/proc/ish/missing`
-and `tools/distro-gap.py`. **The first unsupported root has run too:** Debian 13
-amd64 with systemd 257, built on camd from Docker's `debian:trixie` ("What
-Debian with systemd found"). Step 3's downloads have not been made.
+and `tools/distro-gap.py`. **Step 3 is done as well** (2026-12-26): Debian 14, Ubuntu
+26.10 and Fedora 45, arm64, against Linux 6.18 ("What Debian 14, Ubuntu 26.10
+and Fedora 45 found"). Before them Debian 13 amd64 with systemd 257 ran, built
+on camd from Docker's `debian:trixie` ("What Debian with systemd found").
 
 **The idea.** AOK-Workstation supports Devuan and Alpine, and tests on them. Both
 avoid systemd, and neither is quick to use new kernel features. Other
@@ -37,7 +38,7 @@ gaps too. 39 checks pass on both AOK and Linux 6.12; these do not:
 | Gap | Label |
 | --- | --- |
 | Programs built with AddressSanitizer stopped as they started, on arm64 and amd64 (fixed, see below) | Wrong |
-| overlayfs (fixed); `unshare -C` and `-T` (cgroup and time namespaces); `cgroup.freeze` and `cgroup.kill` (both fixed) | Missing |
+| overlayfs (fixed); `unshare -C` and `-T` (cgroup and time namespaces); `cgroup.freeze` and `cgroup.kill` (all fixed) | Missing |
 
 On the fuller test roots, by itself, it also found: `fanotify`; `chattr` and
 `lsattr` ("Not a tty"; `lsattr` fixed, `chattr +i` is refused); `chrt -p` on Alpine (`sched_getattr`, fixed); and the
@@ -72,8 +73,52 @@ What is left, in the order worth doing:
 | Gap | Who meets it | Label |
 | --- | --- | --- |
 | fanotify | udev in future | In since 2026-12-26 |
-| `unshare -C` and `-T` | containers | Missing |
+| `unshare -C` and `-T` | containers | Missing (fixed) |
 | `/sys/fs/fuse/connections`, hugetlbfs, `add_key`, `bpf`, `clone3` | systemd falls back or skips the unit | Missing, harmless (`open_tree` was here; fixed) |
+
+## What Debian 14, Ubuntu 26.10 and Fedora 45 found
+
+arm64, against Linux 6.18 in virtual machines (`--vm`), 2026-12-26. All three
+import, install and remove packages, and the two with an init boot to their
+target and power off. Differences at first, and after what is fixed here:
+
+| Root | Pass on both | Gaps at first | Gaps now |
+| --- | --- | --- | --- |
+| Debian 14, systemd | 146 | 11 | 7 |
+| Fedora 45, systemd | 169 | 15 | 9 |
+| Ubuntu 26.10, the base image, with no init | 34 | 5 | 3 |
+
+Four of what is gone were the comparison's own (a serial port, the machine's
+kernel modules, cgroups nobody had mounted). The rest were faults:
+
+| Fault | What it did |
+| --- | --- |
+| `tee(2)` answered ENOSYS | Ubuntu's `tee` is Rust's, which takes any error for a full pipe and aborts: `make | tee log` ended in a panic, and with it `apt-get update | tee` |
+| `fstatfs` called a namespace, a pipe and a socket "anon_inodefs" | systemd takes a descriptor for a namespace only if it is on nsfs, so `systemd-machine-id-commit` failed at every first boot |
+| Importing a root dropped extended attributes, and exporting one too | Fedora's `newuidmap`, `newgidmap`, `arping` and `clockdiff` have capabilities and no set-uid bit, so they did not work; a root carried to another device lost its ACLs |
+| `/AOK/persist`, `roots` and `fakefs` could be opened and not listed when nothing was mounted there | a walk of the whole tree with `nftw`, as in `getcap -r /`, ended there. Only the command-line AOK |
+| `capget` with no place for the answer was EFAULT, and of another process EPERM | libcap opens with the first; `getpcaps 1` said nothing |
+
+What is left:
+
+| Gap | Who meets it | Label |
+| --- | --- | --- |
+| `unshare -C` and `-T` | containers | Fixed (tests/manual/cgroup_namespace.c, time_namespace.c) |
+| `cpu.max` | `CPUQuota=` limits nothing | Missing, needed |
+| `add_key`, `keyctl` | systemd before every unit, `su`, `sudo` | Missing, harmless |
+| `clone3` with CLONE_INTO_CGROUP | systemd, which falls back | Fixed |
+| `bpf` | systemd, which falls back | Missing, harmless |
+| `/dev/hugepages`, `/sys/kernel/debug`, `tracing` and `config`, `/sys/fs/fuse/connections` | systemd skips the mounts | Missing, harmless |
+| `chattr +i` | refused, not pretended | Missing, harmless |
+| No `/dev/tty0` | `systemd-vconsole-setup` is skipped | Right: there is no console to set up |
+
+**Which kernel to say we are.** Everything a program can see that Linux gained
+from 5.11 to 5.14 is in, since the same day (tests/manual/linux_5_14_calls.c has
+the last of it: MADV_POPULATE_READ and _WRITE, PTRACE_GET_RSEQ_CONFIGURATION,
+SO_NETNS_COOKIE, SO_PREFER_BUSY_POLL, PR_SCHED_CORE), but for the cgroup files
+listed in docs/TODO.md and what io_uring and bpf gained, which AOK has none of.
+So nothing found stands in the way of 5.14, the oldest kernel systemd does not
+call old. Changing it is the maintainer's decision.
 
 ## How a failure is judged
 
@@ -82,7 +127,9 @@ are compared line by line. A failure that real Linux shares is dropped.
 
 - amd64: camd, in Docker with the root's own init as process 1 (Linux 6.12). The
   container is not privileged, because camd runs other services.
-- arm64: a Linux VM on a Mac (colima).
+- arm64: virtual machines on a Mac with QEMU (`--vm DIR`), each booting the root
+  on a disk of its own, with Alpine's `linux-virt` kernel (6.18). Its init is
+  then a machine's and not a container's.
 
 Each difference that is left gets one label:
 

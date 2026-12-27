@@ -4,6 +4,8 @@
 #include "kernel/calls.h"
 #include "kernel/fs.h"
 #include "fs/poll.h"
+#include "fs/proc.h"
+#include "kernel/pid_ns.h"
 #include "kernel/anonfd_ckpt.h"
 
 struct pidfd_data {
@@ -83,11 +85,33 @@ static int pidfd_poll(struct fd *fd) {
     return types;
 }
 
+// glibc's pidfd_getpid() reads "Pid:" where the PIDFD_GET_INFO ioctl is not
+// supported, and takes a descriptor without one for no pidfd (ENOTTY): systemd's
+// posix_spawn_wrapper does that for every service it starts. Then the number the
+// process has in each pid namespace below the reader's. -1 once it was reaped.
+static void pidfd_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    struct pidfd_data *data = fd->data;
+    complex_lockt(&pids_lock, 0);
+    struct task *task = data->task;
+    pid_t_ pid = task != NULL ? task->pid : 0;
+    // The reference keeps the task, not its number.
+    if (task != NULL && pid_get_task_zombie_global(pid) != task)
+        task = NULL;
+    unlock(&pids_lock);
+    if (task == NULL) {
+        proc_printf(buf, "Pid:\t-1\nNSpid:\t-1\n");
+        return;
+    }
+    proc_printf(buf, "Pid:\t%d\n", current_pid_shown(pid));
+    proc_show_ns_ids(buf, "NSpid", task, pid);
+}
+
 static struct fd_ops pidfd_ops = {
     .name = "pidfd",
     .anon_inode_class = "[pidfd]",
     .poll = pidfd_poll,
     .close = pidfd_close,
+    .show_fdinfo = pidfd_show_fdinfo,
 };
 
 // Called from do_exit (kernel/exit.c) with pids_lock already held, right
@@ -174,15 +198,7 @@ int_t pidfd_get_pid(fd_t f) {
     return pid;
 }
 
-// Linux's fdinfo for a pidfd (fs/proc/fd.c's pidfd_show_fdinfo) appends a
-// "Pid:" line beyond the generic pos/flags/mnt_id fields. glibc's
-// pidfd_get_pid() (systemd's posix_spawn_wrapper, used for every clone3
-// service spawn) reads exactly this line as its fallback when the newer
-// PIDFD_GET_INFO ioctl isn't supported -- if the line is absent it treats
-// the fd as "not a pidfd" and returns ENOTTY, which is exactly what
-// surfaced as "Failed to spawn executor: Inappropriate ioctl for device"
-// for every clone3-spawned service before this fix. Returns -1 if `fd`
-// isn't a pidfd.
+// The process a pidfd is for, -1 if `fd` is none or it has been reaped.
 pid_t_ fd_pidfd_pid(struct fd *fd) {
     if (fd->ops != &pidfd_ops)
         return -1;

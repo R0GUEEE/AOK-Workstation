@@ -288,6 +288,7 @@ open_tmpfile.c                 run
 mount_flag_perms.c             run root
 sgid_inherit.c                 run root
 sockopt_conventions.c          run
+sockopt_table.c                run
 tty_canon_queue.c              run
 timer_conventions.c            run
 timer_lateness.c               run
@@ -382,6 +383,7 @@ pidfd_open.c                   run
 pidfd_zombie.c                 run
 pidfd_clone.c                  run
 pidfd_fdinfo_pid.c             run
+proc_fdinfo.c                  run
 fsopen_move_mount.c            run root
 keyctl_link.c                  run
 landlock_calls.c               run
@@ -390,6 +392,9 @@ quotactl_calls.c               run root
 tee_pipe.c                     run
 fstatfs_anon.c                 run
 capget_calls.c                 run
+linux_5_14_calls.c             run
+cgroup_namespace.c             run root
+time_namespace.c               run root
 mountinfo_epollet.c            run root
 mountinfo_tree.c               run
 mount_bind_id.c                run root
@@ -399,6 +404,7 @@ mount_unused_again.c           run root
 chroot_dotdot.c                run root
 proc_link_chroot_escape.c      run root
 proc_net_socket_ids.c          run
+proc_pid_net.c                 run
 mount_lazy_detached.c          run root
 mntns_basic.c                  run root
 mount_propagation.c            run

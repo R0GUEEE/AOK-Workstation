@@ -376,6 +376,12 @@ void sock_snapshot_release(struct sock_snapshot *snapshot) {
 }
 
 int sock_snapshot_collect(struct sock_snapshot *out, int domain, int type) {
+    // The sockets of the reader's own network namespace (kernel/net_ns.h):
+    // socket-diag lists no others.
+    return sock_snapshot_collect_in(out, current_net_ns(), domain, type);
+}
+
+int sock_snapshot_collect_in(struct sock_snapshot *out, struct net_namespace *ns, int domain, int type) {
     struct task_snapshot snapshot = {};
     int err = task_snapshot_collect(&snapshot, false);
     if (err < 0)
@@ -393,15 +399,13 @@ int sock_snapshot_collect(struct sock_snapshot *out, int domain, int type) {
             struct fd *fd = fdtable_get(files, fd_no);
             if (fd == NULL || fd->ops != &socket_fdops)
                 continue;
-            if (fd->socket.domain != domain)
+            if (domain >= 0 && fd->socket.domain != domain)
                 continue;
-            // The sockets of the reader's own network namespace
-            // (kernel/net_ns.h): /proc/net and socket-diag list no others.
-            if (fd->socket.net_ns != current_net_ns())
+            if (fd->socket.net_ns != ns)
                 continue;
             if (type >= 0 && fd->socket.type != type)
                 continue;
-            if (domain != AF_LOCAL_ && fd->real_fd < 0)
+            if ((domain == AF_INET_ || domain == AF_INET6_) && fd->real_fd < 0)
                 continue;
             err = sock_snapshot_push(out, fd);
             if (err < 0)
@@ -447,6 +451,46 @@ int sock_recv_queue(struct fd *sock) {
     if (sock->real_fd >= 0 && ioctl(sock->real_fd, FIONREAD, &bytes) == 0 && bytes > 0)
         return bytes;
     return 0;
+}
+
+bool sock_inet_names(struct fd *sock, struct sockaddr_storage *local, struct sockaddr_storage *peer, bool *has_peer) {
+    memset(local, 0, sizeof(*local));
+    memset(peer, 0, sizeof(*peer));
+    *has_peer = false;
+    if (sock->real_fd < 0 || sock->socket.ckpt_hungup)
+        return false;
+    bool emulated = sock->socket.net_emul;
+    uint_t len;
+    if (sock->socket.bind_deferred) {
+        len = sock->socket.deferred_addr_len;
+        memcpy(local, sock->socket.deferred_addr, len < sizeof(*local) ? len : sizeof(*local));
+    } else if (emulated) {
+        static const uint8_t none[16];
+        net_emul_write_addr(sock, local, &len, sock->socket.domain == AF_INET6_, none, 0);
+    } else {
+        socklen_t host_len = sizeof(*local);
+        if (getsockname(sock->real_fd, (struct sockaddr *) local, &host_len) < 0)
+            return false;
+        if (sock->socket.inet_nat_bound && local->ss_family == AF_INET) {
+            ((struct sockaddr_in *) local)->sin_addr.s_addr = sock->socket.inet_nat_bound_addr;
+            ((struct sockaddr_in *) local)->sin_port = sock->socket.inet_nat_bound_port;
+        }
+    }
+
+    if (emulated) {
+        *has_peer = sock->socket.net_emul_dest_port != 0 && sock->socket.net_emul_peer_set;
+        if (*has_peer)
+            net_emul_write_addr(sock, peer, &len, sock->socket.net_emul_peer_v6, sock->socket.net_emul_peer_addr,
+                    sock->socket.net_emul_icmp ? 0 : sock->socket.net_emul_dest_port);
+        return true;
+    }
+    socklen_t host_len = sizeof(*peer);
+    *has_peer = getpeername(sock->real_fd, (struct sockaddr *) peer, &host_len) == 0;
+    if (*has_peer && sock->socket.inet_nat_peer && peer->ss_family == AF_INET) {
+        ((struct sockaddr_in *) peer)->sin_addr.s_addr = sock->socket.inet_nat_peer_addr;
+        ((struct sockaddr_in *) peer)->sin_port = sock->socket.inet_nat_peer_port;
+    }
+    return true;
 }
 
 // Whether Linux would list this socket in /proc/net/{tcp,udp}* and sock_diag
@@ -795,14 +839,10 @@ static int netlink_append_inet_diag(struct fd *sock, const struct nlmsghdr_ *req
 
     for (unsigned i = 0; i < entries.count; i++) {
         struct fd *fd = entries.fds[i];
-        struct sockaddr_storage local = {};
-        struct sockaddr_storage peer = {};
-        socklen_t local_len = sizeof(local);
-        socklen_t peer_len = sizeof(peer);
-        if (getsockname(fd->real_fd, (struct sockaddr *) &local, &local_len) < 0)
+        struct sockaddr_storage local, peer;
+        bool has_peer;
+        if (!sock_inet_names(fd, &local, &peer, &has_peer))
             continue;
-
-        bool has_peer = getpeername(fd->real_fd, (struct sockaddr *) &peer, &peer_len) == 0;
         int state = type == SOCK_STREAM_ ? sock_tcp_state(fd) : (has_peer ? 1 : 7);
         if (!sock_inet_is_listed(type, state, (const struct sockaddr *) &local))
             continue;

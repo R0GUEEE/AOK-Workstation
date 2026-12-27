@@ -312,7 +312,7 @@ static int pidfd_joins_all_or_nothing(void) {
     return bad;
 }
 
-// ---- root: the kinds AOK has one of ----
+// ---- root: joining the one the caller is in ----
 
 static int single_kinds_are_noops(void) {
     int bad = 0;

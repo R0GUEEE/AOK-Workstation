@@ -75,6 +75,7 @@ kernel_src = files(
     'posix_acl.c',
     'rseq.c',
     'ipc_ns.c',
+    'time_ns.c',
     'mqueue.c',
     'missing_calls.c',
 ) + [

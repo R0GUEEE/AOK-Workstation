@@ -490,8 +490,9 @@ int_t sys_memfd_create_guest(guest_addr_t name_addr, uint_t flags) {
     mount_retain(&memfd_mount);
     fd->mount = &memfd_mount;
     fd->type = S_IFREG;
-    // Linux (verified): memfd_create's description is O_RDWR (F_GETFL).
-    fd->flags = O_RDWR_;
+    // Linux (verified): memfd_create's description is O_RDWR (F_GETFL), and
+    // O_LARGEFILE whatever the caller's word size.
+    fd->flags = O_RDWR_ | O_LARGEFILE_;
     fd->fs_data = state;
     return f_install(fd, (flags & MFD_CLOEXEC_) ? O_CLOEXEC_ : 0);
 }
@@ -608,7 +609,7 @@ struct fd *memfd_ckpt_new(const char *blob, size_t len, struct fd *same) {
         mount_retain(&memfd_mount);
         fd->mount = &memfd_mount;
         fd->type = S_IFREG;
-        fd->flags = O_RDWR_;
+        fd->flags = O_RDWR_ | O_LARGEFILE_;
         fd->offset = offset;
         return fd;
     }
@@ -676,7 +677,7 @@ struct fd *memfd_ckpt_new(const char *blob, size_t len, struct fd *same) {
     mount_retain(&memfd_mount);
     fd->mount = &memfd_mount;
     fd->type = S_IFREG;
-    fd->flags = O_RDWR_;
+    fd->flags = O_RDWR_ | O_LARGEFILE_;
     fd->offset = offset;
     fd->fs_data = state;
     return fd;

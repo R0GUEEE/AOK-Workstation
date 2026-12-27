@@ -85,9 +85,148 @@ static struct tmp_dirent *cgroup2_root_get(void) {
     return root;
 }
 
+// The options a cgroup2 mount takes, which are the hierarchy's: cgroup_options
+// has a bit for each. nsdelegate does something here; the others are what Linux
+// offers, and AOK does anyway or has no use for.
+static const char *const cgroup2_options[] = {
+    "nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot",
+    "memory_hugetlb_accounting", "pids_localevents",
+};
+
+int cgroup2_show_features(char *buf, size_t size) {
+    size_t len = 0;
+    for (unsigned i = 0; i < array_size(cgroup2_options); i++)
+        if (len < size)
+            len += (size_t) snprintf(buf + len, size - len, "%s\n", cgroup2_options[i]);
+    return (int) len;
+}
+
+static int cgroup2_parse_options(const char *info, unsigned *options) {
+    *options = 0;
+    while (info != NULL && *info != '\0') {
+        size_t len = strcspn(info, ",");
+        bool found = len == 0;
+        for (unsigned i = 0; i < array_size(cgroup2_options); i++) {
+            if (strlen(cgroup2_options[i]) != len || strncmp(cgroup2_options[i], info, len) != 0)
+                continue;
+            found = true;
+            *options |= 1u << i;
+        }
+        if (!found)
+            return _EINVAL;
+        info += len + (info[len] == ',');
+    }
+    return 0;
+}
+
+// Every mount and remount in the initial cgroup namespace sets them, to what it
+// was given or to none; in any other they are read and let be.
+static int cgroup2_set_options(const char *info) {
+    unsigned options;
+    int err = cgroup2_parse_options(info, &options);
+    if (err == 0 && current_cgroup_ns() == NULL)
+        atomic_store(&cgroup_options, options);
+    return err;
+}
+
+const char *mount_info_shown(struct mount *mount, char *buf, size_t size) {
+    if (!tmpfs_is_cgroup2_mount(mount) || size == 0)
+        return mount->info != NULL ? mount->info : "";
+    unsigned options = atomic_load(&cgroup_options);
+    size_t len = 0;
+    buf[0] = '\0';
+    for (unsigned i = 0; i < array_size(cgroup2_options); i++)
+        if ((options & (1u << i)) && len < size)
+            len += (size_t) snprintf(buf + len, size - len, "%s%s", len != 0 ? "," : "", cgroup2_options[i]);
+    return buf;
+}
+
 static int cgroup2_mount(struct mount *mount) {
-    mount->data = cgroup2_root_get();
-    return mount->data != NULL ? 0 : _ENOMEM;
+    struct tmp_dirent *root = cgroup2_root_get();
+    if (root == NULL)
+        return _ENOMEM;
+    // What the mounter's cgroup namespace shows as its root.
+    struct cgroup *top = cgroup_ns_root(current_cgroup_ns());
+    if (top != cgroup_root) {
+        struct mount at = {.data = root};
+        struct tmp_dirent *dir = cgroup_is_dead(top) ? ERR_PTR(_ENOENT) : tmpfs_lookup(&at, cgroup_path(top));
+        tmp_dirent_release(root);
+        if (IS_ERR(dir))
+            return (int) PTR_ERR(dir);
+        root = dir;
+    }
+    int err = cgroup2_set_options(mount->info);
+    if (err < 0) {
+        tmp_dirent_release(root);
+        return err;
+    }
+    mount->data = root;
+    // One filesystem, however often it is mounted, and so one device.
+    static dev_t_ dev;
+    if (dev == 0)
+        dev = mount->fake_dev;
+    mount->fake_dev = dev;
+    return 0;
+}
+
+static int cgroup2_remount(struct mount *UNUSED(mount), const char *info) {
+    return cgroup2_set_options(info);
+}
+
+bool mount_cgroup_root_shown(struct mount *mount, char *buf, size_t size) {
+    if (!tmpfs_is_cgroup2_mount(mount) || size == 0)
+        return false;
+    struct mount *sb = mount->bind_origin != NULL ? mount->bind_origin : mount;
+    if (sb->data == NULL)
+        return false;
+    const char *below = mount->bind_origin != NULL && mount->bind_prefix != NULL ? mount->bind_prefix : "";
+    struct tmp_dirent *dirent = tmpfs_lookup(sb, below);
+    if (IS_ERR(dirent))
+        return false;
+    // (A bind may be of one file.)
+    struct tmp_dirent *dir = cgroup2_dir_cgroup(dirent) != NULL ? dirent : dirent->parent;
+    cgroup_path_from(cgroup2_dir_cgroup(dir), cgroup_ns_root(current_cgroup_ns()), buf, size);
+    if (dir != dirent) {
+        size_t len = strcmp(buf, "/") == 0 ? 0 : strlen(buf);
+        snprintf(buf + len, size - len, "/%s", dirent->name);
+    }
+    tmp_dirent_release(dirent);
+    return true;
+}
+
+// The cgroup a mount shows is the root of the namespace it was made in, which a
+// saved session puts back by name.
+const char *cgroup2_mount_saved_root(struct mount *mount) {
+    return tmpfs_is_cgroup2_mount(mount) && mount->data != NULL ?
+        cgroup_path(cgroup2_dir_cgroup(mount->data)) : NULL;
+}
+
+// The directory for one of those, NULL if there is none yet. A reference.
+static struct tmp_dirent *cgroup2_saved_dir(const char *path) {
+    struct tmp_dirent *root = cgroup2_root_get();
+    if (root == NULL)
+        return NULL;
+    struct mount at = {.data = root};
+    // (To tmpfs the root's own path is empty.)
+    struct tmp_dirent *dir = tmpfs_lookup(&at, strcmp(path, "/") == 0 ? "" : path);
+    tmp_dirent_release(root);
+    return IS_ERR(dir) ? NULL : dir;
+}
+
+bool cgroup2_saved_root_there(const char *path) {
+    struct tmp_dirent *dir = cgroup2_saved_dir(path);
+    if (dir == NULL)
+        return false;
+    tmp_dirent_release(dir);
+    return true;
+}
+
+void cgroup2_mount_put_back_root(struct mount *mount, const char *path) {
+    struct tmp_dirent *root = mount->data, *dir = cgroup2_saved_dir(path);
+    if (dir == NULL)
+        return;
+    mount->data = dir;
+    tmp_dirent_release(root);
 }
 
 static int cgroup2_umount(struct mount *mount) {
@@ -152,6 +291,7 @@ static lock_t cgroup2_fds_lock = LOCK_INITIALIZER;
 static void cgroup2_fd_opened(struct fd *fd) {
     if (fd->tmpfs.dirent->inode->cgroup_file == NULL)
         return;
+    fd->tmpfs.cgroup_ns = cgroup_ns_retain(current_cgroup_ns());
     lock(&cgroup2_fds_lock, 0);
     list_add(&cgroup2_fds, &fd->tmpfs.cgroup_link);
     unlock(&cgroup2_fds_lock);
@@ -165,6 +305,8 @@ static void cgroup2_fd_closed(struct fd *fd) {
     unlock(&cgroup2_fds_lock);
     free(fd->tmpfs.text);
     fd->tmpfs.text = NULL;
+    cgroup_ns_release(fd->tmpfs.cgroup_ns);
+    fd->tmpfs.cgroup_ns = NULL;
 }
 
 // A read at offset 0 asks the cgroup; what it said is kept on the description for
@@ -203,35 +345,77 @@ static ssize_t cgroup2_read(struct fd *fd, void *buf, size_t bufsize, size_t off
     return (ssize_t) bufsize;
 }
 
-// cgroup.procs. Only root moves a process anywhere: anyone else also has to be
-// able to write the cgroup.procs of the nearest cgroup above both its old place
-// and its new one, so that nobody takes a process out of what was delegated to
-// them, or into it from outside.
-static int cgroup2_write_procs(struct tmp_dirent *dirent, char *text) {
+// May the caller write this cgroup's cgroup.procs?
+static int cgroup2_procs_access(struct tmp_dirent *dir) {
+    lock(&dir->lock, 0);
+    struct tmp_dirent *procs = tmpfs_dir_lookup(dir, "cgroup.procs");
+    unlock(&dir->lock);
+    if (IS_ERR(procs))
+        return _ENODEV;
+    lock(&procs->inode->lock, 0);
+    struct statbuf stat = procs->inode->stat;
+    unlock(&procs->inode->lock);
+    int err = access_check(&stat, AC_W);
+    tmp_dirent_release(procs);
+    return err;
+}
+
+// May a process go from `from` to the cgroup of `dir`? Only root moves one
+// anywhere: anyone else also has to be able to write the cgroup.procs of the
+// nearest cgroup above both its old place and its new one, so that nobody takes a
+// process out of what was delegated to them, or into it from outside. And where
+// namespaces delegate, nobody in one, root or not, reaches out of it.
+static int cgroup2_may_move(struct cgroup *from, struct tmp_dirent *dir, const struct cgroup_namespace *ns) {
+    struct cgroup *to = cgroup2_dir_cgroup(dir), *common = cgroup_common_ancestor(from, to);
+    while (cgroup2_dir_cgroup(dir) != common)
+        dir = dir->parent;
+    int err = cgroup2_procs_access(dir);
+    if (err == 0 && ns != NULL && (atomic_load(&cgroup_options) & CGROUP_NSDELEGATE) &&
+            !(cgroup_within(from, ns->root) && cgroup_within(to, ns->root)))
+        err = _ENOENT;
+    return err;
+}
+
+static int cgroup2_write_procs(struct tmp_dirent *dirent, char *text, const struct cgroup_namespace *ns) {
     struct cgroup *to = cgroup2_file_cgroup(dirent), *from;
     pid_t_ pid;
     int err = cgroup_move_parse(text, &pid, &from);
     if (err < 0)
         return err;
-    struct cgroup *common = cgroup_common_ancestor(from, to);
-    struct tmp_dirent *dir = dirent->parent;
-    while (cgroup2_dir_cgroup(dir) != common)
-        dir = dir->parent;
-    lock(&dir->lock, 0);
-    struct tmp_dirent *procs = tmpfs_dir_lookup(dir, dirent->name);
-    unlock(&dir->lock);
-    if (IS_ERR(procs)) {
-        err = _ENODEV;
-    } else {
-        lock(&procs->inode->lock, 0);
-        struct statbuf stat = procs->inode->stat;
-        unlock(&procs->inode->lock);
-        err = access_check(&stat, AC_W);
-        tmp_dirent_release(procs);
-    }
+    err = cgroup2_may_move(from, dirent->parent, ns);
     if (err == 0)
         err = cgroup_move(pid, to);
     cgroup_release(from);
+    return err;
+}
+
+int cgroup2_fork_into(struct fd *fd, bool thread, struct cgroup **into) {
+    *into = NULL;
+    if (fd_is_opath_held(fd))
+        fd = fd->opath_held.target;
+    if (fd->ops != &tmpfs_fdops || !tmpfs_is_cgroup2_mount(fd->mount) || !S_ISDIR(fd->type))
+        return _EBADF;
+    struct tmp_dirent *dir = tmp_dirent_retain(fd->tmpfs.dirent);
+    struct cgroup *to = cgroup2_dir_cgroup(dir), *from;
+    if (cgroup_is_dead(to)) {
+        tmp_dirent_release(dir);
+        return _ENOENT;
+    }
+    complex_lockt(&pids_lock, 0);
+    from = cgroup_of_group(current->group);
+    unlock(&pids_lock);
+    int err = cgroup2_procs_access(dir);
+    if (err == 0)
+        err = cgroup2_may_move(from, dir, current_cgroup_ns());
+    if (err == 0 && to != from) {
+        // A process's threads are all in one place (there are no threaded cgroups).
+        if (thread)
+            err = _EOPNOTSUPP;
+        else
+            *into = cgroup_retain(to);
+    }
+    cgroup_release(from);
+    tmp_dirent_release(dir);
     return err;
 }
 
@@ -247,12 +431,15 @@ static ssize_t cgroup2_write(struct fd *fd, const void *buf, size_t bufsize) {
         return _E2BIG;
     if (!cgroup_file_present(file, cg))
         return _ENODEV;
+    int err = cgroup_file_ns_check(file, cg, fd->tmpfs.cgroup_ns);
+    if (err < 0)
+        return err;
     char *text = malloc(bufsize + 1);
     if (text == NULL)
         return _ENOMEM;
     memcpy(text, buf, bufsize);
     text[bufsize] = '\0';
-    int err = cgroup_file_is_procs(file) ? cgroup2_write_procs(dirent, text) :
+    err = cgroup_file_is_procs(file) ? cgroup2_write_procs(dirent, text, fd->tmpfs.cgroup_ns) :
         cgroup_file_write(file, cg, text);
     free(text);
     if (err < 0)

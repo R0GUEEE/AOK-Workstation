@@ -18,6 +18,7 @@ struct inode_data {
     cond_t posix_unlock;
     struct list flock_locks;
     cond_t flock_unlock;
+    struct list lock_blocked;   // struct file_lock_blocked
 
     uint32_t socket_id;
     // The guest type (SOCK_STREAM_, ...) of the socket bound here, while one
@@ -51,6 +52,8 @@ void inode_release_ruled(struct inode_data *inode);
 // To quote @dril: i despise this lock. id love nothing more than to kick it
 // through the wall and shatter it into 100 deadlocks. But i need it
 extern lock_t inodes_lock;
+// Every inode_data there is. Caller holds inodes_lock, as `each` does.
+void inode_for_each(void (*each)(struct inode_data *inode, void *arg), void *arg);
 struct inode_data *inode_get_unlocked(struct mount *mount, ino_t inode);
 
 // This file has lost its last name. If something has it open, that is true and
@@ -78,7 +81,18 @@ struct file_lock {
     pid_t_ pid;
     char comm[16];
     void *owner;
+    // The open file it was taken through, which is where fdinfo shows it. Only
+    // to compare: a process's own lock can outlive that descriptor.
+    struct fd *file;
     struct list locks;
+};
+
+// A caller asleep until a lock can be had, for /proc/locks. On its stack, and
+// on inode->lock_blocked, for as long.
+struct file_lock_blocked {
+    const struct file_lock *request;
+    bool flock;
+    struct list list;
 };
 
 struct flock_ {
@@ -121,5 +135,13 @@ int flock_lock(struct fd *fd, int operation);
 // locks the inode internally
 void file_lock_remove_owned_by(struct fd *fd, void *owner);
 void flock_remove_owned_by(struct fd *fd);
+
+struct proc_data;
+struct fdtable;
+// The locks taken through `fd` by who holds it or by the process whose table is
+// `files`: fdinfo's "lock:" lines.
+void fd_show_locks(struct fd *fd, struct fdtable *files, struct proc_data *buf);
+// /proc/locks.
+void file_locks_show(struct proc_data *buf);
 
 #endif

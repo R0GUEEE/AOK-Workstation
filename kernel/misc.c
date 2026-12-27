@@ -18,6 +18,7 @@
 #define PRCTL_CAPBSET_READ_ 23
 #define PRCTL_CAPBSET_DROP_ 24
 #define PRCTL_GET_SECUREBITS_ 27
+#define PRCTL_SCHED_CORE_ 62
 #define PRCTL_SET_SECUREBITS_ 28
 #define PRCTL_SET_TIMERSLACK_ 29
 #define PRCTL_GET_TIMERSLACK_ 30
@@ -236,6 +237,10 @@ int_t sys_prctl_guest(dword_t option, qword_t arg2, qword_t arg3, qword_t arg4, 
             current->securebits = (unsigned char) (arg2 & ~(dword_t) SECBIT_KEEP_CAPS_);
             return 0;
         }
+        case PRCTL_SCHED_CORE_:
+            // Who may share a core with whom: ENODEV where no core runs two
+            // threads, whatever is asked (6.18 on such a machine).
+            return _ENODEV;
         case PRCTL_SET_TIMERSLACK_:
             return 0;
         case PRCTL_GET_TIMERSLACK_:

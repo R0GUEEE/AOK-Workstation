@@ -351,6 +351,8 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
         .seccomp_nprogs = seccomp_filter_count(task->seccomp_filter),
         .landlock_len = (uint32_t) landlock_len,
         .undumpable = atomic_load(&task->group->undumpable) ? 1 : 0,
+        .exec_in_user_ns = atomic_load(&task->group->exec_in_user_ns) ? 1 : 0,
+        .coredump_filter_diff = atomic_load(&task->group->coredump_filter_diff),
         .personality = task->group->personality,
         .ngroups = task->ngroups,
         .tgid = sh->tgid,
@@ -505,6 +507,19 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
     // Nor a network namespace: restored, its sockets would be the machine's.
     if (task->net_ns != NULL && w->err == 0) {
         ckpt_refuse("pid %d is in a network namespace of its own (a sandbox), which a "
+                    "saved session does not carry", task->pid);
+        w->err = _EBUSY;
+    }
+    // Nor a cgroup namespace: restored, the task would see the whole hierarchy.
+    if (task->cgroup_ns != NULL && w->err == 0) {
+        ckpt_refuse("pid %d is in a cgroup namespace of its own (a sandbox), which a "
+                    "saved session does not carry", task->pid);
+        w->err = _EBUSY;
+    }
+    // Nor a time namespace: restored, the task's clocks would jump by the
+    // offset it had, under every deadline it holds.
+    if ((task->time_ns != NULL || task->time_ns_for_children != NULL) && w->err == 0) {
+        ckpt_refuse("pid %d is in a time namespace of its own (a sandbox), which a "
                     "saved session does not carry", task->pid);
         w->err = _EBUSY;
     }

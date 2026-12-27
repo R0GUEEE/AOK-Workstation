@@ -362,6 +362,13 @@ static struct mqueue *mq_fd_queue(struct fd *fd) {
     return ((struct mq_file *) fd->fs_data)->q;
 }
 
+bool mqueue_fd_linked(struct fd *fd) {
+    if (fd->ops != &mq_fdops)
+        return false;
+    struct mqueue *q = mq_fd_queue(fd);
+    return q != NULL && q->linked;
+}
+
 // A descriptor for a queue is leaving a process's table -- close, dup2 over
 // it, exec, or the process's exit: the registration goes if that process made
 // it, whether or not the open file itself lives on in another process or

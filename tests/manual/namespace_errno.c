@@ -1,9 +1,8 @@
 // What clone() and unshare() answer, as root, for each namespace flag.
 //
-// On Linux as root both succeed, and so they do here for the namespaces AOK
-// has (UTS, IPC, mount, user, PID, network). For a type it does not have
-// (cgroup) each entry point must fail with the errno its consumers read as
-// "no sandbox here, carry on", and those differ:
+// On Linux as root both succeed, and so they do here: AOK has every kind. For
+// a type a kernel does not have, each entry point must fail with the errno its
+// consumers read as "no sandbox here, carry on", and those differ:
 //
 //   clone:   EINVAL (Linux's answer for a namespace type it was built
 //            without). systemd forks its generator sandbox with
@@ -18,7 +17,8 @@
 // so it is refused too.
 //
 // And /proc/self/ns/<kind> exists exactly when that kind can be made (net is
-// the case that taught it; cgroup and time were listed without being there):
+// the case that taught it; cgroup and time were listed for a while before they
+// could be made):
 // systemd's ns_type_supported() reads that file, and when it existed while
 // unshare(CLONE_NEWNET) failed, every PrivateNetwork=yes unit (hostnamed,
 // localed, shadow) failed at step NETWORK. A kernel built without network

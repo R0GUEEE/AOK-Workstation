@@ -239,6 +239,8 @@ struct task {
     // Where pids.current counts it, a reference, until it is reaped; NULL if
     // nowhere.
     struct cgroup *cgroup_pids;
+    // The one clone3 starts it in, until it is there; a reference.
+    struct cgroup *cgroup_into;
     // Inside a call into the GPU renderer (fs/virtgpu.c), which may block on
     // the host where no poke reaches it: in the background the app closes
     // MoltenVK's GPU gate, a Venus ring thread waits there, and an execbuffer
@@ -842,6 +844,17 @@ struct task {
     // initial one. Owns a reference; handed on by copy_task alone.
     struct net_namespace *net_ns;
 
+    // The cgroup namespace this task is in (kernel/cgroup.h), NULL for the
+    // initial one. Owns a reference; handed on by copy_task alone.
+    struct cgroup_namespace *cgroup_ns;
+
+    // The time namespace this task is in (kernel/time_ns.h), NULL for the
+    // initial one, and the one its children will be made in when that is
+    // another (unshare(CLONE_NEWTIME); NULL for "the same"). Each owns a
+    // reference; handed on by copy_task alone.
+    struct time_namespace *time_ns;
+    struct time_namespace *time_ns_for_children;
+
     // Split LOCK operations (emu/tlb.c, x86_lock_split_begin): when this
     // thread last did one, monotonic nanoseconds (0: never), read by its
     // siblings; that it is to stand aside for a quantum at its next exit
@@ -1092,6 +1105,14 @@ struct tgroup {
     // copy, as Linux's dup_mm copies it. At the end for the reason given
     // above traced_zombies.
     _Atomic bool undumpable;
+    // The program was started in the user namespace the process is in, and not
+    // in the initial one: Linux's mm->user_ns, as far as anyone asks here (who
+    // owns the /proc files of an undumpable process).
+    _Atomic bool exec_in_user_ns;
+    // /proc/<pid>/coredump_filter, less Linux's default (0x33), so that zero is
+    // the default. Nothing here writes a core with it. Inherited, and kept
+    // across an exec, as Linux's is.
+    _Atomic unsigned coredump_filter_diff;
     // The process's CPU time (user + system, ns) as last read, for a POSIX
     // timer on CLOCK_PROCESS_CPUTIME_ID: its clock source reads this, with no
     // lock, because the timer thread asks its clock with timer->lock held and
@@ -1261,6 +1282,8 @@ void get_guest_loadavg(uint64_t out[3]);
 // names. Never goes backward within a boot. The platform get_uptime()
 // implementations report this, and so should anything that wants guest
 // uptime at a finer grain than their ticks.
+// The machine's: a time namespace's offset is added where it is shown
+// (time_ns_uptime_offset).
 uint64_t guest_uptime_ns(void);
 // The guest's reading of guest clock `clock` -- a guest clockid, CLOCK_*_ --
 // which the host reads as `host_clock`, clockid_to_real's answer for it. For a
@@ -1283,7 +1306,12 @@ uint64_t guest_uptime_ns(void);
 // futex FUTEX_WAIT_BITSET). Everything else in the tree -- the timer thread,
 // poll, the socket and futex wait loops -- compares host readings only with
 // other host readings and must keep using timespec_now().
+//
+// It includes what the calling task's time namespace adds (kernel/time_ns.h).
 struct timespec guest_clock_now(uint_t clock, clockid_t host_clock);
+// Boot-relative `clock` as the machine has it, whatever namespace the caller
+// is in.
+struct timespec guest_clock_machine_now(uint_t clock);
 // The same rebasing applied to a reading the caller already took of the host
 // clock under `clock`, for clock_gettime -- which must keep reporting the
 // host's errno rather than silently substituting a fallback clock the way
@@ -1432,6 +1460,7 @@ noreturn void reboot_pid_ns(struct pid_namespace *ns);
 #define CAP_SYS_BOOT_    22
 #define CAP_SYS_NICE_    23
 #define CAP_SYS_RESOURCE_ 24
+#define CAP_SYS_TIME_    25
 #define CAP_MKNOD_       27
 #define CAP_AUDIT_WRITE_ 29
 #define CAP_AUDIT_CONTROL_ 30

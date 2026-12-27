@@ -285,9 +285,12 @@ dword_t sys_statmount_guest(guest_addr_t req_addr, guest_addr_t buf_addr, qword_
         st.supported_mask = STATMOUNT_SUPPORTED_;
     }
 
-    const char *options = mount->info != NULL ? mount->info : "";
+    char options_buf[MOUNT_INFO_SHOWN_MAX], cgroup_root_path[MAX_PATH + 1];
+    const char *options = mount_info_shown(mount, options_buf, sizeof(options_buf));
     const char *shown = mount->bind_origin != NULL && !mount_is_devtmpfs_in_place(mount) ?
         mount_fs_prefix(mount) : "";
+    if (mount_cgroup_root_shown(mount, cgroup_root_path, sizeof(cgroup_root_path)))
+        shown = cgroup_root_path;
     const char *source = mount_display_source(mount);
     const struct {
         qword_t mask;

@@ -91,6 +91,8 @@ int access_check_file(struct statbuf *stat, int check, struct mount *mount, cons
     // Nobody is refused by what a FUSE daemon said a while ago.
     if (err == _EACCES && fusefs_recheck(mount, path, fd, stat))
         err = access_check_once(stat, check, mount, path, fd);
+    if (err == _EACCES && proc_permits_own(mount, path, fd))
+        err = 0;
     return err;
 }
 

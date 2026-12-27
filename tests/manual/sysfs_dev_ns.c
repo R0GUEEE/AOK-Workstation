@@ -262,8 +262,8 @@ static void test_nsfs_ioctls(void) {
         char path[64], label[128];
         snprintf(path, sizeof(path), "/proc/self/ns/%s", expect[i].name);
         int fd = open(path, O_RDONLY);
-        // A kernel built without a kind has no file for it: AOK has no cgroup
-        // or time namespaces, and had no ns/net before network namespaces.
+        // A kernel built without a kind has no file for it, as AOK had none
+        // for net, cgroup and time before it had those namespaces.
         // namespace_errno.c holds each file to whether its kind can be made;
         // uts_namespace.c holds the other five to being there.
         if (fd < 0 && errno == ENOENT &&

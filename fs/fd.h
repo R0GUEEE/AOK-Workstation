@@ -88,6 +88,7 @@ struct fd {
         struct {
             uint64_t val;
             bool semaphore; // EFD_SEMAPHORE: read returns 1 and decrements by 1
+            unsigned id;    // fdinfo's eventfd-id: one eventfd from another
         } eventfd;
         // fifo (named pipe): links fds open on the same FIFO inode. The shared
         // buffer (struct fifo) lives on the inode; locked by the fifo's fds_lock.
@@ -99,6 +100,7 @@ struct fd {
             uint_t clock;
             // Armed TFD_TIMER_ABSTIME; see struct posix_timer's `abstime`.
             bool abstime;
+            uint_t settime_flags; // timerfd_settime's, for fdinfo
         } timerfd;
         // O_PATH|O_NOFOLLOW fd referring to a symlink itself (see
         // generic_openat). Owns one reference on the mount and a malloc'd
@@ -164,6 +166,13 @@ struct fd {
             uint8_t unix_name_len;
             char unix_name[108];
             struct fd *unix_peer; // locked by peer_lock, for simplicity
+            // Connected, and the name of the other end, for getpeername while
+            // unix_peer is not there to ask: before the listener has accepted,
+            // after the other end has closed, and for a datagram socket.
+            // Locked by peer_lock.
+            bool unix_peer_known;
+            uint8_t unix_peer_name_len;
+            char unix_peer_name[108];
             cond_t unix_got_peer;
             bool unix_peer_pending;
             size_t unix_peer_off;
@@ -178,9 +187,14 @@ struct fd {
             // Locked by unix_token_lock.
             uint64_t unix_peer_cookie;
             struct ucred_ {
+                // What the guest is told (UCRED_SIZE bytes of it)...
                 pid_t_ pid;
                 uid_t_ uid;
                 uid_t_ gid;
+                // ...and when it was so, in ticks since boot, 0 if that is
+                // not known: a process that began later only has the number
+                // (ucred_process).
+                uint32_t seen;
             } unix_cred;
             struct ucred_ unix_peer_cred;
             bool unix_peer_cred_valid;
@@ -244,9 +258,11 @@ struct fd {
             // socket's AF_UNIX identity instead of the one the guest knows it
             // by. See fs/sock_ckpt.h.
             bool ckpt_hungup;
-            dword_t ip_mtu_discover;
-            dword_t ipv6_mtu_discover;
-            dword_t ipv6_mtu;
+            // The options of fs/sock/opttab.c's table that were set, and
+            // what of them a receive has to act on (enum sock_wants).
+            struct sockopt_kept *kept;
+            uint16_t kept_count;
+            uint16_t wants;
             bool ip_recverr;
             bool ipv6_recverr;
             int ipv6_recverr_fd;
@@ -276,8 +292,9 @@ struct fd {
             dword_t so_priority;
             dword_t so_mark;
             dword_t so_busy_poll;
+            dword_t so_busy_poll_budget;
+            bool so_prefer_busy_poll;
             bool so_no_check;
-            bool so_timestampns;
             // SO_INCOMING_CPU reports which CPU last received on this
             // socket. Linux answers -1 until one has, and AOK never steers by
             // CPU, so -1 is the honest and permanent answer -- a state real
@@ -489,6 +506,9 @@ struct fd {
             size_t text_len;
             _Atomic unsigned event_seen;
             struct list cgroup_link;
+            // The cgroup namespace it was opened in, a reference: that is whose
+            // rules a write is held to, whoever writes.
+            struct cgroup_namespace *cgroup_ns;
         } tmpfs;
         struct {
             // The node, packed by fs/proc/root.c's sysfs_encode_node.
@@ -742,6 +762,10 @@ struct fd_ops {
     // one beginning with '/' is shown whole ("/dmabuf:"). NULL when the type is
     // taken from stat.mode instead (sockets -> socket:, pipes -> pipe:).
     const char *anon_inode_class;
+
+    // What /proc/<pid>/fdinfo/<n> says of this kind of file, after the lines
+    // every file has. Called with a reference and no lock. NULL: nothing.
+    void (*show_fdinfo)(struct fd *fd, struct proc_data *buf);
 
     // Linux has no poll operation for this file, so epoll_ctl refuses it with
     // EPERM, though poll and select answer DEFAULT_POLLMASK (.poll =

@@ -6,7 +6,9 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#include "kernel/cgroup.h"
 #include "kernel/pid_ns.h"
+#include "kernel/time_ns.h"
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/fs.h"
@@ -14,6 +16,7 @@
 #include "fs/mem.h"
 #include "fs/proc.h"
 #include "fs/proc/net.h"
+#include "fs/inode.h"
 #include "fs/dev.h"
 #include "kernel/sysvipc.h"
 #include "fs/devices.h"
@@ -432,6 +435,9 @@ static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *bu
     // between two reads taken a moment apart. Carrying the real fraction
     // leaves the gap a whole second of room instead of whatever happens to
     // be left of the current one. (proc_uptime_clock asserts both halves.)
+    // The reader's time namespace moves uptime, and so the boot, by whole
+    // ticks here like everything else on this line.
+    btime.uptime_ticks += (uint64_t) (time_ns_uptime_offset() / 10000000);
     struct timespec uptime_ts = {
         .tv_sec = (time_t) (btime.uptime_ticks / 100),
         .tv_nsec = (long) (btime.uptime_ticks % 100) * 10000000L,   // a tick is 10 ms
@@ -688,7 +694,8 @@ DirectMap1G:           0 kB
 // ticks at USER_HZ. It printed "%lu.%lu" -- 12.05 s as "12.5", later than the
 // 12.10 read after it -- and the uptime a second time where the idle time goes.
 static int proc_show_uptime(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    unsigned long uptime = (unsigned long) get_uptime().uptime_ticks;
+    unsigned long uptime = (unsigned long) (get_uptime().uptime_ticks +
+            (uint64_t) (time_ns_uptime_offset() / 10000000));
     // The same ledger as /proc/stat's "cpu" line, so the two agree.
     unsigned long idle = (unsigned long) get_total_cpu_usage().idle_ticks;
     proc_printf(buf, "%lu.%02lu %lu.%02lu\n", uptime / 100, uptime % 100, idle / 100, idle % 100);
@@ -808,6 +815,13 @@ static int proc_readlink_self(struct proc_entry *UNUSED(entry), char *buf) {
     // The path resolver appends "/rest" itself, so the slash was never needed and
     // only corrupted readlink("/proc/self") for callers that parse the pid.
     snprintf(buf, MAX_PATH, "%d", current_pid_shown(current->pid));
+    return 0;
+}
+
+// The reader's own network: what it shows is in /proc/<pid>/net, for the network
+// of any process.
+static int proc_readlink_net(struct proc_entry *UNUSED(entry), char *buf) {
+    strcpy(buf, "self/net");
     return 0;
 }
 
@@ -1125,8 +1139,10 @@ int proc_show_mounts(struct proc_entry *entry, struct proc_data *buf) {
             proc_printf_comma(buf, &at_start, "nodev");
         if (mount->flags & MS_NOEXEC_)
             proc_printf_comma(buf, &at_start, "noexec");
-        if (mount->info && mount->info[0] != '\0') // Ensure it's not NULL and not empty.
-            proc_printf_comma(buf, &at_start, "%s", mount->info);
+        char shown[MOUNT_INFO_SHOWN_MAX];
+        const char *info = mount_info_shown(mount, shown, sizeof(shown));
+        if (info[0] != '\0')
+            proc_printf_comma(buf, &at_start, "%s", info);
         proc_printf(buf, " 0 0\n");
     }
     unlock(&mounts_lock);
@@ -1257,6 +1273,11 @@ int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf) {
         // the same directory. Linux: "229 39 254:3 /bp-src /tmp/bp-dst".
         const char *root = mount->bind_origin != NULL && !mount_is_devtmpfs_in_place(mount) ?
             mount->bind_prefix : "/";
+        // A cgroup2 mount shows a cgroup, and which one depends on where the
+        // reader's cgroup namespace has its root.
+        char cgroup_root_path[MAX_PATH + 1];
+        if (mount_cgroup_root_shown(mount, cgroup_root_path, sizeof(cgroup_root_path)))
+            root = cgroup_root_path;
         proc_print_escaped(buf, root[0] == '\0' ? "/" : root);
         proc_printf(buf, " ");
         proc_print_escaped(buf, point);
@@ -1279,8 +1300,10 @@ int proc_show_mountinfo(struct proc_entry *entry, struct proc_data *buf) {
         const char *source = mount_display_source(mount);
         proc_print_escaped(buf, source[0] == '\0' ? "/" : source);
         proc_printf(buf, " %s", mount->flags & MS_READONLY_ ? "ro" : "rw");
-        if (mount->info && mount->info[0] != '\0')
-            proc_printf(buf, ",%s", mount->info);
+        char shown[MOUNT_INFO_SHOWN_MAX];
+        const char *info = mount_info_shown(mount, shown, sizeof(shown));
+        if (info[0] != '\0')
+            proc_printf(buf, ",%s", info);
         proc_printf(buf, "\n");
     }
     unlock(&mounts_lock);
@@ -1305,6 +1328,11 @@ static int proc_kmsg_poll(struct proc_entry *UNUSED(entry), off_t off) {
     return kmsg_stream_poll((unsigned long) off);
 }
 
+static int proc_show_locks(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    file_locks_show(buf);
+    return 0;
+}
+
 // in alphabetical order
 struct proc_dir_entry proc_root_entries[] = {
     {"cgroups", .show = proc_show_cgroups},
@@ -1318,10 +1346,11 @@ struct proc_dir_entry proc_root_entries[] = {
     {"ish", S_IFDIR, .children = &proc_ish_children},
     {"kmsg", S_IFREG | 0400, .pread = proc_kmsg_pread, .poll = proc_kmsg_poll},
     {"loadavg", .show = proc_show_loadavg},
+    {"locks", .show = proc_show_locks},
     {"meminfo", .show = proc_show_meminfo},
     {"mountinfo", .show = proc_show_mountinfo},
     {"mounts", .show = proc_show_mounts},
-    {"net", S_IFDIR, .children = &proc_net_children},
+    {"net", S_IFLNK, .readlink = proc_readlink_net},
     {"modules", .show = proc_show_modules},
     {"partitions", .show = proc_show_partitions},
     {"self", S_IFLNK, .readlink = proc_readlink_self},
@@ -1445,7 +1474,6 @@ void proc_root_init(void) {
     proc_pid.parent = &proc_root;
 
     proc_ish_init(proc_find_entry(proc_root_entries, PROC_ROOT_LEN, "ish"));
-    proc_net_init(proc_find_entry(proc_root_entries, PROC_ROOT_LEN, "net"));
     proc_sys_init(proc_find_entry(proc_root_entries, PROC_ROOT_LEN, "sys"));
     proc_pid_init();
 }
@@ -1500,6 +1528,10 @@ enum sysfs_node_kind {
     sysfs_cgroup,
     sysfs_cgroup_unified,
     sysfs_cgroup_elogind,
+    sysfs_kernel,
+    sysfs_kernel_cgroup,
+    sysfs_kernel_cgroup_delegate,
+    sysfs_kernel_cgroup_features,
     sysfs_dev,
     sysfs_dev_block,
     sysfs_dev_char,
@@ -1694,6 +1726,11 @@ static const struct sysfs_node_desc sysfs_node_descs[] = {
     {sysfs_cache_line_size, sysfs_cache_index, "coherency_line_size", SYSFS_REG},
     {sysfs_cache_shared_map, sysfs_cache_index, "shared_cpu_map", SYSFS_REG},
     {sysfs_cache_shared_list, sysfs_cache_index, "shared_cpu_list", SYSFS_REG},
+
+    {sysfs_kernel, sysfs_root, "kernel", SYSFS_DIR},
+    {sysfs_kernel_cgroup, sysfs_kernel, "cgroup", SYSFS_DIR},
+    {sysfs_kernel_cgroup_delegate, sysfs_kernel_cgroup, "delegate", SYSFS_REG},
+    {sysfs_kernel_cgroup_features, sysfs_kernel_cgroup, "features", SYSFS_REG},
 
     {sysfs_cgroup, sysfs_fs, "cgroup", SYSFS_DIR},
     {sysfs_cgroup_unified, sysfs_cgroup, "unified", SYSFS_DIR},
@@ -2283,6 +2320,10 @@ static size_t sysfs_file_data(struct sysfs_node node, char *buf, size_t bufsize)
         case sysfs_possible:
         case sysfs_present:
             return sysfs_format_cpulist(buf, bufsize, 0, last_cpu);
+        case sysfs_kernel_cgroup_delegate:
+            return cgroup_show_delegate(buf, bufsize);
+        case sysfs_kernel_cgroup_features:
+            return cgroup2_show_features(buf, bufsize);
         case sysfs_kernel_max:
             return snprintf(buf, bufsize, "%d\n", last_cpu);
         case sysfs_offline:

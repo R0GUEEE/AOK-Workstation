@@ -179,7 +179,7 @@ struct timespec guest_clock_from_host(uint_t clock, struct timespec host) {
     int idx = guest_clock_index(clock);
     if (idx < 0)
         return host;                        // no boot origin: realtime, cpu clocks
-    return ns_to_timespec(guest_clock_rebase_ns(idx, timespec_to_ns(host)));
+    return ns_to_timespec(guest_clock_rebase_ns(idx, timespec_to_ns(host)) + time_ns_offset(clock));
 }
 
 struct timespec guest_clock_now(uint_t clock, clockid_t host_clock) {
@@ -188,6 +188,13 @@ struct timespec guest_clock_now(uint_t clock, clockid_t host_clock) {
         return timespec_now(host_clock);
     // The origin's own host clock, which is what host_clock is for every
     // caller that got it from clockid_to_real.
+    return ns_to_timespec(guest_clock_rebase_ns(
+        idx, timespec_to_ns(timespec_now(guest_clock_host_id[idx]))) + time_ns_offset(clock));
+}
+
+struct timespec guest_clock_machine_now(uint_t clock) {
+    int idx = guest_clock_index(clock);
+    assert(idx >= 0);
     return ns_to_timespec(guest_clock_rebase_ns(
         idx, timespec_to_ns(timespec_now(guest_clock_host_id[idx]))));
 }

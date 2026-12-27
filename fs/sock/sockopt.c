@@ -145,8 +145,20 @@ static int setsockopt_kept_socket(struct fd *sock, dword_t option, char *value, 
                 return _EPERM;
             sock->socket.so_busy_poll = v;
             break;
+        case SO_PREFER_BUSY_POLL_:
+            if (!current_capable(CAP_NET_ADMIN_) && v != 0)
+                return _EPERM;
+            sock->socket.so_prefer_busy_poll = v != 0;
+            break;
+        case SO_BUSY_POLL_BUDGET_:
+            // (Linux can be asked to set this one and not to say it.)
+            if (v > sock->socket.so_busy_poll_budget && (int_t) v > 0 && !current_capable(CAP_NET_ADMIN_))
+                return _EPERM;
+            if (v > 0xffff)
+                return _EINVAL;
+            sock->socket.so_busy_poll_budget = v;
+            break;
         case SO_NO_CHECK_: sock->socket.so_no_check = v != 0; break;
-        case SO_TIMESTAMPNS_: sock->socket.so_timestampns = v != 0; break;
         case SO_INCOMING_CPU_: sock->socket.so_incoming_cpu = v; break;
     }
     return 0;
@@ -277,26 +289,6 @@ static int setsockopt_netlink_level(struct fd *sock, dword_t option, char *value
             sock->socket.netlink_get_strict_chk = enabled;
         return 0;
     }
-    if (option == NETLINK_PKTINFO_) {
-        // sd-netlink sets this unconditionally when creating an
-        // rtnetlink manager socket and treats setsockopt failure as
-        // fatal ("Could not create manager: Protocol not available"),
-        // which sent systemd-resolved into a forever-retry loop that
-        // blocked the rest of boot on slow (amd64-on-arm64) hosts.
-        // Accepting it is safe now for two reasons, both load-bearing:
-        // (1) netlink_handle_sendmsg no longer discards unread acks of
-        // pipelined requests, which was the ACTUAL cause of the PID 1
-        // boot hang two earlier attempts at accepting this option ran
-        // into (loopback_setup fires three requests back-to-back and
-        // collects the acks in seq order; we were destroying all but
-        // the last), and (2) netlink_link_watch_thread delivers real
-        // multicast notifications to subscribed sockets, so a manager
-        // that goes on to wait for link/address change events isn't
-        // waiting on something structurally impossible. No PKTINFO
-        // cmsg is attached to messages (nothing needs it yet); the
-        // option itself is tracked-and-ignored like NETLINK_CAP_ACK.
-        return 0;
-    }
     return _ENOPROTOOPT;
 }
 
@@ -320,6 +312,10 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
     if (user_read(value_addr, value, value_len))
         return _EFAULT;
 
+    int table_err;
+    if (sockopt_table_set(sock, level, option, value, value_len, &table_err))
+        return table_err;
+
     if (level == IPPROTO_ICMPV6 && option == ICMP6_FILTER_) {
         if (value_len != sizeof(sock->socket.icmp6_filter))
             return _EINVAL;
@@ -327,24 +323,6 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             return _ENOPROTOOPT;
         memcpy(sock->socket.icmp6_filter, value, sizeof(sock->socket.icmp6_filter));
         sock->socket.icmp6_filter_valid = true;
-        return 0;
-    }
-    if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_) {
-        if (value_len < sizeof(dword_t))
-            return _EINVAL;
-        sock->socket.ip_mtu_discover = *(dword_t *) value;
-        return 0;
-    }
-    if (level == IPPROTO_IPV6 && option == IPV6_MTU_DISCOVER_) {
-        if (value_len < sizeof(dword_t))
-            return _EINVAL;
-        sock->socket.ipv6_mtu_discover = *(dword_t *) value;
-        return 0;
-    }
-    if (level == IPPROTO_IPV6 && option == IPV6_MTU_) {
-        if (value_len < sizeof(dword_t))
-            return _EINVAL;
-        sock->socket.ipv6_mtu = *(dword_t *) value;
         return 0;
     }
     if (level == IPPROTO_IP && option == IP_RECVERR_) {
@@ -488,7 +466,8 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
     if (level == SOL_SOCKET_ &&
             (option == SO_PRIORITY_ || option == SO_MARK_ ||
              option == SO_BUSY_POLL_ || option == SO_NO_CHECK_ ||
-             option == SO_TIMESTAMPNS_ || option == SO_INCOMING_CPU_)) {
+             option == SO_PREFER_BUSY_POLL_ || option == SO_BUSY_POLL_BUDGET_ ||
+             option == SO_INCOMING_CPU_)) {
         return setsockopt_kept_socket(sock, option, value, value_len);
     }
 
@@ -514,7 +493,7 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
     // that cannot do it, so callers already handle it. Turning them OFF, and
     // SO_PEEK_OFF's disabled value of -1, are accepted: they ask for nothing.
     if (level == SOL_SOCKET_ &&
-            (option == SO_ZEROCOPY_ || option == SO_TIMESTAMPING_ ||
+            (option == SO_ZEROCOPY_ || option == SO_TIMESTAMPING_ || option == SO_TIMESTAMPING_NEW_ ||
              option == SO_PEEK_OFF_)) {
         return setsockopt_promised_later(sock, option, value, value_len);
     }
@@ -643,6 +622,11 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
 #ifdef IP_BOUND_IF
         dword_t ifindex = *(dword_t *) value;
         setsockopt(sock->real_fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
+        // It is SO_BINDTODEVICE by number, and either says what the other set.
+        char name[IF_NAMESIZE] = "";
+        if (ifindex == 0 || host_ifname_by_index(ifindex, name) == NULL)
+            name[0] = '\0';
+        snprintf(sock->socket.so_bindtodevice, sizeof(sock->socket.so_bindtodevice), "%s", name);
 #endif
         return 0;
     }
@@ -705,9 +689,14 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         // it to IPv6-only mode.
         if (value_len < 1)
             return _EINVAL;
-        unsigned char host_val = value_len >= sizeof(dword_t)
-            ? (unsigned char) *(dword_t *) value
-            : *(unsigned char *) value;
+        int32_t asked = value_len >= sizeof(dword_t) ? *(int32_t *) value : *(unsigned char *) value;
+        if (option == IP_MULTICAST_LOOP_)
+            asked = asked != 0;
+        else if (asked == -1)
+            asked = 1;
+        if (asked < 0 || asked > 255)
+            return _EINVAL;
+        unsigned char host_val = (unsigned char) asked;
         int real_opt = option == IP_MULTICAST_TTL_ ? IP_MULTICAST_TTL : IP_MULTICAST_LOOP;
         (void) setsockopt(sock->real_fd, IPPROTO_IP, real_opt, &host_val, sizeof(host_val));
         return 0;
@@ -766,16 +755,6 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             return errno_map();
         return 0;
     }
-    // Outbound-interface selection (not membership): Linux specifies this by
-    // ip_mreqn.imr_ifindex or a local address, but the guest's view of
-    // "which interface" doesn't correspond to anything meaningful in iSH's
-    // single shared-host-interface model. Remain a no-op and let the OS pick
-    // a default interface for outbound multicast sends.
-    if ((level == IPPROTO_IP && option == IP_MULTICAST_IF_) ||
-            (level == IPPROTO_IPV6 && option == IPV6_MULTICAST_IF_)) {
-        return 0;
-    }
-
     int real_opt = sock_opt_to_real(option, level);
     if (real_opt < 0)
         // Linux reports an option the level does not recognise as
@@ -789,9 +768,25 @@ static int_t sys_setsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
     if (real_opt == 0)
         return _ENOPROTOOPT;
 
+    if (level == IPPROTO_TCP && (option == TCP_KEEPIDLE_ || option == TCP_KEEPINTVL_ || option == TCP_KEEPCNT_) &&
+            value_len >= sizeof(int32_t)) {
+        int32_t v = *(int32_t *) value;
+        if (v < 1 || v > (option == TCP_KEEPCNT_ ? 127 : 32767))
+            return _EINVAL;
+    }
+    // Linux reads an int and lets the rest be; the host wants its exact size.
+    // (IPV6_PKTINFO is a structure.)
+    if (level == IPPROTO_IPV6 && option != 50 && value_len > sizeof(int32_t))
+        value_len = sizeof(int32_t);
     int err = setsockopt(sock->real_fd, real_level, real_opt, value, value_len);
     if (err < 0)
         return errno_map();
+    // Remembered as well: the host's default for the first is not Linux's, and
+    // the others decide what recvmsg passes on.
+    if (value_len >= sizeof(int32_t) &&
+            ((level == IPPROTO_TCP && option == TCP_KEEPCNT_) || (level == IPPROTO_IP && option == IP_PKTINFO_) ||
+             (level == IPPROTO_IPV6 && option == IPV6_RECVPKTINFO_)))
+        (void) sockopt_keep(sock, level, option, *(int32_t *) value);
     return 0;
 }
 
@@ -828,8 +823,6 @@ bool sockopt_is_linux_soft_unsupported(dword_t level, dword_t option) {
         return false;
     switch (option) {
         case SO_PEERSEC_:
-        case SO_PASSSEC_:
-        case SO_PEERGROUPS_:
             return true;
     }
     return false;
@@ -854,6 +847,89 @@ static void netlink_timeo_get(struct fd *sock, dword_t option, enum guest_abi ab
     }
 }
 
+static bool sock_has_peer(struct fd *sock) {
+    struct sockaddr_storage peer;
+    socklen_t len = sizeof(peer);
+    return getpeername(sock->real_fd, (struct sockaddr *) &peer, &len) == 0;
+}
+
+// SO_MEMINFO: Linux's SK_MEMINFO_*. What is queued to be read and the two
+// limits; the rest is an allocator's bookkeeping, and there is none here.
+static void sock_meminfo(struct fd *sock, dword_t mem[9]) {
+    memset(mem, 0, 9 * sizeof(mem[0]));
+    int queued = 0, rcv = 212992, snd = 212992;
+    if (sock->real_fd >= 0) {
+        socklen_t len = sizeof(int);
+        (void) ioctl(sock->real_fd, FIONREAD, &queued);
+        (void) getsockopt(sock->real_fd, SOL_SOCKET, SO_RCVBUF, &rcv, &len);
+        len = sizeof(int);
+        (void) getsockopt(sock->real_fd, SOL_SOCKET, SO_SNDBUF, &snd, &len);
+    }
+    mem[0] = queued > 0 ? (dword_t) queued : 0;
+    mem[1] = sock->socket.so_rcvbuf_set ? sock->socket.so_rcvbuf : (dword_t) rcv;
+    mem[3] = sock->socket.so_sndbuf_set ? sock->socket.so_sndbuf : (dword_t) snd;
+}
+
+// The options that name the other end: SO_PEERNAME, SO_PEERPIDFD and
+// SO_PEERGROUPS.
+static int_t getsockopt_peer(fd_t sock_fd, struct fd *sock, dword_t option,
+        guest_addr_t value_addr, guest_addr_t len_addr, dword_t size) {
+    if (option == SO_PEERNAME_) {
+        int_t err = sys_getpeername_common(sock_fd, value_addr, len_addr);
+        if (err < 0)
+            return err;
+        // Unlike getpeername, a buffer larger than the name is refused.
+        dword_t len;
+        if (user_get(len_addr, len))
+            return _EFAULT;
+        if (user_put(len_addr, size))
+            return _EFAULT;
+        return len < size ? _EINVAL : 0;
+    }
+    struct ucred_ cred;
+    int err = unix_socket_finish_peer(sock);
+    if (err < 0 && err != _ENOTCONN)
+        return err;
+    if (sock->socket.domain != AF_LOCAL_ || !unix_socket_get_peer_cred(sock, &cred))
+        return _ENODATA;
+    if (option == SO_PEERPIDFD_) {
+        dword_t len = size < sizeof(fd_t) ? size : sizeof(fd_t);
+        struct fd *pidfd = ucred_pidfd(&cred);
+        if (IS_ERR(pidfd))
+            return PTR_ERR(pidfd);
+        fd_t f = f_install(pidfd, O_CLOEXEC_);
+        if (f < 0)
+            return f;
+        if (user_put(len_addr, len) || user_write(value_addr, &f, len)) {
+            f_close(f);
+            return _EFAULT;
+        }
+        return 0;
+    }
+    // The groups the process has now. (Linux's are of when the credential was
+    // taken, and outlive the process.)
+    struct task *task = ucred_process(&cred);
+    if (task == NULL)
+        return _ENODATA;
+    int_t res = 0;
+    dword_t len = task->ngroups * sizeof(uid_t_);
+    uid_t_ *groups = malloc(len != 0 ? len : 1);
+    if (groups == NULL)
+        res = _ENOMEM;
+    else
+        for (unsigned i = 0; i < len / sizeof(uid_t_); i++)
+            groups[i] = current_gid_shown(task->groups[i]);
+    task_ref_cnt_mod(task, -1);
+    if (res == 0 && user_put(len_addr, len))
+        res = _EFAULT;
+    if (res == 0 && size < len)
+        res = _ERANGE;
+    if (res == 0 && len != 0 && user_write(value_addr, groups, len))
+        res = _EFAULT;
+    free(groups);
+    return res;
+}
+
 static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t option,
         guest_addr_t value_addr, guest_addr_t len_addr, enum guest_abi abi) {
     STRACE("getsockopt(%d, %d, %d, %#llx, %#llx)", sock_fd, level, option,
@@ -874,7 +950,32 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         return _EFAULT;
     dword_t value_len = user_value_len;
 
-    if (sock->socket.net_emul && (level == IPPROTO_IP || level == IPPROTO_TCP ||
+    char kept[64];
+    dword_t kept_len;
+    int table_err;
+    if (level == SOL_SOCKET_ && (option == SO_PEERNAME_ || option == SO_PEERPIDFD_ || option == SO_PEERGROUPS_))
+        return getsockopt_peer(sock_fd, sock, option, value_addr, len_addr, user_value_len);
+    if (sockopt_table_get(sock, level, option, kept, &kept_len, &table_err)) {
+        if (table_err < 0)
+            return table_err;
+        sockopt_store_value(value, user_value_len, &value_len, kept, kept_len);
+    } else if (level == SOL_SOCKET_ && option == SO_MEMINFO_) {
+        dword_t mem[9];
+        sock_meminfo(sock, mem);
+        sockopt_store_value(value, user_value_len, &value_len, mem, sizeof(mem));
+    } else if (level == SOL_SOCKET_ && option == SO_ATTACH_FILTER_) {
+        // SO_GET_FILTER, by its other name: none is attached.
+        value_len = 0;
+    } else if (level == SOL_SOCKET_ && option == SO_BINDTOIFINDEX_) {
+        dword_t index = sock->socket.so_bindtodevice[0] == '\0' ? 0 :
+            host_ifindex_by_name(sock->socket.so_bindtodevice);
+        sockopt_store_value(value, user_value_len, &value_len, &index, sizeof(index));
+    } else if (level == IPPROTO_TCP && option == TCP_MAXSEG_ && sock->socket.tcp_maxseg == 0 &&
+            sock->socket.type == SOCK_STREAM_ && !sock_has_peer(sock)) {
+        // Before there is a connection to have one: TCP_MSS_DEFAULT.
+        dword_t mss = 536;
+        sockopt_store_value(value, user_value_len, &value_len, &mss, sizeof(mss));
+    } else if (sock->socket.net_emul && (level == IPPROTO_IP || level == IPPROTO_TCP ||
                 level == IPPROTO_UDP || level == IPPROTO_IPV6)) {
         // See the setsockopt side: these read as unset. An int for all but
         // TCP_INFO, which is a structure and reads all zero.
@@ -919,7 +1020,7 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             cred.uid = current_uid_shown(cred.uid);
         if (cred.gid != (uid_t_) -1)
             cred.gid = current_gid_shown(cred.gid);
-        sockopt_store_value(value, user_value_len, &value_len, &cred, sizeof(cred));
+        sockopt_store_value(value, user_value_len, &value_len, &cred, UCRED_SIZE);
     } else if (level == SOL_SOCKET_ && option == SO_PASSCRED_) {
         dword_t passcred;
         // Readable on every family, as Linux is: setsockopt accepts it
@@ -1012,16 +1113,8 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             return _ENOPROTOOPT;
         sockopt_store_value(value, user_value_len, &value_len,
                 sock->socket.icmp6_filter, sizeof(sock->socket.icmp6_filter));
-    } else if (level == IPPROTO_IP && option == IP_MTU_DISCOVER_) {
-        dword_t mtu_discover = sock->socket.ip_mtu_discover;
-        sockopt_store_value(value, user_value_len, &value_len, &mtu_discover, sizeof(mtu_discover));
-    } else if (level == IPPROTO_IPV6 && option == IPV6_MTU_DISCOVER_) {
-        dword_t mtu_discover = sock->socket.ipv6_mtu_discover;
-        sockopt_store_value(value, user_value_len, &value_len, &mtu_discover, sizeof(mtu_discover));
-    } else if (level == IPPROTO_IPV6 && option == IPV6_MTU_) {
-        dword_t mtu = sock->socket.ipv6_mtu;
-        sockopt_store_value(value, user_value_len, &value_len, &mtu, sizeof(mtu));
-    } else if (level == IPPROTO_IP && option == IP_MTU_) {
+    } else if ((level == IPPROTO_IP && option == IP_MTU_) ||
+            (level == IPPROTO_IPV6 && option == IPV6_MTU_ && sock->socket.domain == AF_INET6_)) {
         // Linux-only read of the connected socket's current path MTU
         // (ENOTCONN when unconnected); Darwin has no equivalent, and letting
         // it fall through to EINVAL broke systemd-resolved: its
@@ -1037,9 +1130,12 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         if (getpeername(sock->real_fd, (struct sockaddr *) &peer, &peer_len) < 0)
             return _ENOTCONN;
         dword_t mtu = 1500;
+        int64_t less = 0;
+        if (level == IPPROTO_IPV6 && sockopt_kept_value(sock, level, option, &less) && less != 0 && less < mtu)
+            mtu = (dword_t) less;
         sockopt_store_value(value, user_value_len, &value_len, &mtu, sizeof(mtu));
     } else if (level == SOL_SOCKET_ &&
-               (option == SO_ZEROCOPY_ || option == SO_TIMESTAMPING_ ||
+               (option == SO_ZEROCOPY_ || option == SO_TIMESTAMPING_ || option == SO_TIMESTAMPING_NEW_ ||
                 option == SO_PEEK_OFF_)) {
         // setsockopt refuses to turn these on (see there), so the answer is
         // always the off value -- 0, and -1 for the peek offset, which is how
@@ -1047,6 +1143,12 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         // that reads back what it set is entitled to a number, not EINVAL.
         dword_t v = option == SO_PEEK_OFF_ ? sock->socket.so_peek_off : 0;
         sockopt_store_value(value, user_value_len, &value_len, &v, sizeof(v));
+    } else if (level == SOL_SOCKET_ && option == SO_NETNS_COOKIE_) {
+        // A number for the socket's network namespace that no other has.
+        if (user_value_len != sizeof(qword_t))
+            return _EINVAL;
+        qword_t cookie = sock->socket.net_ns != NULL ? sock->socket.net_ns->inode : 1;
+        sockopt_store_value(value, user_value_len, &value_len, &cookie, sizeof(cookie));
     } else if (level == IPPROTO_IP && option == IP_RETOPTS_) {
         dword_t retopts = sock->socket.ip_retopts;
         sockopt_store_value(value, user_value_len, &value_len, &retopts, sizeof(retopts));
@@ -1101,8 +1203,8 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         sockopt_store_value(value, user_value_len, &value_len, &socket_error, sizeof(socket_error));
     } else if (level == SOL_SOCKET_ &&
             (option == SO_PRIORITY_ || option == SO_MARK_ ||
-             option == SO_BUSY_POLL_ || option == SO_NO_CHECK_ ||
-             option == SO_TIMESTAMPNS_ || option == SO_INCOMING_CPU_)) {
+             option == SO_BUSY_POLL_ || option == SO_NO_CHECK_ || option == SO_PREFER_BUSY_POLL_ ||
+             option == SO_INCOMING_CPU_)) {
         // The remembered value, as set above. These have no Darwin knob to
         // read back from, so this IS the state.
         dword_t v = 0;
@@ -1110,8 +1212,8 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             case SO_PRIORITY_: v = sock->socket.so_priority; break;
             case SO_MARK_: v = sock->socket.so_mark; break;
             case SO_BUSY_POLL_: v = sock->socket.so_busy_poll; break;
+            case SO_PREFER_BUSY_POLL_: v = sock->socket.so_prefer_busy_poll; break;
             case SO_NO_CHECK_: v = sock->socket.so_no_check; break;
-            case SO_TIMESTAMPNS_: v = sock->socket.so_timestampns; break;
             case SO_INCOMING_CPU_: v = sock->socket.so_incoming_cpu; break;
         }
         sockopt_store_value(value, user_value_len, &value_len, &v, sizeof(v));
@@ -1246,6 +1348,14 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
             memcpy(&raw, value, sizeof(raw));
             int norm = raw != 0;
             memcpy(value, &norm, sizeof(norm));
+        }
+        // The system's own hop limit, which Linux names.
+        if (level == IPPROTO_IPV6 && option == IPV6_UNICAST_HOPS_ && value_len == sizeof(int)) {
+            int hops;
+            memcpy(&hops, value, sizeof(hops));
+            if (hops == -1)
+                hops = 64;
+            memcpy(value, &hops, sizeof(hops));
         }
     }
 

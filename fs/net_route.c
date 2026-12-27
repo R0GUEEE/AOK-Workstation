@@ -254,32 +254,62 @@ static uint32_t route_sockaddr_ipv4(const struct sockaddr *sa) {
     return addr_be;
 }
 
-static size_t host_default_gateways_collect(struct host_default_gateway *out, size_t cap) {
-    int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY};
+// The host's routes through a router, for one family: a buffer to free, and its
+// length. NULL when there are none to be had.
+static char *host_gateway_routes(int family, size_t *len_out) {
+    int mib[6] = {CTL_NET, PF_ROUTE, 0, family, NET_RT_FLAGS, RTF_GATEWAY};
     char *buf = NULL;
-    size_t len = 0;
     for (int attempt = 0;; attempt++) {
         size_t want = 0;
         if (sysctl(mib, 6, NULL, &want, NULL, 0) != 0 || want == 0) {
             free(buf);
-            return 0;
+            return NULL;
         }
         // Routes can appear between sizing the table and reading it.
         want += want / 4 + 512;
         char *grown = realloc(buf, want);
         if (grown == NULL) {
             free(buf);
-            return 0;
+            return NULL;
         }
         buf = grown;
-        len = want;
-        if (sysctl(mib, 6, buf, &len, NULL, 0) == 0)
-            break;
+        *len_out = want;
+        if (sysctl(mib, 6, buf, len_out, NULL, 0) == 0)
+            return buf;
         if (errno != ENOMEM || attempt == 2) {
             free(buf);
-            return 0;
+            return NULL;
         }
     }
+}
+
+// The addresses of the routing message at `off`, which ends at `end`.
+static void route_message_addresses(const char *buf, size_t off, size_t end, const struct sockaddr *sas[RTAX_MAX]) {
+    const struct rt_msghdr *rtm = (const struct rt_msghdr *) (buf + off);
+    size_t sa_off = off + sizeof(*rtm);
+    for (int i = 0; i < RTAX_MAX; i++) {
+        if (!(rtm->rtm_addrs & (1 << i)))
+            continue;
+        if (sa_off >= end)
+            break;
+        const struct sockaddr *sa = (const struct sockaddr *) (buf + sa_off);
+        // Each sockaddr is padded to a 4-byte boundary, and an empty one
+        // still takes 4 bytes.
+        size_t step = sa->sa_len > 0
+            ? 1 + (((size_t) sa->sa_len - 1) | (sizeof(uint32_t) - 1))
+            : sizeof(uint32_t);
+        if (sa_off + step > end)
+            break;
+        sas[i] = sa;
+        sa_off += step;
+    }
+}
+
+static size_t host_default_gateways_collect(struct host_default_gateway *out, size_t cap) {
+    size_t len = 0;
+    char *buf = host_gateway_routes(AF_INET, &len);
+    if (buf == NULL)
+        return 0;
 
     size_t count = 0;
     size_t off = 0;
@@ -291,23 +321,7 @@ static size_t host_default_gateways_collect(struct host_default_gateway *out, si
         if (rtm->rtm_version == RTM_VERSION &&
                 (rtm->rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY)) {
             const struct sockaddr *sas[RTAX_MAX] = {0};
-            size_t sa_off = off + sizeof(*rtm);
-            for (int i = 0; i < RTAX_MAX; i++) {
-                if (!(rtm->rtm_addrs & (1 << i)))
-                    continue;
-                if (sa_off >= end)
-                    break;
-                const struct sockaddr *sa = (const struct sockaddr *) (buf + sa_off);
-                // Each sockaddr is padded to a 4-byte boundary, and an empty one
-                // still takes 4 bytes.
-                size_t step = sa->sa_len > 0
-                    ? 1 + (((size_t) sa->sa_len - 1) | (sizeof(uint32_t) - 1))
-                    : sizeof(uint32_t);
-                if (sa_off + step > end)
-                    break;
-                sas[i] = sa;
-                sa_off += step;
-            }
+            route_message_addresses(buf, off, end, sas);
             const struct sockaddr *dst = sas[RTAX_DST];
             const struct sockaddr *gateway = sas[RTAX_GATEWAY];
             const struct sockaddr *mask = sas[RTAX_NETMASK];
@@ -537,4 +551,127 @@ void host_route_table_free(struct host_route_table *table) {
     free(table->entries);
     table->entries = NULL;
     table->count = 0;
+}
+
+#if defined(__APPLE__)
+// The IPv6 default route the host uses for anything without a scope of its own:
+// the others are each for one interface (RTF_IFSCOPE), which Linux has no
+// counterpart for and a guest could not use.
+static bool host_default_gateway6(struct host_route6 *route) {
+    size_t len = 0;
+    char *buf = host_gateway_routes(AF_INET6, &len);
+    if (buf == NULL)
+        return false;
+    bool found = false;
+    for (size_t off = 0; !found && off + sizeof(struct rt_msghdr) <= len; ) {
+        const struct rt_msghdr *rtm = (const struct rt_msghdr *) (buf + off);
+        if (rtm->rtm_msglen < sizeof(*rtm) || off + rtm->rtm_msglen > len)
+            break;
+        size_t end = off + rtm->rtm_msglen;
+        if (rtm->rtm_version == RTM_VERSION && !(rtm->rtm_flags & RTF_IFSCOPE) &&
+                (rtm->rtm_flags & (RTF_UP | RTF_GATEWAY)) == (RTF_UP | RTF_GATEWAY)) {
+            const struct sockaddr *sas[RTAX_MAX] = {0};
+            route_message_addresses(buf, off, end, sas);
+            const struct sockaddr_in6 *dst = (const struct sockaddr_in6 *) sas[RTAX_DST];
+            const struct sockaddr_in6 *gateway = (const struct sockaddr_in6 *) sas[RTAX_GATEWAY];
+            const struct sockaddr *mask = sas[RTAX_NETMASK];
+            // A mask of nothing is an empty sockaddr.
+            if (dst != NULL && dst->sin6_len >= sizeof(*dst) && dst->sin6_family == AF_INET6 &&
+                    IN6_IS_ADDR_UNSPECIFIED(&dst->sin6_addr) && (mask == NULL || mask->sa_len == 0) &&
+                    gateway != NULL && gateway->sin6_len >= sizeof(*gateway) && gateway->sin6_family == AF_INET6) {
+                route->ifindex = rtm->rtm_index;
+                route->has_gateway = true;
+                memcpy(route->gateway, &gateway->sin6_addr, sizeof(route->gateway));
+                // The host keeps a link-local address's interface inside it.
+                if (IN6_IS_ADDR_LINKLOCAL(&gateway->sin6_addr))
+                    route->gateway[2] = route->gateway[3] = 0;
+                found = host_ifname_by_index(route->ifindex, route->ifname) != NULL;
+            }
+        }
+        off = end;
+    }
+    free(buf);
+    return found;
+}
+#else
+static bool host_default_gateway6(struct host_route6 *route) {
+    FILE *routes = fopen("/proc/net/ipv6_route", "r");
+    if (routes == NULL)
+        return false;
+    char line[256];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), routes) != NULL) {
+        char dst[33], hop[33], name[IFNAMSIZ];
+        unsigned prefix, flags;
+        if (sscanf(line, "%32s %x %*s %*s %32s %*s %*s %*s %x %15s", dst, &prefix, hop, &flags, name) != 5 ||
+                prefix != 0 || (flags & 3) != 3)
+            continue;
+        for (int i = 0; i < 16; i++) {
+            unsigned byte = 0;
+            sscanf(hop + i * 2, "%2x", &byte);
+            route->gateway[i] = (uint8_t) byte;
+        }
+        snprintf(route->ifname, sizeof(route->ifname), "%s", name);
+        route->ifindex = host_ifindex_by_name(name);
+        route->has_gateway = found = true;
+    }
+    fclose(routes);
+    return found;
+}
+#endif
+
+int host_route6_collect(struct host_route6 **out, size_t *count_out) {
+    struct ifaddrs *addrs;
+    if (host_ifaddrs_get(&addrs) != 0)
+        return -1;
+    size_t cap = 1, count = 0; // (one for the default route)
+    for (const struct ifaddrs *at = addrs; at != NULL; at = at->ifa_next)
+        cap += 2;
+    struct host_route6 *routes = calloc(cap, sizeof(*routes));
+    if (routes == NULL) {
+        freeifaddrs(addrs);
+        return -1;
+    }
+    for (const struct ifaddrs *at = addrs; at != NULL; at = at->ifa_next) {
+        if (at->ifa_name == NULL || at->ifa_addr == NULL || at->ifa_addr->sa_family != AF_INET6 ||
+                !(at->ifa_flags & IFF_UP))
+            continue;
+        const struct in6_addr *addr = &((const struct sockaddr_in6 *) at->ifa_addr)->sin6_addr;
+        uint8_t prefix = 128, network[16];
+        memcpy(network, addr, sizeof(network));
+        if (IN6_IS_ADDR_LINKLOCAL(addr))
+            network[2] = network[3] = 0;
+        struct host_route6 local = {.prefix_len = 128, .local = true, .ifindex = host_ifindex_by_name(at->ifa_name)};
+        snprintf(local.ifname, sizeof(local.ifname), "%s", at->ifa_name);
+        memcpy(local.destination, network, sizeof(network));
+        if (at->ifa_netmask != NULL) {
+            const uint8_t *mask = (const uint8_t *) &((const struct sockaddr_in6 *) at->ifa_netmask)->sin6_addr;
+            prefix = 0;
+            for (int i = 0; i < 16; i++) {
+                prefix += (uint8_t) __builtin_popcount(mask[i]);
+                network[i] &= mask[i];
+            }
+        }
+        if (prefix < 128) {
+            struct host_route6 connected = local;
+            connected.local = false;
+            connected.prefix_len = prefix;
+            memcpy(connected.destination, network, sizeof(network));
+            // Two addresses of one interface can be on one network.
+            bool again = false;
+            for (size_t i = 0; i < count; i++)
+                again = again || (!routes[i].local && routes[i].prefix_len == prefix &&
+                        routes[i].ifindex == connected.ifindex && memcmp(routes[i].destination, network, 16) == 0);
+            if (!again)
+                routes[count++] = connected;
+        }
+        routes[count++] = local;
+    }
+    freeifaddrs(addrs);
+    struct host_route6 gateway = {0};
+    if (host_default_gateway6(&gateway))
+        routes[count++] = gateway;
+    *out = routes;
+    *count_out = count;
+    return 0;
 }

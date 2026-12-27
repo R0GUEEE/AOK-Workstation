@@ -2576,6 +2576,7 @@ const struct fs_ops cgroup2fs = {
     .name = "cgroup2", .magic = 0x63677270,
     .mount = tmpfs_mount,
     .umount = tmpfs_umount,
+    .remount = cgroup2_remount,
     .statfs = cgroupfs_statfs,
     .open = tmpfs_open,
     .close = tmpfs_close,

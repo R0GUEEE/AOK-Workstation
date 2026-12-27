@@ -31,6 +31,10 @@ struct proc_entry {
     unsigned mm_gen;
 };
 
+struct fd;
+struct mount;
+struct task;
+
 struct proc_data {
     char *data;
     size_t size;
@@ -43,6 +47,8 @@ struct proc_data {
 struct proc_dir_entry {
     const char *name;
     mode_t_ mode;
+    // The permission bits, for an entry whose bits depend on what it is about.
+    mode_t_ (*getmode)(struct proc_entry *entry);
     
     // file with dynamic name
     void (*getname)(struct proc_entry *entry, char *buf);
@@ -90,11 +96,21 @@ struct proc_dir_entry {
     // same way (mm_access, proc_fd_access_allowed), so another user's process
     // shows its status and cmdline but not its memory map or its files.
     bool ptrace_read;
+    // Root's, though it is in a process's directory: /proc/<pid>/net's files
+    // are the network's, not the process's.
+    bool of_root;
 };
 
 // The gate described at ptrace_read, for the task an entry names. True when
 // the task is gone: the entry's own handler reports that.
 bool proc_entry_may_read(struct proc_entry *entry);
+
+// A process may always list its own /proc/<pid>/fd and name its own threads,
+// whoever the files belong to (Linux's proc_fd_permission and
+// proc_tid_comm_permission): they are root's while it is undumpable. For a
+// caller the mode has refused.
+bool proc_permits_own(struct mount *mount, const char *path, struct fd *fd);
+bool proc_pid_permits_own(const struct proc_dir_entry *meta, const struct proc_dir_entry *parent);
 
 struct proc_children {
     size_t count;
@@ -120,10 +136,24 @@ bool proc_ns_fd_link(struct fd *fd, char *buf, size_t size);
 // as kernel/checkpoint.c rebuilds one. ERR_PTR on an unknown kind.
 struct fd *proc_ns_fd_initial(unsigned nstype);
 
+// The task an entry is about, a reference for proc_put_task: a zombie too, NULL
+// when its number is another's by now.
+struct task *proc_get_task(struct proc_entry *entry);
+void proc_put_task(struct task *task);
+
+// A "KEY:" line with one of a task's ids in each pid namespace from the
+// reader's down to the task's own.
+void proc_show_ns_ids(struct proc_data *buf, const char *key, struct task *task, pid_t_ id);
+
+// /proc/<pid>/net, which /proc/net is a link to the reader's own of.
+extern struct proc_children proc_net_children;
+bool proc_net_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry);
+// Fills in the directory whose contents they are.
+void proc_net_init(struct proc_dir_entry *net_dir);
+
 extern struct proc_dir_entry proc_root;
 extern struct proc_dir_entry proc_pid;
 extern struct proc_children proc_ish_children;
-extern struct proc_children proc_net_children;
 extern struct proc_children proc_sys_children;
 extern struct proc_dir_entry proc_root_entries[];
 
@@ -164,7 +194,6 @@ struct proc_dir_entry *proc_children_find(struct proc_children *children, const 
 void proc_root_init(void);
 void proc_pid_init(void);
 void proc_ish_init(struct proc_dir_entry *root_entry);
-void proc_net_init(struct proc_dir_entry *root_entry);
 void proc_sys_init(struct proc_dir_entry *root_entry);
 
 #endif

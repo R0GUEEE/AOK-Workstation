@@ -295,6 +295,21 @@ int generic_fstat(struct fd *fd, struct statbuf *stat) {
     return err;
 }
 
+void fd_identity(struct fd *fd, uint64_t *ino, dev_t_ *dev) {
+    *ino = 0;
+    *dev = 0;
+    struct statbuf stat;
+    if (fd->mount == NULL && !fd_is_opath_link(fd) && !fd_is_opath_held(fd))
+        return;
+    if (fd->mount != NULL && fd->mount->fs->may_block) {
+        *ino = fd->inode != NULL ? fd->inode->number : 0;
+        *dev = mount_dev(fd->mount);
+    } else if (generic_fstat(fd, &stat) >= 0) {
+        *ino = stat.inode;
+        *dev = (dev_t_) stat.dev;
+    }
+}
+
 static int stat_normalized(char *path, struct statbuf *stat, bool *is_mount_root, int *mnt_id);
 
 int generic_statat_full(struct fd *at, const char *path_raw, struct statbuf *stat, int flags,

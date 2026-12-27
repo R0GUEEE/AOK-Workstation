@@ -599,6 +599,8 @@ static int ckpt_restore_task_(FILE *f, const struct ckpt_header *h,
     __atomic_store_n(&current->seccomp_mode, (int) rec->seccomp_mode, __ATOMIC_RELEASE);
     // The whole process's, so every thread's record carries the same value.
     atomic_store(&current->group->undumpable, rec->undumpable != 0);
+    atomic_store(&current->group->exec_in_user_ns, rec->exec_in_user_ns != 0);
+    atomic_store(&current->group->coredump_filter_diff, rec->coredump_filter_diff);
     // As with undumpable, every thread's record carries the process's value.
     lock(&current->group->lock, 0);
     current->group->personality = rec->personality;

@@ -319,8 +319,8 @@ can calibrate.
 booted or which chroot you are standing in. A process can ask for a mount table,
 a user namespace, a pid namespace and a network of its own (all four arrived in
 559, and a sandbox like bubblewrap is built from them), but that network reaches
-no further than loopback and a veth pair to another sandbox, there are no cgroup
-namespaces, and nothing container-shaped works. This is architectural, not a
+no further than loopback and a veth pair to another sandbox, and so nothing
+container-shaped works. This is architectural, not a
 missing feature; Chapter 21 shows the one place it is an advantage, and Chapter
 41 is honest about the rest.
 

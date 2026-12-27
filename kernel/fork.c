@@ -14,6 +14,7 @@
 #include "kernel/mnt_ns.h"
 #include "kernel/user_ns.h"
 #include "kernel/pid_ns.h"
+#include "kernel/time_ns.h"
 #include "fs/proc.h"
 #include "util/sync.h"
 #include <string.h>
@@ -38,8 +39,8 @@
 #define CLONE_CHILD_SETTID_ 0x01000000
 // Time namespaces. Note the value: 0x80 lies INSIDE CSIGNAL, so plain
 // clone(2) cannot express this flag at all -- its low byte is the exit
-// signal. Only unshare(2) and clone3(2) can ask for one, which is why this
-// appears in sys_unshare's flag sets and not in the clone path's.
+// signal. Only unshare(2) and clone3(2) can ask for one, and clone3 hands it
+// on apart from the rest (sys_clone_common_'s new_time).
 #define CLONE_NEWTIME_ 0x00000080
 #define CLONE_NEWCGROUP_ 0x02000000
 #define CLONE_NEWUTS_ 0x04000000
@@ -56,19 +57,10 @@
 #define IMPLEMENTED_FLAGS (CLONE_VM_|CLONE_FILES_|CLONE_FS_|CLONE_SIGHAND_|CLONE_SYSVSEM_|CLONE_VFORK_|CLONE_THREAD_|\
         CLONE_SETTLS_|CLONE_CHILD_SETTID_|CLONE_PARENT_SETTID_|CLONE_CHILD_CLEARTID_|CLONE_DETACHED_|CLONE_PARENT_|\
         CLONE_PIDFD_|CLONE_IO_|CLONE_NEWUTS_|CLONE_NEWIPC_|CLONE_NEWNS_|CLONE_NEWUSER_|CLONE_NEWPID_|\
-        CLONE_NEWNET_|CLONE_UNTRACED_)
+        CLONE_NEWNET_|CLONE_NEWCGROUP_|CLONE_UNTRACED_)
 // CLONE_UNTRACED keeps the child from a tracer that follows children (below);
 // with no tracer there is nothing for it to do. LeakSanitizer starts the
 // process that inspects its caller with it.
-// The remaining namespace flags are recognized but never implemented (no
-// mount/user/pid/cgroup/net namespaces; UTS and IPC are real, see kernel/uts.h
-// and kernel/ipc_ns.h).
-// Handled separately from IMPLEMENTED_FLAGS below so they get the errno real
-// Linux gives an unprivileged caller (EPERM: creating a new namespace needs
-// CAP_SYS_ADMIN/CAP_SYS_USER_NS) instead of the generic "unrecognized flag"
-// EINVAL -- callers that already fall back when they lack namespace privilege
-// need to see that, not a malformed-argument error.
-#define CLONE_NEW_FLAGS_ (CLONE_NEWCGROUP_)
 
 static struct tgroup *tgroup_copy(struct tgroup *old_group) {
     struct tgroup *group = malloc(sizeof(struct tgroup));
@@ -168,7 +160,7 @@ static void pid_ns_forget_init(struct pid_namespace *ns, pid_t_ pid) {
 }
 
 static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest_addr_t ptid_addr,
-        guest_addr_t tls_addr, guest_addr_t ctid_addr) {
+        guest_addr_t tls_addr, guest_addr_t ctid_addr, bool new_time, struct cgroup *into) {
     task->vfork = NULL;
     if (stack != 0) {
         task->cpu.esp = (addr_t) stack;
@@ -184,7 +176,7 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
 
     int err;
     uint64_t cgroup_kills;
-    if ((err = cgroup_fork_begin(task, &cgroup_kills)) < 0)
+    if ((err = cgroup_fork_begin(task, into, &cgroup_kills)) < 0)
         return err; // task->mm and the rest are still the parent's, as below
     struct mm *mm = task->mm;
     if (flags & CLONE_VM_) {
@@ -229,6 +221,7 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
             goto fail_free_fs;
         }
         user_ns_enter(task, ns);
+        atomic_store(&task->group->exec_in_user_ns, false);
         err = _ENOMEM;
     } else {
         task->user_ns = user_ns_retain(current->user_ns);
@@ -280,6 +273,35 @@ static int copy_task(struct task *task, dword_t flags, guest_addr_t stack, guest
             goto fail_free_fs;
     } else {
         task->net_ns = net_ns_retain(current->net_ns);
+    }
+
+    // The parent's cgroup namespace, or with CLONE_NEWCGROUP one whose root is
+    // the cgroup the child starts in.
+    if (flags & CLONE_NEWCGROUP_) {
+        task->cgroup_ns = cgroup_ns_new(task->user_ns, into);
+        if (task->cgroup_ns == NULL)
+            goto fail_free_fs;
+    } else {
+        task->cgroup_ns = cgroup_ns_retain(current->cgroup_ns);
+    }
+
+    // The time namespace the parent's children are made in, or with
+    // CLONE_NEWTIME a new one with the same offsets (kernel/time_ns.h). A
+    // child in its parent's address space is in its parent's namespace still,
+    // and enters the other when it execs.
+    {
+        struct time_namespace *set_aside = new_time ?
+            time_ns_new(time_ns_for_children(current), task->user_ns) :
+            time_ns_retain(current->time_ns_for_children);
+        if (new_time && set_aside == NULL)
+            goto fail_free_fs;
+        if (set_aside != NULL && !(flags & CLONE_VM_)) {
+            time_ns_settle(set_aside);
+            task->time_ns = set_aside;
+        } else {
+            task->time_ns = time_ns_retain(current->time_ns);
+            task->time_ns_for_children = set_aside;
+        }
     }
 
     // The parent's mount namespace, or with CLONE_NEWNS a copy of its tree
@@ -538,7 +560,14 @@ fail_free_fs:
     task->pid_ns = NULL;
     struct net_namespace *dead_net_early = task->net_ns;
     task->net_ns = NULL;
+    struct cgroup_namespace *dead_cgroup_early = task->cgroup_ns;
+    task->cgroup_ns = NULL;
+    struct time_namespace *dead_time_early = task->time_ns, *dead_time_aside_early = task->time_ns_for_children;
+    task->time_ns = task->time_ns_for_children = NULL;
     unlock(&task->general_lock);
+    time_ns_release(dead_time_early);
+    time_ns_release(dead_time_aside_early);
+    cgroup_ns_release(dead_cgroup_early);
     net_ns_release(dead_net_early);
     fs_info_release(dead_fs);
     mnt_ns_release(dead_mnt_early);
@@ -606,6 +635,10 @@ void task_never_ran_destroy(struct task *task) {
     task->pid_ns = NULL;
     struct net_namespace *dead_net = task->net_ns;
     task->net_ns = NULL;
+    struct cgroup_namespace *dead_cgroup = task->cgroup_ns;
+    task->cgroup_ns = NULL;
+    struct time_namespace *dead_time = task->time_ns, *dead_time_aside = task->time_ns_for_children;
+    task->time_ns = task->time_ns_for_children = NULL;
     struct fdtable *dead_files = task->files;
     task->files = NULL;
     struct mm *dead_mm = task->mm;
@@ -643,6 +676,9 @@ void task_never_ran_destroy(struct task *task) {
     pid_ns_forget_init(dead_pid, task->pid);
     pid_ns_release(dead_pid);
     net_ns_release(dead_net);
+    cgroup_ns_release(dead_cgroup);
+    time_ns_release(dead_time);
+    time_ns_release(dead_time_aside);
     if (dead_files != NULL)
         fdtable_release(dead_files);
     if (dead_mm != NULL)
@@ -699,40 +735,22 @@ static void vfork_info_release(struct vfork_info *vfork) {
 }
 
 static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
-        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand);
+        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand, bool new_time, struct cgroup *into);
 
-// plain clone(2) has no way to ask for it
+// plain clone(2) has no way to ask for the last three
 static dword_t sys_clone_common_wrap(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
         guest_addr_t tls, guest_addr_t ctid) {
-    return sys_clone_common_(flags, stack, ptid, tls, ctid, false);
+    return sys_clone_common_(flags, stack, ptid, tls, ctid, false, false, NULL);
 }
 
 static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t ptid,
-        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand) {
+        guest_addr_t tls, guest_addr_t ctid, bool clear_sighand, bool new_time, struct cgroup *into) {
     STRACE("clone(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", flags, stack, ptid, tls, ctid);
-    // A namespace this kernel does not have: EINVAL, Linux's own answer for a
-    // namespace type it was built without. NOT ENOSYS, although unshare says
-    // ENOSYS for the same flags (sys_unshare): each entry point's errno is the
-    // one its consumers read as "no sandbox here, carry on". systemd forks its
-    // generator sandbox with raw_clone(SIGCHLD|CLONE_NEWNS) and falls back to
-    // running the generators directly on EPERM/EACCES/EINVAL -- anything else
-    // is fatal, and PID 1 froze at "Failed to start up manager" when 557 made
-    // this ENOSYS (81e0abdb7). Its unshare(CLONE_NEWNS) path instead accepts
-    // EPERM/EACCES/EOPNOTSUPP/ENOSYS and not EINVAL, which is why unshare
-    // keeps ENOSYS. EPERM, the pre-557 answer, read as "you may not" to a root
-    // caller who may. tests/manual/namespace_errno.c holds both rules.
-    // (That history is CLONE_NEWNS's, which is real now; the rule stands for
-    // the kinds that are not.)
-    // (CLONE_NEWTIME is clone3/unshare-only: in clone its bit is part of the
-    // exit signal.)
-    // (Mount namespaces are real since 559, kernel/mnt_ns.h, so systemd's
-    // generator sandbox now gets one.)
-    if (flags & CLONE_NEW_FLAGS_)
-        return _EINVAL;
     // Creating any namespace but a user namespace needs CAP_SYS_ADMIN in
     // the caller's own user namespace -- or comes with a new user namespace,
     // in which the child holds it.
-    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_)) &&
+    if (((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_ |
+                    CLONE_NEWCGROUP_)) || new_time) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
     // A user namespace is a credential of the whole process and of nobody
@@ -827,7 +845,7 @@ static dword_t sys_clone_common_(dword_t flags, guest_addr_t stack, guest_addr_t
         task->parent = current->parent;
         unlock(&pids_lock);
     }
-    int err = copy_task(task, flags, stack, ptid, tls, ctid);
+    int err = copy_task(task, flags, stack, ptid, tls, ctid, new_time, into);
     if (err < 0) {
         // FIXME: there is a window between task_create_ and task_destroy where
         // some other thread could get a pointer to the task.
@@ -1090,7 +1108,7 @@ struct task *task_fork_for_exec(void) {
     // until its SIGCHLD handler reaps, so with no exit signal the child
     // finished, became a zombie, and the parent slept forever: the shell
     // printed the output of its first external command and then hung.
-    int err = copy_task(task, SIGCHLD_, 0, 0, 0, 0);
+    int err = copy_task(task, SIGCHLD_, 0, 0, 0, 0, false, NULL);
     if (err < 0) {
         complex_lockt(&pids_lock, 0);
         task_destroy(task, 3);
@@ -1129,8 +1147,24 @@ dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     STRACE("clone3(%#x, %u)", uargs_addr, size);
 
     struct clone_args_ args = {};
+    if (size > 4096)
+        return _E2BIG;
     if (size < offsetof(struct clone_args_, tls) + sizeof(args.tls))
         return _EINVAL;
+    // Fields this kernel does not know, from a program built for a later one,
+    // have to be zero: they would be a request it cannot meet, and does not
+    // see (copy_struct_from_user).
+    for (dword_t off = sizeof(args); off < size;) {
+        byte_t rest[256];
+        dword_t n = size - off < sizeof(rest) ? size - off : (dword_t) sizeof(rest);
+        if (user_read(uargs_addr + off, rest, n))
+            return _EFAULT;
+        for (dword_t i = 0; i < n; i++) {
+            if (rest[i] != 0)
+                return _E2BIG;
+        }
+        off += n;
+    }
     if (user_read(uargs_addr, &args, size < sizeof(args) ? size : sizeof(args)))
         return _EFAULT;
 
@@ -1154,22 +1188,36 @@ dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     // clobber the parent's; Linux refuses the combination.
     if (clear_sighand && (args.flags & CLONE_SIGHAND_))
         return _EINVAL;
-    if ((args.flags >> 32) != 0 && (args.flags >> 32) != 1)
-        return _ENOSYS;
-    if (args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0)
+    // CLONE_INTO_CGROUP (5.7): the child starts in the cgroup whose directory
+    // `cgroup` is a descriptor for. Without it that field is not looked at.
+    #define CLONE_INTO_CGROUP_ (1ULL << 33)
+    if ((args.flags & CLONE_INTO_CGROUP_) && (args.cgroup > INT_MAX || size < sizeof(args)))
+        return _EINVAL;
+    if (args.flags & ~(CLONE_CLEAR_SIGHAND_ | CLONE_INTO_CGROUP_ | UINT32_MAX))
+        return _EINVAL;
+    if (args.set_tid != 0 || args.set_tid_size != 0)
         return _ENOSYS;
 
     dword_t flags = (dword_t) args.flags;
     dword_t exit_signal = (dword_t) args.exit_signal;
     if ((args.exit_signal >> 32) != 0)
         return _EINVAL;
-    if ((flags & CSIGNAL_) != 0 && (flags & CSIGNAL_) != exit_signal)
+    // The signal has a field of its own here, so its place in clone's flags
+    // is free, and CLONE_NEWTIME is in it. The rest of it, and the flag that
+    // means nothing, are kept for later ones.
+    bool new_time = (flags & CLONE_NEWTIME_) != 0;
+    if (flags & ((CSIGNAL_ & ~CLONE_NEWTIME_) | CLONE_DETACHED_))
+        return _EINVAL;
+    if (exit_signal >= NUM_SIGS)
         return _EINVAL;
     flags = (flags & ~CSIGNAL_) | exit_signal;
 
-    qword_t child_stack = args.stack;
-    if (child_stack != 0 && args.stack_size != 0)
-        child_stack += args.stack_size;
+    // A thread, or a sibling, ends without a signal; and a stack has a size.
+    if ((flags & (CLONE_THREAD_ | CLONE_PARENT_)) && exit_signal != 0)
+        return _EINVAL;
+    if ((args.stack == 0) != (args.stack_size == 0))
+        return _EINVAL;
+    qword_t child_stack = args.stack + args.stack_size;
     // clone3's `pidfd` field is CLONE_PIDFD's output slot -- sys_clone_common
     // already implements CLONE_PIDFD by writing the new pidfd's fd number to
     // whatever `ptid` address it's given (the same argument plain clone(2)
@@ -1179,7 +1227,20 @@ dword_t sys_clone3_guest(guest_addr_t uargs_addr, dword_t size) {
     // start) probes clone3+CLONE_PIDFD support before ever calling it for
     // real, so an unconditional ENOSYS here made every service spawn fail.
     guest_addr_t ptid = (flags & CLONE_PIDFD_) ? (guest_addr_t) args.pidfd : (guest_addr_t) args.parent_tid;
-    return sys_clone_common_(flags, child_stack, ptid, args.tls, args.child_tid, clear_sighand);
+    struct cgroup *into = NULL;
+    if (args.flags & CLONE_INTO_CGROUP_) {
+        struct fd *fd = f_get((fd_t) args.cgroup);
+        int err = fd == NULL ? _EBADF : cgroup2_fork_into(fd, (flags & CLONE_THREAD_) != 0, &into);
+        if (err < 0)
+            return err;
+    }
+    dword_t res = sys_clone_common_(flags, child_stack, ptid, args.tls, args.child_tid, clear_sighand,
+            new_time, into);
+    if (into != NULL) {
+        cgroup_note_joined(into);
+        cgroup_release(into);
+    }
+    return res;
 }
 
 dword_t sys_clone3(addr_t uargs_addr, dword_t size) {
@@ -1256,35 +1317,15 @@ dword_t sys_unshare(dword_t flags) {
         flags |= CLONE_THREAD_ | CLONE_FS_;
     const dword_t supported = CLONE_THREAD_ | CLONE_SIGHAND_ | CLONE_VM_ |
         CLONE_FILES_ | CLONE_FS_ | CLONE_SYSVSEM_ | CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ |
-        CLONE_NEWUSER_ | CLONE_NEWPID_ | CLONE_NEWNET_;
-    // Recognized, and not provided. The distinction from the ~known case
-    // below is the whole point: a flag listed here is a real thing this
-    // kernel does not have (ENOSYS), while one that is not listed at all is a
-    // malformed request (EINVAL). CLONE_NEWTIME was missing from both lists,
-    // so `unshare -T` -- and therefore any command including it -- came back
-    // "Invalid argument", which reads as "you typed something wrong" rather
-    // than "this kernel has no time namespaces". Reported from a device
-    // running exactly that:
-    //
-    //   unshare -U -u -m -i -n -p -C -T --map-auto --fork /bin/bash
-    //   unshare: unshare failed: Invalid argument
-    //
-    // Six of those eight namespaces already answered ENOSYS; the odd one out
-    // decided the message. ENOSYS, not clone's EINVAL: systemd's
-    // unshare(CLONE_NEWNS) treats ENOSYS as "not supported here" and EINVAL as
-    // a failure (see sys_clone_common_). (CLONE_IO is not a namespace, and Linux's unshare
-    // refuses it as malformed, so it is not listed here.)
-    const dword_t known_unsupported = CLONE_NEWCGROUP_ | CLONE_NEWTIME_;
-    const dword_t known = supported | known_unsupported;
-
-    if (flags & ~known)
+        CLONE_NEWUSER_ | CLONE_NEWPID_ | CLONE_NEWNET_ | CLONE_NEWCGROUP_ | CLONE_NEWTIME_;
+    // (CLONE_IO is no namespace, and Linux's unshare refuses it as malformed.)
+    if (flags & ~supported)
         return _EINVAL;
     int err = unshare_check_shared(flags);
     if (err < 0)
         return err;
-    if (flags & known_unsupported)
-        return _ENOSYS;
-    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_)) &&
+    if ((flags & (CLONE_NEWUTS_ | CLONE_NEWIPC_ | CLONE_NEWNS_ | CLONE_NEWPID_ | CLONE_NEWNET_ |
+                    CLONE_NEWCGROUP_ | CLONE_NEWTIME_)) &&
             !(flags & CLONE_NEWUSER_) && !ns_capable(current_user_ns(), CAP_SYS_ADMIN_))
         return _EPERM;
 
@@ -1402,6 +1443,7 @@ dword_t sys_unshare(dword_t flags) {
         lock(&current->general_lock, 0);
         struct user_namespace *old_user = current->user_ns;
         user_ns_enter(current, new_user);
+        atomic_store(&current->group->exec_in_user_ns, false);
         unlock(&current->general_lock);
         user_ns_release(old_user);
     }
@@ -1416,6 +1458,29 @@ dword_t sys_unshare(dword_t flags) {
             current->net_ns = new_net;
             unlock(&current->general_lock);
             net_ns_release(old_net);
+        }
+    }
+    // A cgroup namespace at the cgroup the caller is in now, the same way.
+    if (flags & CLONE_NEWCGROUP_) {
+        struct cgroup_namespace *new_cgroup = cgroup_ns_new(owner, NULL);
+        if (new_cgroup != NULL) {
+            lock(&current->general_lock, 0);
+            struct cgroup_namespace *old_cgroup = current->cgroup_ns;
+            current->cgroup_ns = new_cgroup;
+            unlock(&current->general_lock);
+            cgroup_ns_release(old_cgroup);
+        }
+    }
+    // A time namespace for the caller's children, or for the caller when it
+    // execs; its own clocks stay as they are.
+    if (flags & CLONE_NEWTIME_) {
+        struct time_namespace *new_time = time_ns_new(time_ns_for_children(current), owner);
+        if (new_time != NULL) {
+            lock(&current->general_lock, 0);
+            struct time_namespace *old_aside = current->time_ns_for_children;
+            current->time_ns_for_children = new_time;
+            unlock(&current->general_lock);
+            time_ns_release(old_aside);
         }
     }
     if (new_pid != NULL) {
@@ -1564,9 +1629,7 @@ void vfork_notify(struct task *task) {
 // namespaces of every kind `flags` lists are joined together -- all of them
 // or, if any check fails, none.
 //
-// Mount, UTS, IPC, user, pid and network namespaces are real, and are
-// switched; cgroup and time have only their initial one, which the caller is
-// already in. What joining each does, as on Linux:
+// What joining each does, as on Linux:
 //
 //   mount    the root and working directory become its root (a way out of a
 //            chroot, which is why it also needs CAP_SYS_CHROOT)
@@ -1576,6 +1639,9 @@ void vfork_notify(struct task *task) {
 //   pid      the caller stays what it is; its children are made there
 //            (pid_ns_for_children). Its own namespace or one below it only.
 //   network  sockets made from here on are in it; the ones it has stay
+//   cgroup   where it looks at the hierarchy from; it stays in its cgroup
+//   time     its own clocks and its children's, at once. A thread cannot, with
+//            others in the address space (EUSERS).
 //
 // Each kind takes CAP_SYS_ADMIN over the user namespace that owns the target,
 // and in the user namespace the caller will be in afterwards -- the one being
@@ -1594,12 +1660,14 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
 
     struct uts_namespace *uts = NULL;
     struct ipc_namespace *ipc = NULL;
-    // The mount, user, pid and network namespaces to join: NULL is the
+    // The mount, user, pid, network, cgroup and time namespaces to join: NULL is the
     // initial one, which needs no reference; any other is held from here.
     struct mnt_namespace *mnt = NULL;
     struct user_namespace *user = NULL;
     struct pid_namespace *pid = NULL;
     struct net_namespace *net = NULL;
+    struct cgroup_namespace *cgroup = NULL;
+    struct time_namespace *time = NULL;
     unsigned nstype;
     void *ns;
     int err = 0;
@@ -1619,6 +1687,10 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
             pid = pid_ns_retain(ns);
         if (nstype == CLONE_NEWNET_)
             net = net_ns_retain(ns);
+        if (nstype == CLONE_NEWCGROUP_)
+            cgroup = cgroup_ns_retain(ns);
+        if (nstype == CLONE_NEWTIME_)
+            time = time_ns_retain(ns);
     } else {
         // Anything that is neither a namespace fd nor a pidfd is EINVAL too.
         if (flags == 0 || (flags & ~all_kinds))
@@ -1650,6 +1722,11 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
                     pid = pid_ns_retain(task->pid_ns);
                 if (flags & CLONE_NEWNET_)
                     net = net_ns_retain(task->net_ns);
+                if (flags & CLONE_NEWCGROUP_)
+                    cgroup = cgroup_ns_retain(task->cgroup_ns);
+                // (The one it is in here too.)
+                if (flags & CLONE_NEWTIME_)
+                    time = time_ns_retain(task->time_ns);
             }
             unlock(&task->general_lock);
         }
@@ -1702,8 +1779,8 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         else if (!pid_ns_in(pid, current->pid_ns))
             err = _EINVAL;
     }
-    // (The one cgroup namespace is the machine's.)
-    if (err == 0 && (flags & CLONE_NEWCGROUP_) && (!current_capable(CAP_SYS_ADMIN_) || !admin))
+    if (err == 0 && (flags & CLONE_NEWCGROUP_) &&
+            (!ns_capable(cgroup != NULL ? cgroup->user_ns : NULL, CAP_SYS_ADMIN_) || !admin))
         err = _EPERM;
     if (err == 0 && (flags & CLONE_NEWNET_) &&
             (!ns_capable(net != NULL ? net->user_ns : NULL, CAP_SYS_ADMIN_) || !admin))
@@ -1711,7 +1788,7 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
     if (err == 0 && (flags & CLONE_NEWTIME_)) {
         if (!current_is_only_thread())
             err = _EUSERS;
-        else if (!current_capable(CAP_SYS_ADMIN_) || !admin)
+        else if (!ns_capable(time != NULL ? time->user_ns : NULL, CAP_SYS_ADMIN_) || !admin)
             err = _EPERM;
     }
 
@@ -1728,12 +1805,15 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         user_ns_release(user);
         pid_ns_release(pid);
         net_ns_release(net);
+        cgroup_ns_release(cgroup);
+        time_ns_release(time);
         return err;
     }
     if (flags & CLONE_NEWUSER_) {
         lock(&current->general_lock, 0);
         struct user_namespace *old_user = current->user_ns;
         user_ns_enter(current, user); // the reference taken above
+        atomic_store(&current->group->exec_in_user_ns, false);
         unlock(&current->general_lock);
         user_ns_release(old_user);
     }
@@ -1764,6 +1844,23 @@ dword_t sys_setns(fd_t fd_no, dword_t flags) {
         current->net_ns = net; // the reference taken above, or NULL
         unlock(&current->general_lock);
         net_ns_release(old_net);
+    }
+    if (flags & CLONE_NEWCGROUP_) {
+        lock(&current->general_lock, 0);
+        struct cgroup_namespace *old_cgroup = current->cgroup_ns;
+        current->cgroup_ns = cgroup; // the reference taken above, or NULL
+        unlock(&current->general_lock);
+        cgroup_ns_release(old_cgroup);
+    }
+    if (flags & CLONE_NEWTIME_) {
+        time_ns_settle(time);
+        lock(&current->general_lock, 0);
+        struct time_namespace *old_time = current->time_ns, *old_aside = current->time_ns_for_children;
+        current->time_ns = time; // the reference taken above, or NULL
+        current->time_ns_for_children = NULL;
+        unlock(&current->general_lock);
+        time_ns_release(old_time);
+        time_ns_release(old_aside);
     }
     // Linux leaves the SEM_UNDO list on any IPC setns, even into the
     // namespace the caller is already in.

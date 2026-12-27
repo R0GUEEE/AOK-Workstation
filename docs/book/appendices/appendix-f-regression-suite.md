@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-746 C programs in `tests/manual/`, of which **689 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+752 C programs in `tests/manual/`, of which **695 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -71,6 +71,7 @@ does not say what it is for.
 | `cgroup2_rmdir.c` | yes | An empty cgroup must be removable with rmdir(2). |
 | `cgroup_freeze_kill.c` | yes | cgroup.freeze and cgroup.kill, and what cgroup2 allows and refuses. |
 | `cgroup_memory.c` | yes | memory.max and the files that go with it. |
+| `cgroup_namespace.c` | yes | Cgroup namespaces (CLONE_NEWCGROUP), clone3's CLONE_INTO_CGROUP, and what the mount option nsdelegate makes of the first: unshare -C, systemd's... |
 | `cgroup_pids.c` | yes | pids.max: how many tasks a cgroup may have, what counts as one, and who is told when a fork is refused. |
 | `checkpoint_anonfd.c` | — | checkpoint_anonfd.c -- descriptors with no file behind them, across a checkpoint. Driven by checkpoint_anonfd.sh. |
 | `checkpoint_cgroup.c` | — | What checkpoint_cgroup.sh saves and restores: cgroups, who is in them, and what they are doing to them. |
@@ -244,6 +245,7 @@ does not say what it is for.
 | `kmsg_records.c` | yes | /dev/kmsg hands back RECORDS, not the log's raw bytes. |
 | `kmsg_stream.c` | yes | The kernel log, as the two files every syslog daemon opens. |
 | `landlock_calls.c` | yes | landlock_calls.c -- Landlock: a program giving up rights to files, TCP ports, abstract sockets and signals for itself and what it starts. Every... |
+| `linux_5_14_calls.c` | yes | The small things Linux gained between 5.11 and 5.14 and AOK then lacked: madvise's MADV_POPULATE_READ and _WRITE, PTRACE_GET_RSEQ_CONFIGURATION,... |
 | `looper.c` | — | An empty loop of 100 million iterations: the JIT's cost per instruction on a tight loop. |
 | `lseek_errno_window.c` | yes | A 64-bit result whose low word looks like -errno is still a result. |
 | `madvise_lazy_reservation.c` | yes | A large anonymous mapping is MAPPED even before anything touches it. |
@@ -357,6 +359,7 @@ does not say what it is for.
 | `proc_cmdline_environ.c` | yes | /proc/<pid>/cmdline and /proc/<pid>/environ: each string followed by exactly one NUL, and nothing after the last one. |
 | `proc_conformance.c` | yes | /proc facts that ordinary tools read. |
 | `proc_fd_across_exec.c` | yes | proc_fd_across_exec.c -- a /proc/<pid> file that describes a process's memory belongs to the program image it was opened on. Linux ties maps,... |
+| `proc_fdinfo.c` | yes | What /proc says of a process's open files, its locks, its name and who may ask, as Linux 6.18 (arm64) says it: |
 | `proc_field_layout.c` | yes | proc_field_layout -- procfs files whose COLUMN POSITIONS carry the meaning. |
 | `proc_files.c` | yes | procfs files that tools read, and two fields inside /proc/<pid>/status. |
 | `proc_ish_arch.c` | yes | /proc/ish/arch: which architecture every process runs, readable by anyone. |
@@ -367,6 +370,7 @@ does not say what it is for.
 | `proc_net_socket_ids.c` | yes | /proc/net/{tcp,tcp6,udp,udp6,unix} and NETLINK_SOCK_DIAG (what ss reads) must describe a socket by the numbers the rest of the system uses for it. |
 | `proc_pid_exit_race.c` | yes | Readers of /proc/<pid>/* must not deadlock against the process exiting. |
 | `proc_pid_io.c` | yes | proc_pid_io.c — self-checking regression lock for per-task I/O accounting (/proc/<pid>/io) and the /proc/vmstat pgpgin/pgpgout totals that feed... |
+| `proc_pid_net.c` | yes | /proc/<pid>/net: each process's own network, with /proc/net a link to the reader's (proc(5)), and the tables programs read there. |
 | `proc_pid_stat_cputime.c` | yes | proc_pid_stat_cputime -- a process's CPU time is the time of all its threads, including threads that have already exited; a thread's is its own;... |
 | `proc_ptrace_access.c` | yes | What one process may learn about another: Linux's ptrace_may_access(). |
 | `proc_read_snapshot.c` | yes | proc_read_snapshot -- a procfs file read in pieces must come from ONE rendering, not from a fresh one per read(2). |
@@ -492,6 +496,7 @@ does not say what it is for.
 | `sock_timeo_eintr.c` | yes | sock_timeo_eintr.c -- a socket wait with SO_RCVTIMEO or SO_SNDTIMEO armed is never restarted, not even for an SA_RESTART handler, and that holds... |
 | `socket_kill.c` | yes | A task blocked in recv(2) or send(2) must die promptly on a fatal signal. Under AOK it could survive kill -9 forever, the same defect... |
 | `sockopt_conventions.c` | yes | Socket options whose ANSWER is the contract, not just their acceptance. |
+| `sockopt_table.c` | yes | The socket options that were not there (fs/sock/opttab.c), as Linux 6.18 (arm64) has them: which kinds of socket have each, what it says before it... |
 | `sockrestart_listeners.c` | — | Guest half of sockrestart_listeners.sh: listeners across the app's suspend/resume socket cycle (fs/sockrestart.c). |
 | `splice_vmsplice.c` | yes | splice(2) and vmsplice(2), and that tee(2) is dispatched right. |
 | `stack_guard_gap.c` | yes | stack_guard_gap.c — regression for the stack growing into its neighbours (issue #521). |
@@ -519,6 +524,7 @@ does not say what it is for.
 | `time64_nsec_padding.c` | yes | A 32-bit guest's 64-bit timespec has a padding word the kernel must ignore. |
 | `time_clocks_ticks.c` | yes | Six things the time syscalls got wrong, several of which silently produced a plausible-looking wrong answer rather than an error. |
 | `time_conformance.c` | yes | time_conformance.c — self-checking regression lock for the time/clock/timer conformance fixes found by differential testing against real Linux... |
+| `time_namespace.c` | yes | Time namespaces (CLONE_NEWTIME): unshare -T, clone3 and setns, the offsets file, and every clock and deadline the offsets move or leave alone. |
 | `timeout_and_cpu_timer.c` | yes | Two calls that were given a deadline and ignored it. |
 | `timer_conventions.c` | yes | Sleeps and timers: what they write, what they count, what they refuse. |
 | `timer_lateness.c` | yes | How late timers and sleeps wake, against how long they were. |

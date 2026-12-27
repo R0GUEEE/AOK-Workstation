@@ -3,6 +3,7 @@
 #include <string.h>
 #include "emu/cpu.h"
 #include "kernel/net_ns.h"
+#include "kernel/time_ns.h"
 #include "kernel/pid_ns.h"
 #include "kernel/user_ns.h"
 #include "kernel/rseq.h"
@@ -1077,6 +1078,13 @@ noreturn void do_exit(struct task *task, int status) {
     struct net_namespace *dead_net = task->net_ns;
     task->net_ns = NULL;
     net_ns_release(dead_net);
+    struct cgroup_namespace *dead_cgroup = task->cgroup_ns;
+    task->cgroup_ns = NULL;
+    cgroup_ns_release(dead_cgroup);
+    struct time_namespace *dead_time = task->time_ns, *dead_time_for_children = task->time_ns_for_children;
+    task->time_ns = task->time_ns_for_children = NULL;
+    time_ns_release(dead_time);
+    time_ns_release(dead_time_for_children);
     struct pid_namespace *dead_pid_for_children = task->pid_ns_for_children;
     task->pid_ns_for_children = NULL;
     pid_ns_release(dead_pid_for_children);

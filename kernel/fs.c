@@ -398,6 +398,8 @@ dword_t sys_fsync(fd_t f) {
     TASK_MAY_BLOCK {
         if (fd->ops->fsync)
             err = fd->ops->fsync(fd);
+        else if (fd->ops->anon_inode_class != NULL || S_ISSOCK(fd->type))
+            err = _EINVAL; // nothing behind it to be written out
     }
     return err;
 }

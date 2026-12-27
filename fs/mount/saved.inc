@@ -61,14 +61,17 @@ int mounts_saved(struct mount_saved **out, size_t *count_out) {
         // An overlay's options name directories, perhaps from a directory or a
         // root of the caller's.
         char *options = origin == NULL && mount->fs == &overlayfs ? overlay_saved_options(mount) : NULL;
+        char info[MOUNT_INFO_SHOWN_MAX];
         const char *str[MOUNT_SAVED_STRINGS] = {
             [MOUNT_SAVED_TYPE] = mount->fs->name,
             [MOUNT_SAVED_POINT] = mount->point,
             [MOUNT_SAVED_SOURCE] = mount->source,
             [MOUNT_SAVED_SHOWN] = mount->display_source,
-            [MOUNT_SAVED_INFO] = options != NULL ? options : mount->info,
+            [MOUNT_SAVED_INFO] = options != NULL ? options : mount_info_shown(mount, info, sizeof(info)),
             [MOUNT_SAVED_ORIGIN] = origin != NULL ? origin->point : NULL,
-            [MOUNT_SAVED_PREFIX] = mount->bind_prefix,
+            // (A cgroup2 mount's root cgroup: it has no bind prefix.)
+            [MOUNT_SAVED_PREFIX] = origin == NULL && mount->fs == &cgroup2fs ?
+                cgroup2_mount_saved_root(mount) : mount->bind_prefix,
             [MOUNT_SAVED_SCOPE] = mount->scope,
         };
         for (unsigned j = 0; j < MOUNT_SAVED_STRINGS; j++)
@@ -164,10 +167,22 @@ int mount_put_back(const struct mount_saved *s) {
         const struct fs_ops *fs = fs_lookup(s->str[MOUNT_SAVED_TYPE]);
         if (fs == NULL || fs == &fusefs)
             return _ENODEV;
+        // Mounts are put back before the cgroups are and again after.
+        if (fs == &cgroup2fs && !cgroup2_saved_root_there(s->str[MOUNT_SAVED_PREFIX]))
+            return _ENODEV;
         if (fs == &overlayfs && (err = overlay_prepare(s->str[MOUNT_SAVED_INFO], true)) < 0)
             return err;
         lock(&mounts_lock, 0);
         err = do_mount(fs, s->str[MOUNT_SAVED_SOURCE], point, s->str[MOUNT_SAVED_INFO], s->flags);
+        if (err >= 0 && fs == &cgroup2fs) {
+            struct mount *mount;
+            list_for_each_entry(&mounts, mount, mounts) {
+                if (mount->fs == &cgroup2fs && strcmp(mount->point, point) == 0) {
+                    cgroup2_mount_put_back_root(mount, s->str[MOUNT_SAVED_PREFIX]);
+                    break;
+                }
+            }
+        }
         unlock(&mounts_lock);
         overlay_prepare_drop();
         if (err >= 0 && s->str[MOUNT_SAVED_SHOWN][0] != '\0')

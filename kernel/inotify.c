@@ -6,6 +6,9 @@
 #include "fs/inode.h"
 #include "fs/path.h"
 #include "fs/poll.h"
+#include "fs/dev.h"
+#include "fs/file_handle.h"
+#include "fs/proc.h"
 #include "kernel/anonfd_ckpt.h"
 
 #define IN_CLOEXEC_ O_CLOEXEC_
@@ -22,6 +25,7 @@
 #define IN_DELETE_ 0x00000200
 #define IN_DELETE_SELF_ 0x00000400
 #define IN_MOVE_SELF_ 0x00000800
+#define IN_ALL_EVENTS_ 0x00000fff
 #define IN_IGNORED_ 0x00008000
 #define IN_Q_OVERFLOW_ 0x00004000
 #define IN_ONESHOT_ 0x80000000
@@ -489,6 +493,7 @@ int_t sys_inotify_init1(int_t flags) {
         free(state);
         return _ENOMEM;
     }
+    fd->flags = O_RDONLY_;
     state->fd = fd;
     fd->data = state;
     lock(&inotify_instances_lock, 0);
@@ -797,6 +802,56 @@ static int inotify_close(struct fd *fd) {
     return 0;
 }
 
+// A line for each watch, newest first as Linux's. A watch here is a name and
+// not an inode (inotify_resolve), so which file it is has to be looked up, once
+// the descriptor's lock is given up; one whose name is gone says its number.
+static void inotify_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    struct shown { int_t wd; uint_t mask; int mnt; char *path; } *shown = NULL;
+    size_t n = 0, room = 0;
+    lock(&fd->lock, 0);
+    struct inotify_state *state = inotify_state_get(fd);
+    struct inotify_watch *watch;
+    if (state != NULL) {
+        list_for_each_entry(&state->watches, watch, list)
+            room++;
+        if (room > 0)
+            shown = calloc(room, sizeof(*shown));
+        if (shown != NULL)
+            list_for_each_entry(&state->watches, watch, list)
+                shown[n++] = (struct shown) {watch->wd, watch->mask, watch->mnt, strdup(watch->path)};
+    }
+    unlock(&fd->lock);
+    while (n > 0) {
+        struct shown *w = &shown[--n];
+        struct mount *mount = w->path != NULL ? mount_by_id(w->mnt) : NULL;
+        struct statbuf stat = {0};
+        bool known = false;
+        if (mount != NULL) {
+            if (w->path[0] == '?') {
+                stat.inode = strtoull(w->path + 1, NULL, 10);
+                known = true;
+            } else if (!mount->fs->may_block) {
+                known = mount->fs->stat(mount, w->path, &stat) >= 0;
+            }
+        }
+        if (known) {
+            struct file_handle_ handle;
+            proc_printf(buf, "inotify wd:%x ino:%llx sdev:%x mask:%x ignored_mask:0", w->wd,
+                        (unsigned long long) stat.inode, dev_kernel(mount_dev(mount)), w->mask & IN_ALL_EVENTS_);
+            if (file_handle_make(mount, &stat, true, &handle) >= 0) {
+                proc_printf(buf, " fhandle-bytes:%x fhandle-type:%x f_handle:", handle.bytes, handle.type);
+                for (unsigned i = 0; i < handle.bytes; i++)
+                    proc_printf(buf, "%02x", handle.id[i]);
+            }
+            proc_printf(buf, "\n");
+        }
+        if (mount != NULL)
+            mount_release(mount);
+        free(w->path);
+    }
+    free(shown);
+}
+
 static struct fd_ops inotify_fdops = {
     .name = "inotify",
     .anon_inode_class = "inotify",
@@ -805,6 +860,7 @@ static struct fd_ops inotify_fdops = {
     .ioctl_size = inotify_ioctl_size,
     .ioctl = inotify_ioctl,
     .close = inotify_close,
+    .show_fdinfo = inotify_show_fdinfo,
 };
 
 bool inotify_has_instances(void) {
@@ -1050,6 +1106,7 @@ struct fd *inotify_ckpt_new(const char *blob, size_t len) {
         free(state);
         return ERR_PTR(_ENOMEM);
     }
+    fd->flags = O_RDONLY_;
     state->fd = fd;
     fd->data = state;
     lock(&inotify_instances_lock, 0);

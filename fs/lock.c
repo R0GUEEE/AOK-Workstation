@@ -2,7 +2,9 @@
 #include "kernel/calls.h"
 #include "kernel/pid_ns.h"
 #include "kernel/fs.h"
+#include "fs/dev.h"
 #include "fs/inode.h"
+#include "fs/proc.h"
 #include "kernel/signal.h"
 #include <string.h>
 
@@ -48,6 +50,7 @@ static struct file_lock *file_lock_copy(struct file_lock *request) {
     lock->end = request->end;
     lock->type = request->type;
     lock->owner = request->owner;
+    lock->file = request->file;
     lock->pid = request->pid;
     strncpy(lock->comm, request->comm, 16);
     list_init(&lock->locks);
@@ -275,6 +278,7 @@ static int file_lock_from_flock(struct fd *fd, struct flock_ *flock, struct file
     lock->start = start;
     lock->end = end;
     lock->type = flock->type;
+    lock->file = fd;
     if (ofd) {
         // Open file description lock (F_OFD_*): owned by the open file
         // description (the struct fd), not the process. dup()/fork() share the
@@ -378,10 +382,13 @@ int fcntl_setlk(struct fd *fd, struct flock_ *flock, bool blocking, bool ofd) {
             }
             struct lock_waiter waiter;
             posix_lock_waiter_add(&waiter, request.owner, blocker_owner);
+            struct file_lock_blocked blocked = {.request = &request};
+            list_add_tail(&inode->lock_blocked, &blocked.list);
             // wait_for_blocked, although TASK_MAY_BLOCK has set io_block
             // already: the barrier can read the flag just before it was set,
             // and plain wait_for would hand that poke back as EINTR.
             err = wait_for_blocked(&inode->posix_unlock, &inode->lock, NULL);
+            list_remove(&blocked.list);
             posix_lock_waiter_remove(&waiter);
             if (err < 0)
                 break;
@@ -425,7 +432,8 @@ int flock_lock(struct fd *fd, int operation) {
         .end = OFF_T_MAX,
         .type = op == LOCK_EX_ ? F_WRLCK_ : F_RDLCK_,
         .owner = fd,
-        .pid = current->pid,
+        .file = fd,
+        .pid = current->tgid,
     };
     strncpy(request.comm, current->comm, sizeof(request.comm));
 
@@ -452,7 +460,10 @@ int flock_lock(struct fd *fd, int operation) {
                 err = _EAGAIN;
                 break;
             }
+            struct file_lock_blocked blocked = {.request = &request, .flock = true};
+            list_add_tail(&inode->lock_blocked, &blocked.list);
             err = wait_for_blocked(&inode->flock_unlock, &inode->lock, NULL);
+            list_remove(&blocked.list);
             if (err < 0)
                 break;
         }
@@ -502,4 +513,118 @@ void flock_remove_owned_by(struct fd *fd) {
     if (removed)
         notify(&inode->flock_unlock);
     unlock(&inode->lock);
+}
+
+// ---- /proc/locks and fdinfo -----------------------------------------------
+
+// One line of either, copied out: what a line says takes pids_lock and asks the
+// filesystem for its device, neither of which is to be done under inode->lock.
+struct lock_line {
+    struct file_lock lock;
+    bool flock;
+    bool blocked;           // waits for the lock on the line before
+    struct mount *mount;    // with a reference
+    ino_t ino;
+};
+struct lock_lines {
+    struct lock_line *lines;
+    size_t n, room;
+};
+
+static void lock_lines_add(struct lock_lines *out, struct inode_data *inode, const struct file_lock *lock,
+        bool flock, bool blocked) {
+    if (out->n == out->room) {
+        size_t room = out->room != 0 ? out->room * 2 : 16;
+        struct lock_line *lines = realloc(out->lines, room * sizeof(*lines));
+        if (lines == NULL)
+            return;
+        out->lines = lines;
+        out->room = room;
+    }
+    mount_retain(inode->mount);
+    out->lines[out->n++] = (struct lock_line) {*lock, flock, blocked, inode->mount, inode->number};
+}
+
+// `prefix` is fdinfo's, whose readers want the number and the rest as
+// /proc/locks has them. A lock whose process the reader's pid namespace does
+// not hold is not in /proc/locks at all.
+static void lock_lines_show(struct lock_lines *out, const char *prefix, struct proc_data *buf) {
+    unsigned id = 0;
+    bool shown = false;
+    for (size_t i = 0; i < out->n; i++) {
+        struct lock_line *line = &out->lines[i];
+        // An open file description lock is no process's (-1).
+        pid_t_ pid = line->lock.pid <= 0 ? line->lock.pid : current_pid_shown(line->lock.pid);
+        bool hidden = pid == 0 && *prefix == '\0';
+        if (!line->blocked)
+            shown = !hidden;
+        if (!hidden && shown) {
+            if (!line->blocked)
+                id++;
+            dev_t_ dev = mount_dev(line->mount);
+            proc_printf(buf, "%s%u: %s%s ADVISORY  %s %d %02x:%02x:%llu ", prefix, id, line->blocked ? "-> " : "",
+                        line->flock ? "FLOCK " : line->lock.pid < 0 ? "OFDLCK" : "POSIX ",
+                        line->lock.type == F_WRLCK_ ? "WRITE" : "READ", pid, dev_major(dev), dev_minor(dev),
+                        (unsigned long long) line->ino);
+            if (line->lock.end == OFF_T_MAX)
+                proc_printf(buf, "%lld EOF\n", (long long) line->lock.start);
+            else
+                proc_printf(buf, "%lld %lld\n", (long long) line->lock.start, (long long) line->lock.end);
+        }
+        mount_release(line->mount);
+    }
+    free(out->lines);
+}
+
+void fd_show_locks(struct fd *fd, struct fdtable *files, struct proc_data *buf) {
+    struct inode_data *inode = fd->inode;
+    if (inode == NULL)
+        return;
+    struct lock_lines out = {0};
+    struct file_lock *lock;
+    lock(&inode->lock, 0);
+    list_for_each_entry(&inode->flock_locks, lock, locks)
+        if (lock->owner == fd)
+            lock_lines_add(&out, inode, lock, true, false);
+    list_for_each_entry(&inode->posix_locks, lock, locks)
+        if (lock->file == fd && (lock->owner == files || lock->owner == fd))
+            lock_lines_add(&out, inode, lock, false, false);
+    unlock(&inode->lock);
+    lock_lines_show(&out, "lock:\t", buf);
+}
+
+static void file_locks_collect(struct inode_data *inode, void *arg) {
+    struct file_lock *lock;
+    struct file_lock_blocked *blocked;
+    lock(&inode->lock, 0);
+    for (int flock = 0; flock < 2; flock++) {
+        struct list *held = flock ? &inode->flock_locks : &inode->posix_locks;
+        list_for_each_entry(held, lock, locks) {
+            lock_lines_add(arg, inode, lock, flock, false);
+            // Then who waits for it: for the first in the way, where several are.
+            list_for_each_entry(&inode->lock_blocked, blocked, list) {
+                if (blocked->flock != flock)
+                    continue;
+                struct file_lock *first = NULL, *other;
+                list_for_each_entry(held, other, locks) {
+                    if (flock ? flock_locks_conflict(other, (struct file_lock *) blocked->request)
+                              : file_locks_conflict(other, (struct file_lock *) blocked->request)) {
+                        first = other;
+                        break;
+                    }
+                }
+                if (first == lock)
+                    lock_lines_add(arg, inode, blocked->request, flock, true);
+            }
+        }
+    }
+    unlock(&inode->lock);
+}
+
+void file_locks_show(struct proc_data *buf) {
+    struct lock_lines out = {0};
+    lock(&inodes_lock, 0);
+    inode_for_each(file_locks_collect, &out);
+    unlock(&inodes_lock);
+    lock_lines_show(&out, "", buf);
 }

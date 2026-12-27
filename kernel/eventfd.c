@@ -1,9 +1,11 @@
 #include "kernel/calls.h"
 #include "kernel/fs.h"
 #include "fs/poll.h"
+#include "fs/proc.h"
 #include "kernel/anonfd_ckpt.h"
 
 static struct fd_ops eventfd_ops;
+static unsigned eventfd_next_id(void);
 
 #define EFD_SEMAPHORE_ 1
 
@@ -17,6 +19,7 @@ int_t sys_eventfd2(uint_t initval, int_t flags) {
         return _ENOMEM;
     fd->eventfd.val = initval;
     fd->eventfd.semaphore = (flags & EFD_SEMAPHORE_) != 0;
+    fd->eventfd.id = eventfd_next_id();
     // EFD_SEMAPHORE is not an fd status flag; don't leak it into fd->flags.
     return f_install(fd, flags & ~EFD_SEMAPHORE_);
 }
@@ -92,12 +95,26 @@ static int eventfd_poll(struct fd *fd) {
     return types;
 }
 
+static unsigned eventfd_next_id(void) {
+    static _Atomic unsigned next;
+    return atomic_fetch_add(&next, 1);
+}
+
+static void eventfd_show_fdinfo(struct fd *fd, struct proc_data *buf) {
+    lock(&fd->lock, 0);
+    uint64_t val = fd->eventfd.val;
+    unlock(&fd->lock);
+    proc_printf(buf, "eventfd-count: %16llx\neventfd-id: %u\neventfd-semaphore: %d\n",
+                (unsigned long long) val, fd->eventfd.id, fd->eventfd.semaphore);
+}
+
 static struct fd_ops eventfd_ops = {
     .name = "eventfd",
     .anon_inode_class = "[eventfd]",
     .read = eventfd_read,
     .write = eventfd_write,
     .poll = eventfd_poll,
+    .show_fdinfo = eventfd_show_fdinfo,
 };
 
 // ---- checkpoint (kernel/anonfd_ckpt.h) ------------------------------------
@@ -112,5 +129,6 @@ struct fd *eventfd_ckpt_new(uint64_t val, bool semaphore) {
         return ERR_PTR(_ENOMEM);
     fd->eventfd.val = val;
     fd->eventfd.semaphore = semaphore;
+    fd->eventfd.id = eventfd_next_id();
     return fd;
 }

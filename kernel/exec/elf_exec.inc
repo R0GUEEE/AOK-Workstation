@@ -685,6 +685,7 @@ static intptr_t elf_exec(struct fd *fd, const char *file, struct exec_args argv,
     task_set_mm(save, new_mm);
     new_mm = NULL;
     unlock(&save->general_lock);
+    time_ns_exec();
     write_lock(&save->mem->lock);
     mem_locked = true;
     // The mmap base first: everything placed below without an address -- the

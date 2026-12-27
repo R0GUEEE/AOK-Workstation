@@ -17,7 +17,8 @@ against Linux.
 `/proc` is a directory tree of generated content: one entry per process, plus
 the system-wide files. AOK implements it as a table of entries with handlers —
 `fs/proc/root.c` for the system files, `fs/proc/pid.c` for the per-process ones,
-and dedicated files for `/proc/net` and the fork's own additions.
+and dedicated files for `/proc/<pid>/net` (which `/proc/net` is a link into) and
+the fork's own additions.
 
 A single conformance sweep over it found five defects, and each is a small
 lesson in what a synthetic file has to be.
