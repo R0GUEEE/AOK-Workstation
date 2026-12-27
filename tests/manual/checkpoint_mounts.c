@@ -50,6 +50,43 @@ static void bind_at(const char *from, const char *to) {
     mkdir(to, 0755);
     must(to, mount(from, to, NULL, MS_BIND, NULL));
 }
+// Shared, slave and unbindable mounts: what is mounted under one shows under its peer
+// and its slave and not the other way, and what each mount says of itself. They came
+// back private, the machine's own / with them.
+static int group_of(const char *point, const char *kind) {
+    char line[1024], at[512];
+    int group = 0;
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        char *tag = strstr(line, kind);
+        if (sscanf(line, "%*s %*s %*s %*s %511s", at) == 1 && strcmp(at, point) == 0)
+            group = tag == NULL ? 0 : strchr(tag, ':') == NULL ? 1 : atoi(strchr(tag, ':') + 1);
+    }
+    if (f != NULL)
+        fclose(f);
+    return group;
+}
+static void propagation(void) {
+    int group = group_of(J "/p", "shared:");
+    ok("peers", group > 0 && group_of(J "/q", "shared:") == group && group_of(J "/s", "master:") == group &&
+        group_of(J "/s", "shared:") == 0);
+    ok("root-shared", group_of("/", "shared:") > 0 && group_of("/", "shared:") != group);
+    ok("unbindable", mount(J "/u", J "/a/work", NULL, MS_BIND, NULL) < 0 && errno == EINVAL);
+    int made = mount("tmpfs", J "/p/sub", "tmpfs", 0, "") == 0;
+    if (made)
+        put(J "/p/sub/file", "sub");
+    ok("propagates", made && has(J "/q/sub/file", "sub") && has(J "/s/sub/file", "sub"));
+    ok("unmount-propagates", made && umount(J "/p/sub") == 0 && access(J "/q/sub/file", F_OK) < 0 &&
+        access(J "/s/sub/file", F_OK) < 0);
+    made = mount("tmpfs", J "/s/sub", "tmpfs", 0, "") == 0;
+    if (made)
+        put(J "/s/sub/file", "sub");
+    ok("slave-keeps", made && access(J "/p/sub/file", F_OK) < 0);
+    if (made)
+        umount(J "/s/sub");
+    ok("read-only-set-later", access("/run/file", F_OK) == 0 && open("/run/new", O_CREAT | O_WRONLY, 0644) < 0 &&
+        errno == EROFS);
+}
 static void enter(const char *root, const char *cwd) {
     must(root, chroot(root));
     must(cwd, chdir(cwd));
@@ -123,7 +160,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     umask(022);
     const char *dirs[] = {J, J "/a", J "/a/work", J "/a/proc", J "/self", J "/gone", J "/share", J "/share/tmp",
-                          "/run", J "/private"};
+                          "/run", J "/private", J "/p", J "/u"};
     for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
         mkdir(dirs[i], 0755);
     put(J "/a/mark", "inside"); put(J "/a/work/here", "work"); put(J "/self/mark", "self");
@@ -138,6 +175,17 @@ int main(void) {
     must("remount", mount(NULL, J "/a/ro", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL));
     must("proc", mount("proc", J "/a/proc", "proc", 0, NULL));
     must("file bind", mount(J "/one", J "/a/one", NULL, MS_BIND, NULL));
+    must("tmpfs to share", mount("tmpfs", J "/p", "tmpfs", 0, ""));
+    mkdir(J "/p/sub", 0755);
+    must("shared", mount(NULL, J "/p", NULL, MS_SHARED, NULL));
+    bind_at(J "/p", J "/q");
+    bind_at(J "/p", J "/s");
+    must("slave", mount(NULL, J "/s", NULL, MS_SLAVE, NULL));
+    bind_at(J "/share", J "/u");
+    must("unbindable", mount(NULL, J "/u", NULL, MS_UNBINDABLE, NULL));
+    must("root shared", mount(NULL, "/", NULL, MS_SHARED, NULL));
+    put("/run/file", "ram");
+    must("run read-only", mount(NULL, "/run", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL));
     bind_at(J "/self", J "/self");
     bind_at(J "/share", J "/self/sub");
 
@@ -158,6 +206,7 @@ int main(void) {
         close(c->in[0]); close(c->out[1]);
     }
     ask('b');
+    propagation();
     ok("main-root", access(J "/a/mark", F_OK) == 0);
     int fd = open("/realmnt/ready", O_CREAT | O_WRONLY, 0644);
     close(fd);
@@ -165,6 +214,7 @@ int main(void) {
         usleep(50000);
     when = "after";
     ask('a');
+    propagation();
     ok("main-root", access(J "/a/mark", F_OK) == 0 && access("/realmnt/go", F_OK) == 0);
     for (int i = 0; i < N; i++) { kill(children[i].pid, SIGKILL); }
     printf("DONE\n");

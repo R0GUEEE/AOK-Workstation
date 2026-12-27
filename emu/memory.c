@@ -1724,8 +1724,8 @@ int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags) {
     if (!mem_range_is_mapped(mem, start, pages))
         return _ENOMEM;
     // Reserved pages take the new protection as a reservation (see
-    // mem_lazy_protect); the loop below only sees the pages with entries.
-    bool lazy_exec_changed = mem_lazy_protect(mem, start, start + pages, (unsigned) flags);
+    // mem_lazy_change); the loop below only sees the pages with entries.
+    bool lazy_exec_changed = mem_lazy_change(mem, start, start + pages, P_RWX, (unsigned) flags);
     bool exec_changed = false;
     for (page_t page = start; page < start + pages; page++) {
         struct pt_entry *entry = mem_pt(mem, page);
@@ -1923,6 +1923,10 @@ int pt_copy_on_write(struct mem *src, struct mem *dst, page_t start, page_t page
         struct pt_entry *entry = mem_pt(src, page);
         if (entry == NULL)
             continue;
+        if (entry->flags & P_DONTFORK) {
+            data_owner_run_flush(&run, dst, +1);
+            continue;
+        }
         if (pt_unmap_always_unlocked(dst, page, 1) < 0) {
             data_owner_run_flush(&run, dst, +1);
             ret = -1;

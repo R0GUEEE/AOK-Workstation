@@ -283,6 +283,7 @@ sysctl_write_rules.c           run root
 fallocate_modes.c              run
 openat2_resolve.c              run
 copy_short.c                   run
+madvise_dontfork.c             run
 open_flag_bits.c               run
 splice_vmsplice.c              run
 privs_syscall_misc.c           run
@@ -473,6 +474,7 @@ fuse_init_flags.c              run root
 fuse_names.c                   run root
 fuse_threaded_daemon.c         run root
 fuse_permissions.c             run root
+remount_busy.c                 run root
 fuse_xattr.c                   run root
 native_stdio_lock.c            run
 native_dead_stream.c           run
@@ -754,6 +756,7 @@ mount_tree_calls.c             run root
 mount_list_calls.c             run=amd64,arm64,riscv64,ppc64 root
 xattrat_calls.c                run root
 file_flags.c                   run root
+file_flags_kept.c              run root
 futex2_calls.c                 run
 process_mem_calls.c            run root
 call_edges.c                   run root

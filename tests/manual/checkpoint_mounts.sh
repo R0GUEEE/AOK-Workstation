@@ -52,7 +52,7 @@ for ROOT in "$@"; do
         rm -r /root/ckpt_jail /root/ckpt_mounts' 2>&1)
     if grep -q "^DONE" "$WORK/run.log" && ! grep -hE "^(BAD|FAIL)" "$WORK/save.log" "$WORK/run.log" &&
             grep -q "^OK root-gone-killed" "$WORK/run.log" &&
-            [ "$before" -eq 15 ] && [ "$after" -eq 15 ] && [ -z "$left" ]; then
+            [ "$before" -eq 22 ] && [ "$after" -eq 22 ] && [ -z "$left" ]; then
         echo "PASS $ROOT: $after checks after the restore"
         rm -r "${WORK:?}"
     else

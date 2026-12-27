@@ -454,6 +454,8 @@ int inode_xattr_put(struct fakefs_db *fs, inode_t inode, const char *name, const
         atomic_store(&fakefs_db_shared(fs)->xattr_caps_seen, true);
     else if (strncmp(name, "system.posix_acl_", 17) == 0)
         atomic_store(&fakefs_db_shared(fs)->xattr_acls_seen, true);
+    else if (strcmp(name, FAKEFS_XATTR_FLAGS) == 0)
+        atomic_store(&fakefs_db_shared(fs)->xattr_flags_seen, true);
     return 0;
 }
 
@@ -831,6 +833,11 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
                                "cast('system.posix_acl_default' as blob)) limit 1");
     db_check_error(fs);
     atomic_store(&fs->xattr_acls_seen, sqlite3_step(statement) == SQLITE_ROW);
+    sqlite3_finalize(statement);
+
+    statement = db_prepare(fs, "select 1 from xattrs where name = cast('" FAKEFS_XATTR_FLAGS "' as blob) limit 1");
+    db_check_error(fs);
+    atomic_store(&fs->xattr_flags_seen, sqlite3_step(statement) == SQLITE_ROW);
     sqlite3_finalize(statement);
 
     fs->next_inode = fakefs_next_inode_init(fs);

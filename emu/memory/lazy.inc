@@ -252,7 +252,7 @@ static bool mem_lazy_fork(struct mem *src, struct mem *dst, page_t start, page_t
         struct mem_lazy_map *l = &src->lazy[i];
         page_t s = l->start > start ? l->start : start;
         page_t e = l->end < end ? l->end : end;
-        if (s >= e)
+        if (s >= e || (l->flags & P_DONTFORK))
             continue;
         if (l->flags & P_SHARED)
             mem_lazy_materialize_only(src, s, e);
@@ -292,14 +292,16 @@ void mem_lazy_join(struct mem *mem, page_t page) {
 //
 // Materialising first, which this replaces, turned JavaScriptCore's mprotect of
 // 622 MiB at the top of its 64 GiB reservation into 16 million entries.
-static bool mem_lazy_protect(struct mem *mem, page_t start, page_t end, unsigned prot) {
+//
+// And MADV_DONTFORK, another flag of the VMA's.
+static bool mem_lazy_change(struct mem *mem, page_t start, page_t end, unsigned clear, unsigned set) {
     bool exec_changed = false;
     for (unsigned i = 0; i < mem->lazy_count; i++) {
         struct mem_lazy_map *l = &mem->lazy[i];
         if (l->start >= l->end || end <= l->start || l->end <= start)
             continue;
         unsigned flags = l->flags;
-        unsigned new_flags = (flags & ~(unsigned) P_RWX) | prot;
+        unsigned new_flags = (flags & ~clear) | set;
         if (new_flags == flags)
             continue;
         page_t s = l->start > start ? l->start : start;
@@ -308,7 +310,7 @@ static bool mem_lazy_protect(struct mem *mem, page_t start, page_t end, unsigned
         // mem_mprotect_populates), which is the entries' business: give it
         // entries and let pt_set_flags handle them as it always has.
         unsigned pieces = (s > l->start) + (e < l->end);
-        if ((flags & MEM_LAZY_LOCKED) ||
+        if (((flags & MEM_LAZY_LOCKED) && (clear & P_RWX)) ||
                 (pieces != 0 && mem_lazy_in_use(mem) + pieces > MEM_LAZY_SPLIT_LIMIT)) {
             mem_lazy_materialize_only(mem, s, e);
             continue;
@@ -327,7 +329,7 @@ static bool mem_lazy_protect(struct mem *mem, page_t start, page_t end, unsigned
         l->end = e;
         if ((flags ^ new_flags) & P_EXEC)
             exec_changed = true;
-        LAZY_TRACE("protect [%llx,%llx) of [%llx,%llx) flags %#x -> %#x\n",
+        LAZY_TRACE("change [%llx,%llx) of [%llx,%llx) flags %#x -> %#x\n",
                    (unsigned long long) s, (unsigned long long) e,
                    (unsigned long long) old_start, (unsigned long long) old_end,
                    flags, new_flags);
@@ -337,6 +339,15 @@ static bool mem_lazy_protect(struct mem *mem, page_t start, page_t end, unsigned
         mem_lazy_join(mem, e);
     }
     return exec_changed;
+}
+
+void mem_set_dontfork(struct mem *mem, page_t start, page_t end, bool dontfork) {
+    unsigned set = dontfork ? P_DONTFORK : 0;
+    mem_lazy_change(mem, start, end, P_DONTFORK, set);
+    for (page_t page = mem_next_mapped(mem, start, end); page < end; page = mem_next_mapped(mem, page + 1, end)) {
+        struct pt_entry *entry = mem_pt(mem, page);
+        entry->flags = (entry->flags & ~P_DONTFORK) | set;
+    }
 }
 
 // True iff every page of [start, start + pages) has an entry or is reserved.

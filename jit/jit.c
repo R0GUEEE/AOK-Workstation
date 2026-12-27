@@ -1549,6 +1549,37 @@ JIT_LOOP_FN(jit_loop_ppc64, JIT_LOOP_PPC64)
 JIT_LOOP_FN(jit_loop_amd64, JIT_LOOP_AMD64)
 #undef JIT_LOOP_FN
 
+// amd64's interpreter, for what the engine does not translate (and on an x86_64 host
+// most of the time), with the recovery the translated code has. Without it a load past
+// the end of a mapped file, which is SIGBUS to the guest, ended AOK-Workstation.
+__attribute__((noinline))
+static int jit_interpret_amd64(struct cpu_state *cpu, struct tlb *tlb) {
+    volatile unsigned unmapped_retries = 0;
+    if (sigsetjmp(jit_crash_unwind_buf, 0) != 0) {
+        jit_crash_unwind_active = false;
+        // The instruction it was in is run again, or reported, from its start.
+        cpu->amd64_rip = cpu->amd64_current_insn_rip;
+        if (!jit_crash_unmapped || unmapped_retries >= 8) {
+            jit_crash_unmapped = false;
+            cpu->segfault_addr = jit_crash_addr;
+            cpu->segfault_was_write = false;
+            cpu->segfault_reported = false;
+            return jit_crash_interrupt;
+        }
+        // As in jit_run_to_interrupt: most likely a sibling's munmap or COW.
+        jit_crash_unmapped = false;
+        unmapped_retries++;
+        tlb_flush(tlb);
+    }
+    jit_host_fault_thread_init();
+    jit_crash_interrupt = INT_GPF;
+    jit_crash_addr = cpu->amd64_rip;
+    jit_crash_unwind_active = true;
+    int interrupt = cpu_run_to_interrupt_amd64(cpu, tlb);
+    jit_crash_unwind_active = false;
+    return interrupt;
+}
+
 // Entry to the run loop, once per call: the scratch frame, the crash-recovery
 // target, the jetsam read lock, and putting them all back on the way out.
 static int jit_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb, enum jit_loop_guest g) {
@@ -1731,7 +1762,7 @@ rearm:
     jit_crash_frame = NULL;
     jit_crash_cpu = NULL;
     if (out & JIT_LOOP_INTERP)
-        return cpu_run_to_interrupt_amd64(cpu, tlb);
+        return jit_interpret_amd64(cpu, tlb);
     return interrupt;
 }
 
@@ -1996,7 +2027,7 @@ static int cpu_single_step_amd64(struct cpu_state *cpu, struct tlb *tlb) {
         // Nothing the JIT can translate. Step this one instruction on the
         // interpreter and let the next call try again from the new rip.
         free(state.block);
-        return cpu_run_to_interrupt_amd64(cpu, tlb);
+        return jit_interpret_amd64(cpu, tlb);
     }
     gen_end(&state);
     state.block->used = state.capacity;
@@ -2101,7 +2132,7 @@ static int cpu_run_engine_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     }
     if (current != NULL && current->abi == GUEST_ABI_AMD64) {
         if (!amd64_jit_is_enabled())
-            return cpu_run_to_interrupt_amd64(cpu, tlb);
+            return jit_interpret_amd64(cpu, tlb);
         // The GNU `as` bypass is GONE. b71ce84d ("Contain amd64 assembler JIT
         // crashes", 2026-05-03) routed anything named "as" to the interpreter
         // to contain gas crashes that were never root-caused, and left

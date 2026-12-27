@@ -10,6 +10,7 @@
 struct ckpt_mount {
     uint32_t kind;  // enum mount_saved_kind
     int32_t flags;
+    int32_t shared, master, unbindable;
     uint32_t len[MOUNT_SAVED_STRINGS];
 };
 
@@ -29,7 +30,8 @@ static int ckpt_mounts_save(struct ckpt_writer *w, uint32_t *n_out) {
     if (count > CKPT_MAX_MOUNTS)
         err = _E2BIG;
     for (size_t i = 0; i < count && err == 0; i++) {
-        struct ckpt_mount m = {.kind = saved[i].kind, .flags = saved[i].flags};
+        struct ckpt_mount m = {.kind = saved[i].kind, .flags = saved[i].flags, .shared = saved[i].shared,
+            .master = saved[i].master, .unbindable = saved[i].unbindable};
         for (unsigned s = 0; s < MOUNT_SAVED_STRINGS; s++)
             m.len[s] = (uint32_t) strlen(saved[i].str[s]);
         wr(w, &m, sizeof(m));
@@ -62,6 +64,9 @@ static int ckpt_mounts_read(FILE *f, uint32_t n, struct ckpt_mounts *mounts) {
         struct mount_saved *s = &mounts->saved[mounts->count++];
         s->kind = m.kind;
         s->flags = m.flags;
+        s->shared = m.shared;
+        s->master = m.master;
+        s->unbindable = m.unbindable;
         for (unsigned j = 0; j < MOUNT_SAVED_STRINGS; j++) {
             if (m.len[j] > MAX_PATH)
                 return _EINVAL;

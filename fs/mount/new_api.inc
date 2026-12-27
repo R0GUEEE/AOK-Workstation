@@ -329,6 +329,8 @@ dword_t sys_fsconfig_guest(fd_t f, dword_t cmd, guest_addr_t key_addr, guest_add
                 err = _EPERM;
             else if (sb->fs == &overlayfs && !(flags & MS_READONLY_) && !overlay_is_writable(sb))
                 err = _EROFS;
+            else if ((flags & ~mount->flags & MS_READONLY_) && mount_written_locked(mount, true))
+                err = _EBUSY;
             else if (sb->fs->remount != NULL && data->options[0] != '\0')
                 err = sb->fs->remount(sb, data->options);
             if (err == 0)
@@ -656,7 +658,8 @@ static int mount_change_apply(int id, bool recursive, const struct mount_change 
         return _EINVAL;
     }
     // A flag a mount was locked with stays on: one such mount among them
-    // and nothing changes (can_change_locked_flags).
+    // and nothing changes (can_change_locked_flags). Nor with one that is
+    // being written, to read-only.
     for (int pass = 0; pass < 2; pass++)
     list_for_each_entry(&mounts, mount, mounts) {
         if (mount != top && !(recursive && mount_below_locked(mount, top, top->point, top->point_len)))
@@ -665,6 +668,10 @@ static int mount_change_apply(int id, bool recursive, const struct mount_change 
             if (mount->locked_flags & change->clear) {
                 unlock(&mounts_lock);
                 return _EPERM;
+            }
+            if ((change->set & ~mount->flags & MS_READONLY_) && mount_written_locked(mount, false)) {
+                unlock(&mounts_lock);
+                return _EBUSY;
             }
             continue;
         }

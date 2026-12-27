@@ -2434,6 +2434,8 @@ static int tmpfs_setxattr(struct mount *mount, const char *path, struct fd *fd,
     // Built before the lock is taken; nothing can fail once it is.
     struct tmp_xattr *fresh = tmp_xattr_new(name, value, size);
     int err = 0;
+    if (strcmp(name, XATTR_NAME_FILE_FLAGS_) == 0)
+        file_flags_note();
     if (fresh == NULL) {
         err = _ENOMEM;
     } else {

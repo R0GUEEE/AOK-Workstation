@@ -872,6 +872,13 @@ static struct fd *generic_open_tmpfile(struct fd *at, const char *path_raw, int 
     return fd;
 }
 
+// may_open's rule for an append-only file: opened to write, it is opened to append.
+static int open_append_only(struct mount *mount, const char *path, struct fd *fd, int flags) {
+    if (!(flags & (O_WRONLY_ | O_RDWR_ | O_TRUNC_)) || !(file_flags(mount, path, fd) & FILE_APPEND_))
+        return 0;
+    return (flags & O_TRUNC_) || !(flags & O_APPEND_) ? _EPERM : 0;
+}
+
 // The open by path, from generic_openat_norm below. `*bind` receives the bind
 // mount the path is on, referenced, or NULL, unless a descriptor made here has
 // been given it already; generic_openat_norm gives it to the descriptor, or
@@ -1107,6 +1114,8 @@ static struct fd *generic_openat_path(struct fd *at, const char *path_raw, int f
             if ((flags & O_TRUNC_) && S_ISREG(stat.mode))
                 accmode |= AC_W;
             err = access_check_file(&stat, accmode, mount, path, NULL);
+            if (err >= 0 && S_ISREG(stat.mode))
+                err = open_append_only(mount, path, NULL, flags);
             if (err < 0) {
                 if (!fs_blocks)
                     unlock(&inodes_lock);
@@ -1325,6 +1334,16 @@ error:
     return ERR_PTR(err);
 }
 
+// Linux's mnt_get_write_access: not for a device or a FIFO, whose data is elsewhere.
+static struct fd *open_counted(struct fd *fd, int flags) {
+    if (IS_ERR(fd) || !(flags & (O_WRONLY_ | O_RDWR_)) || (flags & O_PATH_) || !S_ISREG(fd->type) ||
+            fd->mount == NULL || fd->written_mount != NULL)
+        return fd;
+    fd->written_mount = fd->bind_mount != NULL ? fd->bind_mount : fd->mount;
+    fd->written_mount->writers++;
+    return fd;
+}
+
 struct fd *generic_openat_norm(struct fd *at, const char *path_raw, int flags, int mode, int extra_norm) {
     if (flags & O_RDWR_ && flags & O_WRONLY_)
         return ERR_PTR(_EINVAL);
@@ -1337,7 +1356,7 @@ struct fd *generic_openat_norm(struct fd *at, const char *path_raw, int flags, i
     if (!scoped && !(flags & O_TMPFILE_)) {
         struct fd *procfd = procfd_openat(at, path_raw, flags);
         if (procfd != NULL)
-            return procfd;
+            return open_counted(procfd, flags);
 
         struct fd *nsfd = procns_openat(at, path_raw, flags);
         if (nsfd != NULL)
@@ -1357,7 +1376,7 @@ struct fd *generic_openat_norm(struct fd *at, const char *path_raw, int flags, i
     }
     if (bind != NULL)
         fd->bind_mount = bind;
-    return fd;
+    return open_counted(fd, flags);
 }
 
 struct fd *generic_openat(struct fd *at, const char *path_raw, int flags, int mode) {
@@ -1485,6 +1504,8 @@ struct fd *generic_reopen_pathless(struct fd *fd, int flags, bool check_access) 
         if (flags & O_TRUNC_)
             accmode |= AC_W;
         err = access_check_file(&stat, accmode, fd->mount, NULL, fd);
+        if (err >= 0)
+            err = open_append_only(fd->mount, NULL, fd, flags);
         if (err < 0)
             return ERR_PTR(err);
     }
@@ -1671,7 +1692,7 @@ int access_check_at(struct statbuf *stat, int check, struct fd *at, const char *
     int denied = 0;
     // Only where an ACL could change the answer, or a FUSE daemon might, is the
     // file looked for again.
-    if (!fusefs_in_use() && (current->fsuid == stat->uid || !(stat->mode & 070) ||
+    if (!fusefs_in_use() && !file_flags_in_use() && (current->fsuid == stat->uid || !(stat->mode & 070) ||
             capable_wrt_inode(stat, CAP_DAC_OVERRIDE_))) {
         denied = access_check(stat, check);
         if (denied != _EACCES)
@@ -1753,6 +1774,8 @@ int generic_link_pathless(struct fd *fd, struct fd *dst_at, const char *dst_raw)
         err = _EXDEV;
     else if (ops == NULL)
         err = _ENOENT;
+    else if (file_flags(fd->mount, NULL, fd) & (FILE_IMMUTABLE_ | FILE_APPEND_))
+        err = _EPERM;
     else if (named && landlock_limits_files() && (err = generic_fstat(fd, &stat)) >= 0)
         err = landlock_refusal(landlock_check_refer(src, &stat, guest_dst, NULL, false, false),
                 dst_mount, dst, true);
@@ -1824,7 +1847,7 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
         lock(&inodes_lock, 0); // TODO: don't do this
     if (mount != dst_mount)
         err = _EXDEV;
-    else if (mount->fs->link == NULL)
+    else if (mount->fs->link == NULL || (file_flags(mount, src, NULL) & (FILE_IMMUTABLE_ | FILE_APPEND_)))
         err = _EPERM;
     else
         err = mount->fs->link(mount, src, dst);
@@ -1838,12 +1861,16 @@ int generic_linkat(struct fd *src_at, const char *src_raw, struct fd *dst_at, co
     return err;
 }
 
-// Linux's check_sticky(): in a directory with the sticky bit set (S_ISVTX,
+// Linux's may_delete(), less the write permission on the directory: the flags of both,
+// and check_sticky(): in a directory with the sticky bit set (S_ISVTX,
 // as /tmp has), you may only remove or rename an entry if you own the entry,
 // own the directory, or are privileged. Without this a world-writable /tmp is
 // not safe -- any user can delete anyone else's files.
-static int sticky_check(struct mount *mount, const char *path, struct statbuf *entry_stat) {
-    if (capable_wrt_inode(entry_stat, CAP_FOWNER_))
+static int removal_check(struct mount *mount, const char *path, struct statbuf *entry_stat) {
+    if (file_flags(mount, path, NULL) & (FILE_IMMUTABLE_ | FILE_APPEND_))
+        return _EPERM;
+    bool over_sticky = capable_wrt_inode(entry_stat, CAP_FOWNER_);
+    if (over_sticky && !file_flags_in_use())
         return 0;
     // Derive the parent from the already mount-trimmed path; the entry and its
     // parent are necessarily on the same mount.
@@ -1852,7 +1879,7 @@ static int sticky_check(struct mount *mount, const char *path, struct statbuf *e
     char *slash = strrchr(parent, '/');
     // The mount root is spelled "" -- what find_mount_and_trim_path leaves for
     // a path that IS the mount point -- not "/". Asking for "/" made the stat
-    // below return ENOENT, so sticky_check bailed and allowed the unlink: any
+    // below return ENOENT, so the check bailed and allowed the unlink: any
     // user could delete another's files sitting directly in the root of a
     // sticky mount, while entries one level deeper were correctly refused.
     // Both spellings of "no directory part" mean the mount root, because a
@@ -1862,6 +1889,10 @@ static int sticky_check(struct mount *mount, const char *path, struct statbuf *e
         parent[0] = '\0';
     else
         *slash = '\0';
+    if (file_flags(mount, parent, NULL) & FILE_APPEND_)
+        return _EPERM;
+    if (over_sticky)
+        return 0;
     struct statbuf dir_stat;
     if (mount->fs->stat(mount, parent, &dir_stat) < 0)
         return 0;
@@ -1923,7 +1954,7 @@ int generic_unlinkat(struct fd *at, const char *path_raw) {
         return _EISDIR;
     }
     if (have_ust) {
-        err = sticky_check(mount, path, &ust);
+        err = removal_check(mount, path, &ust);
         if (err < 0) {
             if (!fs_blocks)
                 unlock(&inodes_lock);
@@ -1969,13 +2000,13 @@ static int rename_in_mount(struct mount *mount, const char *src, const char *dst
     if (have_src) {
         *is_dir = S_ISDIR(stat.mode);
         // Rename removes the source entry from its parent, and replaces the
-        // destination if it exists, so sticky applies to both.
-        if ((err = sticky_check(mount, src, &stat)) < 0)
+        // destination if it exists, so its check applies to both.
+        if ((err = removal_check(mount, src, &stat)) < 0)
             return err;
     }
     if (have_dst) {
         *dst_is_dir = S_ISDIR(dst_stat.mode);
-        if ((err = sticky_check(mount, dst, &dst_stat)) < 0)
+        if ((err = removal_check(mount, dst, &dst_stat)) < 0)
             return err;
     }
     if (flags & RENAME_EXCHANGE_) {
@@ -2592,7 +2623,7 @@ int generic_rmdirat(struct fd *at, const char *path_raw) {
     struct statbuf dst_stat;
     bool have_dst = mount->fs->stat(mount, path, &dst_stat) >= 0;
     if (have_dst) {
-        err = sticky_check(mount, path, &dst_stat);
+        err = removal_check(mount, path, &dst_stat);
         if (err < 0) {
             if (!fs_blocks)
                 unlock(&inodes_lock);

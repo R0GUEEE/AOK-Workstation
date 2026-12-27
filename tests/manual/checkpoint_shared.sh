@@ -47,7 +47,7 @@ for ROOT in "$@"; do
     left=$(ISH_REAL_MNT=$WORK "$ISH" -f "$ROOT" /bin/sh -c \
         'rm -f /root/ckpt_shared /root/ckpt_shared.named /root/ckpt_shared.replaced /root/ckpt_shared.look; ls -a / /root /tmp | grep -e aok-restored -e ckpt_shared' < /dev/null 2>/dev/null)
     if grep -q "^DONE" "$WORK/run.log" && ! grep -hE "^(BAD|FAIL)" "$WORK/save.log" "$WORK/run.log" &&
-            [ "$before" -eq 14 ] && [ "$after" -eq 30 ] && [ -z "$left" ]; then
+            [ "$before" -eq 14 ] && [ "$after" -eq 31 ] && [ -z "$left" ]; then
         echo "PASS $ROOT: $after checks after the restore, $(($(wc -c < "$WORK/img") / 1024)) KB image"
         rm -r "${WORK:?}"
     else

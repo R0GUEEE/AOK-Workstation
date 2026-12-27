@@ -1363,6 +1363,8 @@ static int fakefs_mount(struct mount *mount) {
     err = fake_db_init(&mount->fakefs, db_path, mount->root_fd);
     if (err < 0)
         return err;
+    if (atomic_load(&mount->fakefs.xattr_flags_seen))
+        file_flags_note();
 
     return 0;
 }
@@ -1430,6 +1432,8 @@ static ssize_t fakefs_getxattr(struct mount *mount, const char *path, struct fd 
             !atomic_load(&fakefs_db_shared(fs)->xattr_caps_seen))
         return _ENODATA;
     if (posix_acl_name(name) && !atomic_load(&fakefs_db_shared(fs)->xattr_acls_seen))
+        return _ENODATA;
+    if (strcmp(name, XATTR_NAME_FILE_FLAGS_) == 0 && !atomic_load(&fakefs_db_shared(fs)->xattr_flags_seen))
         return _ENODATA;
     db_begin_read(fs);
     inode_t inode = fakefs_xattr_inode(fs, path, fd);

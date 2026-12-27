@@ -625,6 +625,11 @@ dword_t sys_mount_guest(guest_addr_t source_addr, guest_addr_t point_addr, guest
                     unlock(&mounts_lock);
                     return _EROFS;
                 }
+                if ((flags & MS_READONLY_) && !(mount->flags & MS_READONLY_) &&
+                        mount_written_locked(mount, !(flags & MS_BIND_))) {
+                    unlock(&mounts_lock);
+                    return _EBUSY;
+                }
                 if (mount->fs->remount != NULL && !(flags & MS_BIND_)) {
                     struct mount *sb = mount->bind_origin != NULL ? mount->bind_origin : mount;
                     int err = sb->fs->remount(sb, data);

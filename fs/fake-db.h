@@ -16,6 +16,9 @@ typedef uint64_t inode_t;
     "create table xattrs (inode integer not null, name blob not null, " \
     "value blob not null, primary key (inode, name)) without rowid;"
 
+// The one that holds a file's chattr flags, and is not listed.
+#define FAKEFS_XATTR_FLAGS "aok.flags"
+
 struct fakefs_db {
     sqlite3 *db;
     inode_t next_inode;
@@ -56,6 +59,8 @@ struct fakefs_db {
     // The same for POSIX ACLs, which every permission check on a file that is
     // not the caller's asks about, and every create about its directory.
     _Atomic bool xattr_acls_seen;
+    // And for chattr's flags (kernel/xattr/file_flags.inc), under the name below.
+    _Atomic bool xattr_flags_seen;
     // Serializes writers. Every pooled connection carries the same mutex
     // pointer as the mount's primary, so the write path is unchanged.
     sqlite3_mutex *lock;

@@ -39,7 +39,7 @@ int mounts_saved(struct mount_saved **out, size_t *count_out) {
     size_t listed_n = 0, n = 0;
     lock(&mounts_lock, 0);
     struct mount **listed = mounts_listed_locked(&listed_n); // in the order they were made
-    struct mount_saved *saved = listed != NULL ? calloc(listed_n + 1, sizeof(*saved)) : NULL;
+    struct mount_saved *saved = listed != NULL ? calloc(2 * listed_n + 1, sizeof(*saved)) : NULL;
     if (saved == NULL)
         err = _ENOMEM;
     for (size_t i = 0; i < listed_n && err == 0; i++) {
@@ -47,6 +47,15 @@ int mounts_saved(struct mount_saved **out, size_t *count_out) {
         if (!mount_in_view(mount) || mnt_ns_of_point_locked(mount->point) != &init_mnt_ns)
             continue;
         struct mount *origin = mount->bind_origin;
+        // (A folder shared from iOS is as the app's settings have it now.)
+        if (strncmp(mount->fs->name, "ios", 3) != 0) {
+            struct mount_saved *s = &saved[n++];
+            *s = (struct mount_saved) {.kind = MOUNT_SAVED_STATE, .flags = mount->flags, .shared = mount->shared_id,
+                .master = mount->master_id, .unbindable = mount->unbindable};
+            for (unsigned j = 0; j < MOUNT_SAVED_STRINGS; j++)
+                if ((s->str[j] = strdup(j == MOUNT_SAVED_POINT ? mount->point : "")) == NULL)
+                    err = _ENOMEM;
+        }
         // A tmpfs travels with its contents, in a section of its own.
         if (origin == NULL && mount->fs == &tmpfs)
             continue;
@@ -152,7 +161,7 @@ static int mount_put_back_bind(const struct mount_saved *s) {
 int mount_put_back(const struct mount_saved *s) {
     const char *point = s->str[MOUNT_SAVED_POINT];
     // Already there: the boot's own /proc, or one put back a moment ago.
-    if (mount_exists_at_point(point))
+    if (s->kind == MOUNT_SAVED_STATE || mount_exists_at_point(point))
         return 0;
     if (s->kind == MOUNT_SAVED_AWAIT)
         return _ENODEV;
@@ -191,4 +200,52 @@ int mount_put_back(const struct mount_saved *s) {
     if (err >= 0)
         proc_mountinfo_notify_changed();
     return err < 0 ? err : 1;
+}
+
+void mounts_put_back_state(const struct mount_saved *saved, size_t count) {
+    // The groups' numbers then, and now: this boot may have some of its own.
+    int (*groups)[2] = calloc(2 * count + 1, sizeof(*groups));
+    size_t n = 0;
+    if (groups == NULL)
+        return;
+    bool changed = false;
+    lock(&mounts_lock, 0);
+    for (size_t i = 0; i < count; i++) {
+        const struct mount_saved *s = &saved[i];
+        if (s->kind != MOUNT_SAVED_STATE)
+            continue;
+        struct mount *mount, *found = NULL;
+        // The list has the topmost of those at a point first.
+        list_for_each_entry(&mounts, mount, mounts) {
+            if (mount_in_view(mount) && strcmp(mount->point, s->str[MOUNT_SAVED_POINT]) == 0) {
+                found = mount;
+                break;
+            }
+        }
+        if (found == NULL)
+            continue;
+        int old[2] = {s->shared, s->master}, new[2] = {0, 0};
+        for (unsigned j = 0; j < 2; j++) {
+            size_t g = 0;
+            if (old[j] == 0)
+                continue;
+            while (g < n && groups[g][0] != old[j])
+                g++;
+            if (g == n) {
+                groups[n][0] = old[j];
+                groups[n++][1] = next_peer_group++;
+            }
+            new[j] = groups[g][1];
+        }
+        int flags = (found->flags & ~MS_FLAGS) | (s->flags & MS_FLAGS);
+        changed |= found->flags != flags || found->shared_id != new[0] || found->master_id != new[1];
+        found->flags = flags;
+        found->shared_id = new[0];
+        found->master_id = new[1];
+        found->unbindable = s->unbindable;
+    }
+    unlock(&mounts_lock);
+    free(groups);
+    if (changed)
+        proc_mountinfo_notify_changed();
 }

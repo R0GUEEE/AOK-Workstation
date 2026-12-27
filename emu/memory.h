@@ -431,6 +431,9 @@ bool mem_range_sealed(const struct mem *mem, page_t start, pages_t pages);
 pages_t mem_unsealed_prefix(const struct mem *mem, page_t start, pages_t pages);
 int mem_seal(struct mem *mem, page_t start, pages_t pages);
 int mem_copy_seals(struct mem *dst, const struct mem *src);
+// madvise's MADV_DONTFORK and MADV_DOFORK, for what is mapped or reserved of
+// [start, end). With the memory lock held for writing.
+void mem_set_dontfork(struct mem *mem, page_t start, page_t end, bool dontfork);
 // Drop reservation coverage of [start, end) without mapping, splitting a
 // reservation that strictly contains it. False, with nothing changed, when that
 // split is refused (MEM_LAZY_SPLIT_LIMIT).
@@ -848,6 +851,8 @@ struct pt_entry {
 // madvise(MADV_WIPEONFORK): a child of fork() gets fresh zero pages here
 // instead of inheriting the parent's data. Cleared by MADV_KEEPONFORK.
 #define P_WIPEONFORK (1 << 8)
+// madvise(MADV_DONTFORK): and here nothing at all.
+#define P_DONTFORK (1 << 9)
 
 static inline enum mem_page_class mem_page_class(unsigned flags) {
     if (!(flags & P_ANONYMOUS))

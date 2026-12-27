@@ -597,7 +597,9 @@ static int ckpt_tmpfs_restore(FILE *f, uint32_t n_mounts) {
         const char *prefix = strcmp(point, "/") == 0 ? "" : point;
         tmpfs_next_inode(mh.next_inode);
         if (mh.walked_ok) {
-            ckpt_tmpfs_remount(point, source, info, mh.flags);
+            // (Read-only once it is full again: mounts_put_back_state. One that was
+            // came back empty.)
+            ckpt_tmpfs_remount(point, source, info, mh.flags & ~MS_READONLY_);
         } else {
             printk("WARNING: checkpoint: %s was not readable when the image "
                    "was written; leaving the mount point as this boot made "

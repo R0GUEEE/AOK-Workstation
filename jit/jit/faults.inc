@@ -90,6 +90,9 @@ void jit_crash_fn(void) {
         jit_crash_lock = NULL;
         if (jit_crash_unwind_active)
             siglongjmp(jit_crash_unwind_buf, 1);
+    } else if (jit_crash_unwind_active) {
+        // amd64's interpreter, which holds no lock (jit_interpret_amd64).
+        siglongjmp(jit_crash_unwind_buf, 1);
     } else {
         // EXC_BAD_ACCESS outside JIT execution context — real bug, let it crash.
         abort();

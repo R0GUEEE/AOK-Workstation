@@ -864,6 +864,10 @@ void ipc_mm_init(struct mm *mm) {
 void ipc_mm_copy(struct mm *dst, struct mm *src) {
     struct shm_region *region;
     list_for_each_entry(&src->shm_regions, region, mm_regions) {
+        // Not attached in the child (MADV_DONTFORK).
+        page_t start = PAGE(region->addr), end = start + region->pages;
+        if (mem_next_mapped_or_reserved(&dst->mem, start, end) >= end)
+            continue;
         struct shm_region *copy = malloc(sizeof(*copy));
         if (copy == NULL)
             continue;

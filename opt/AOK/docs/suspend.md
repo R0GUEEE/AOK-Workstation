@@ -95,6 +95,8 @@ in it: a root prepared with its own `/proc` and `/dev` works as it did. (Up to
 build 577 those mounts were gone, and the program came back outside its root.)
 If its directory was deleted in the meantime, that program is ended and the
 rest of the session goes on. A FUSE mount does not come back.
+Mounts that share what is mounted under them, and read-only ones, are so again
+(up to build 578 they came back private, and a read-only tmpfs empty).
 
 Memory that programs share is still shared, from build 578: anonymous, a
 file's, a `memfd`'s and System V segments, which keep their ids. (Before, each

@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-761 C programs in `tests/manual/`, of which **703 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+764 C programs in `tests/manual/`, of which **706 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -170,6 +170,7 @@ does not say what it is for.
 | `fifo_open_creat_deadlock.c` | yes | Regression test: open(O_WRONLY\|O_CREAT) of an EXISTING FIFO racing the reader's open(O_RDONLY) must not deadlock the whole filesystem. |
 | `file_caps_exec.c` | yes | file_caps_exec.c -- file capabilities (security.capability) take effect at exec, the way Linux's cap_bprm_creds_from_file applies them. |
 | `file_flags.c` | yes | A file's flags, as lsattr and chattr use them: file_getattr and file_setattr (468, 469), and the ioctls FS_IOC_GETFLAGS, SETFLAGS, FSGETXATTR,... |
+| `file_flags_kept.c` | yes | chattr +i and +a: what Linux refuses to an immutable or an append-only file or directory, to root too, and what it still allows; who may set the... |
 | `file_handles.c` | yes | name_to_handle_at(2) and open_by_handle_at(2): a file by its number. |
 | `file_perms.c` | yes | Ownership and sticky-bit enforcement on metadata changes and deletions. |
 | `fork_reservation.c` | yes | fork of a process with a large, mostly untouched mapping. |
@@ -254,6 +255,7 @@ does not say what it is for.
 | `linux_5_14_calls.c` | yes | The small things Linux gained between 5.11 and 5.14 and AOK then lacked: madvise's MADV_POPULATE_READ and _WRITE, PTRACE_GET_RSEQ_CONFIGURATION,... |
 | `looper.c` | — | An empty loop of 100 million iterations: the JIT's cost per instruction on a tight loop. |
 | `lseek_errno_window.c` | yes | A 64-bit result whose low word looks like -errno is still a result. |
+| `madvise_dontfork.c` | yes | madvise(MADV_DONTFORK): the memory is not in a forked child at all, and MADV_DOFORK puts that back. AOK-Workstation took the advice and gave the... |
 | `madvise_lazy_reservation.c` | yes | A large anonymous mapping is MAPPED even before anything touches it. |
 | `mem_conformance.c` | yes | mem_conformance.c — self-checking regression lock for the memory-management conformance fixes found by differential testing against real Linux... |
 | `mem_guard_small_growth.c` | yes | The jetsam headroom guard must never refuse a SMALL growth. |
@@ -416,6 +418,7 @@ does not say what it is for.
 | `realfs_long_name.c` | yes | A host directory entry whose name is longer than 255 bytes must be listed whole, exactly once, and be usable by the name it was listed under. |
 | `realfs_shared_owner.c` | yes | The owner a guest user sees on a shared realfs mount (/AOK/persist, /AOK/roots), and what it may do there. |
 | `recvmmsg_timeout.c` | yes | recvmmsg(2)'s timeout, and when it stops waiting for more messages. |
+| `remount_busy.c` | yes | A mount cannot be made read-only while a file on it is open for writing: EBUSY, by mount(2), mount_setattr(2) and fsconfig(2). AOK-Workstation did... |
 | `rename_flags.c` | yes | renameat2's RENAME_EXCHANGE, RENAME_WHITEOUT and RENAME_NOREPLACE, in /tmp and, as root, on a tmpfs. |
 | `reparent_to_sibling_thread.c` | yes | reparent_to_sibling_thread.c -- a child handed to another thread of the same process has not changed parents, so nobody is told that it did. |
 | `reparent_zombie_disposition.c` | yes | reparent_zombie_disposition.c -- a zombie handed to a new parent is announced to it as its own exit would have been: a new parent whose SIGCHLD is... |

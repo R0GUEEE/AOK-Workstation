@@ -253,7 +253,7 @@ static int ckpt_map_backing(struct ckpt_restore_state *st, struct mem *mem,
         fd = b->rd;
     int err = _ENOENT;
     if (fd != NULL) {
-        int prot = (int) (m->flags & ~P_COW);
+        int prot = (int) (m->flags & ~(P_COW | P_DONTFORK));
         int how = (m->flags & P_SHARED) ? MMAP_SHARED : MMAP_PRIVATE;
         err = memfd_fd_is(fd)
                 ? memfd_ckpt_mmap(fd, mem, start, pages, (off_t) m->offset, prot, how)
@@ -264,6 +264,8 @@ static int ckpt_map_backing(struct ckpt_restore_state *st, struct mem *mem,
         struct data *data = mem_pt(mem, start)->data;
         data->fd = fd_retain(fd);
         data->file_offset = (size_t) m->offset;
+        if (m->flags & P_DONTFORK)
+            mem_set_dontfork(mem, start, start + pages, true);
         return 0;
     }
     // Like a descriptor whose file has gone: this mapping is lost, the session

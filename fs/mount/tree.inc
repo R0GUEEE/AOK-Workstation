@@ -270,6 +270,22 @@ static struct mnt_namespace *mnt_namespaces;    // all but the initial one; moun
 static struct mount *mount_fs_origin(struct mount *mount) {
     return mount->bind_origin != NULL ? mount->bind_origin : mount;
 }
+
+// Is a file open for writing by this mount -- or, for what makes the filesystem
+// read-only, by any mount of it? (Linux also refuses the second while a deleted file is
+// still open.)
+static bool mount_written_locked(struct mount *mount, bool filesystem) {
+    if (!filesystem)
+        return mount->writers != 0;
+    struct mount *sb = mount_fs_origin(mount), *other;
+    if (sb->writers != 0)
+        return true;
+    list_for_each_entry(&mounts, other, mounts) {
+        if (other->writers != 0 && mount_fs_origin(other) == sb)
+            return true;
+    }
+    return false;
+}
 static const char *mount_fs_prefix(const struct mount *mount) {
     return mount->bind_prefix != NULL ? mount->bind_prefix : "";
 }

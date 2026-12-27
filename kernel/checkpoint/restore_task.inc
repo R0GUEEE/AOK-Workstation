@@ -1424,6 +1424,7 @@ static int ckpt_restore_locked(const char *host_path) {
     time_t boot_before_restore = boot_time;
     bool clocks_resumed = false, cgroups_made = false;
     notify_pause(true);
+    file_flags_pause(true);
     struct cgroup_member *members = NULL;
     char *sysv = NULL;
     bool sysv_made = false;
@@ -1759,6 +1760,7 @@ static int ckpt_restore_locked(const char *host_path) {
 
     landlock_ckpt_done();
     notify_pause(false);
+    file_flags_pause(false);
     // Every task exists and is complete; now let them go. The freezer's own
     // parking lot does the releasing, so a restored task and a checkpointed
     // one wait in exactly the same place.
@@ -1776,6 +1778,10 @@ static int ckpt_restore_locked(const char *host_path) {
             goto out;
         }
     }
+    // How each mount was set, the boot's own among them, which is why it waits
+    // until nothing can fail; and a read-only one would have refused the
+    // descriptors that were open for writing.
+    mounts_put_back_state(mounts_in.saved, mounts_in.count);
     // The timers, now that nothing can fail and every task they signal has
     // its thread -- all but the first, which a signal before its start only
     // queues (signal_wake_task). Before the thaw, so no guest code runs with a
@@ -1858,6 +1864,7 @@ out:
     seccomp_ckpt_import_done();
     landlock_ckpt_done();
     notify_pause(false);
+    file_flags_pause(false);
     // The restore's own references; each task holds its own.
     for (uint32_t i = 0; i < st.set_count; i++)
         for (unsigned j = 0; j < 3; j++)

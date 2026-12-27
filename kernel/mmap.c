@@ -596,6 +596,10 @@ static guest_addr_t do_mmap(guest_addr_t addr, qword_t len, dword_t prot, dword_
             return _EBADF;
         if (fd->ops->mmap == NULL)
             return _ENODEV;
+        // An append-only file is not written through a mapping (Linux's do_mmap).
+        if ((flags & MMAP_SHARED) && (file_flags(fd->mount, NULL, fd) & FILE_APPEND_) &&
+                (fd_getflags(fd) & O_ACCMODE_) != O_RDONLY_)
+            return _EACCES;
         if (memfd_secret_fd_is(fd)) {
             // Its filesystem is noexec, and a private copy would be ordinary
             // memory. (No lock: the descriptor became one since it was asked.)
@@ -1094,6 +1098,8 @@ static int mremap_map_file_extra(struct mem *mem, page_t start, pages_t pages,
         e->data->fd = fd_retain(fd);
         e->data->file_offset = file_offset;
     }
+    if (pt_flags & P_DONTFORK)
+        mem_set_dontfork(mem, start, start + pages, true);
     if (lock != 0)
         mem_lock_new_range(mem, start, pages, lock, !memfd_secret_fd_is(fd));
     return 0;
@@ -1110,7 +1116,7 @@ static int mremap_map_file_extra(struct mem *mem, page_t start, pages_t pages,
 // untouched block by realloc used to build page tables for the whole tail.
 //
 // Only for the flags mmap itself reserves with; anything else (P_GROWSDOWN,
-// P_WIPEONFORK) keeps the eager map it always had.
+// P_WIPEONFORK, P_DONTFORK) keeps the eager map it always had.
 //
 // A locked mapping grows locked, as mremap_map_file_extra says, and populated
 // when the lock is a plain one -- so an accessible tail gets entries to lock
@@ -1719,6 +1725,7 @@ dword_t sys_mseal(addr_t addr, dword_t len, dword_t flags) {
 #define MADV_FREE_ 8
 #define MADV_REMOVE_ 9
 #define MADV_DONTFORK_ 10
+#define MADV_DOFORK_ 11
 #define MADV_WIPEONFORK_ 18
 #define MADV_KEEPONFORK_ 19
 #define MADV_COLD_ 20
@@ -1745,8 +1752,8 @@ static bool madvise_refused_when_sealed(dword_t advice) {
 
 // Advices Linux's madvise() accepts. Linux validates the argument up front and
 // returns EINVAL for anything it does not recognize, independent of whether the
-// advice has any effect. iSH acts on MADV_DONTNEED, MADV_FREE, MADV_REMOVE and
-// the FORK pair; the rest are accepted as no-op hints so software that probes
+// advice has any effect. AOK acts on MADV_DONTNEED, MADV_FREE, MADV_REMOVE and
+// the four about fork; the rest are accepted as no-op hints so software that probes
 // them does not see a spurious error.
 static bool madvise_advice_valid(dword_t advice) {
     switch (advice) {
@@ -1856,7 +1863,8 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
     // and MADV_DODUMP piece by piece, 2,500 calls in one `opencode --version`,
     // each of which was a stop-the-world barrier.
     bool changes = advice == MADV_DONTNEED_ || advice == MADV_FREE_ ||
-            advice == MADV_REMOVE_ || advice == MADV_WIPEONFORK_ || advice == MADV_KEEPONFORK_;
+            advice == MADV_REMOVE_ || advice == MADV_WIPEONFORK_ || advice == MADV_KEEPONFORK_ ||
+            advice == MADV_DONTFORK_ || advice == MADV_DOFORK_;
     if (changes)
         mem_write_lock_with_pokes(mem);
     else
@@ -1875,12 +1883,14 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
     if (advice == MADV_WIPEONFORK_ || advice == MADV_KEEPONFORK_)
         mem_lazy_materialize_range(mem, start, end);
     const bool seals = mem->sealed_count != 0 && madvise_refused_when_sealed(advice);
+    page_t forks_to = end; // how far MADV_DONTFORK got
     for (page_t page = start; page < end; ) {
         struct pt_entry *pt = mem_pt(mem, page);
         if (seals && mem_range_sealed(mem, page, 1)) {
             struct mem_lazy_map *lazy = pt == NULL ? mem_lazy_find(mem, page) : NULL;
             unsigned flags = pt != NULL ? pt->flags : lazy != NULL ? lazy->flags : P_WRITE;
             if (!(flags & (P_WRITE | P_SHARED))) {
+                forks_to = page;
                 err = _EPERM;
                 break;
             }
@@ -1915,6 +1925,10 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
                 break;
             }
             page = lazy->end < end ? lazy->end : end;
+            continue;
+        }
+        if (advice == MADV_DONTFORK_ || advice == MADV_DOFORK_) {
+            page++;
             continue;
         }
         if (pt->locked && madvise_refused_when_locked(advice)) {
@@ -2022,6 +2036,9 @@ dword_t sys_madvise_guest(guest_addr_t addr, qword_t len, dword_t advice) {
         if (err < 0)
             break;
     }
+    // Any memory may be kept from a child, reserved or not, so it is done at once.
+    if ((advice == MADV_DONTFORK_ || advice == MADV_DOFORK_) && start < forks_to)
+        mem_set_dontfork(mem, start, forks_to, advice == MADV_DONTFORK_);
     if (changes)
         mem_write_unlock_with_pokes(mem);
     else

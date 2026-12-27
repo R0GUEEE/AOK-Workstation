@@ -130,6 +130,8 @@ int fd_close(struct fd *fd) {
 
         if (fd->inode)
             inode_release(fd->inode);
+        if (fd->written_mount != NULL)
+            fd->written_mount->writers--;
         if (fd->mount)
             mount_release(fd->mount);
         if (fd->bind_mount)
@@ -733,7 +735,8 @@ static dword_t sys_fcntl_common(fd_t f, dword_t cmd, guest_addr_t arg, bool gues
             break;
         case F_SETFL_:
             STRACE("fcntl(%d, F_SETFL, %#x)", f, arg);
-            ret = fd_setflags(fd, arg);
+            ret = (arg ^ (dword_t) fd_getflags(fd)) & O_APPEND_ && file_flags(fd->mount, NULL, fd) & FILE_APPEND_ ?
+                _EPERM : fd_setflags(fd, arg);
             break;
 
         case F_GETOWN_:

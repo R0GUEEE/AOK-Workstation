@@ -90,7 +90,7 @@ static dword_t sys_utime_common(fd_t at_f, guest_addr_t path_addr, struct timesp
     // Linux (setattr_prepare): setting EXPLICIT times requires ownership or
     // CAP_FOWNER, and is EPERM otherwise; setting them to "now" requires
     // ownership OR write permission, and is EACCES otherwise. Both measured.
-    if (!current_capable(CAP_FOWNER_)) {
+    if (!current_capable(CAP_FOWNER_) || file_flags_in_use()) {
         struct statbuf owner = {};
         int owner_err;
         if (path_addr == 0)
@@ -100,6 +100,13 @@ static dword_t sys_utime_common(fd_t at_f, guest_addr_t path_addr, struct timesp
                     (flags & AT_SYMLINK_NOFOLLOW_) ? AT_SYMLINK_NOFOLLOW_ : 0);
         if (owner_err < 0)
             return owner_err;
+        if (file_flags_in_use()) {
+            int check = times_are_now ? AC_TIMES | AC_W : AC_TIMES;
+            int flags_err = path_addr == 0 ? access_check_file(&owner, check, at->mount, NULL, at) :
+                    access_check_at(&owner, check, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
+            if (flags_err < 0)
+                return flags_err;
+        }
         if (current->fsuid != owner.uid && !capable_wrt_inode(&owner, CAP_FOWNER_)) {
             int check = times_are_now ? AC_W : AC_OWNER;
             int perm_err = path_addr == 0 ? access_check_file(&owner, check, at->mount, NULL, at) :
@@ -717,15 +724,23 @@ dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
     return sys_truncate64_guest(path_addr, size_low, size_high);
 }
 
+// ftruncate(2) once its descriptor and length are read.
+static int ftruncate_fd(struct fd *fd, off_t_ size) {
+    int accmode = fd_getflags(fd) & O_ACCMODE_;
+    if (accmode != O_RDONLY_ && (file_flags(fd->mount, NULL, fd) & FILE_APPEND_))
+        return _EPERM;
+    // Truncation changes the contents too, so it drops the privilege bits the
+    // same way a write does.
+    file_remove_privs(fd);
+    return generic_fsetattr(fd, make_attr(size, size));
+}
+
 dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
     off_t_ size = ((qword_t) size_high << 32) | size_low;
     struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
-    // Truncation changes the contents too, so it drops the privilege bits the
-    // same way a write does.
-    file_remove_privs(fd);
-    return generic_fsetattr(fd, make_attr(size, size));
+    return ftruncate_fd(fd, size);
 }
 
 dword_t sys_truncate(addr_t path_addr, dword_t size) {
@@ -746,9 +761,7 @@ dword_t sys_ftruncate(fd_t f, dword_t size) {
     struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
-    // As ftruncate64 does: a truncation is a write, and drops what one drops.
-    file_remove_privs(fd);
-    return generic_fsetattr(fd, make_attr(size, size));
+    return ftruncate_fd(fd, size);
 }
 
 #define FALLOC_FL_KEEP_SIZE_      0x01
@@ -906,6 +919,9 @@ dword_t sys_fallocate(fd_t f, dword_t mode, dword_t offset_low, dword_t offset_h
     // silent wrong answer of treating them as a plain allocation.
     if (mode & (FALLOC_FL_COLLAPSE_RANGE_ | FALLOC_FL_INSERT_RANGE_))
         return _EOPNOTSUPP;
+    dword_t flags = file_flags(fd->mount, NULL, fd);
+    if ((flags & FILE_IMMUTABLE_) || ((flags & FILE_APPEND_) && (mode & ~FALLOC_FL_KEEP_SIZE_)))
+        return _EPERM;
     // An allocation is a modification (Linux's file_modified).
     file_remove_privs(fd);
 

@@ -2,12 +2,84 @@
 // chattr sets -- by ioctl (FS_IOC_GETFLAGS, FS_IOC_FSGETXATTR and their setters)
 // and, since Linux 6.17, by file_getattr(2) and file_setattr(2).
 //
-// Reading them says there are none, which is so. Setting one is EOPNOTSUPP:
-// nothing here would enforce it, and a chattr +i that succeeded and protected
-// nothing would be worse than one that says it cannot. Putting back what was
-// read, which is what an archiver does, succeeds.
+// The four Linux's tmpfs has: immutable, append-only, no-dump and no-atime. The
+// first two are kept to wherever a file or a directory is changed (file_flags in
+// kernel/fs.h, and who asks it); the others are kept and said back. Any other is
+// EOPNOTSUPP, as from a Linux filesystem without it. They are an extended
+// attribute of the file's own, so they go where its attributes do: into a saved
+// session, an exported filesystem and an overlay's upper layer.
 //
-// The errors are tmpfs's, measured on Linux 6.18: tests/manual/file_flags.c.
+// The errors are tmpfs's, measured on Linux 6.18: tests/manual/file_flags.c and
+// file_flags_kept.c.
+
+#define FILE_FLAGS_KEPT (FILE_IMMUTABLE_ | FILE_APPEND_ | FILE_NODUMP_ | FILE_NOATIME_)
+
+static _Atomic bool file_flags_seen, file_flags_paused;
+
+void file_flags_note(void) {
+    atomic_store_explicit(&file_flags_seen, true, memory_order_relaxed);
+}
+bool file_flags_in_use(void) {
+    return atomic_load_explicit(&file_flags_seen, memory_order_relaxed);
+}
+void file_flags_pause(bool pause) {
+    atomic_store_explicit(&file_flags_paused, pause, memory_order_relaxed);
+}
+
+static bool file_flags_mount(struct mount *mount) {
+    return mount != NULL && (mount->fs == &fakefs || mount->fs == &tmpfs || mount->fs == &devtmpfs ||
+            mount->fs == &overlayfs);
+}
+
+static dword_t file_flags_read(struct mount *mount, const char *path, struct fd *fd) {
+    dword_t flags = 0;
+    if (fd != NULL && fd_is_opath_link(fd))
+        return 0; // a symlink's, a FIFO's: they have none
+    if (!file_flags_mount(mount) || xattr_ops_for_mount(mount)->get(mount, path, fd,
+                XATTR_NAME_FILE_FLAGS_, &flags, sizeof(flags)) != sizeof(flags))
+        return 0;
+    return flags;
+}
+
+dword_t file_flags(struct mount *mount, const char *path, struct fd *fd) {
+    if (!file_flags_in_use() || atomic_load_explicit(&file_flags_paused, memory_order_relaxed))
+        return 0;
+    return file_flags_read(mount, path, fd);
+}
+
+dword_t file_flags_at(struct fd *at, const char *path, bool follow) {
+    // AT_EMPTY_PATH, as access_check_at takes it.
+    if (path[0] == '\0') {
+        if (at != AT_PWD)
+            return file_flags(at->mount, NULL, at);
+        path = ".";
+    }
+    struct fd *fd = NULL;
+    struct mount *mount = NULL;
+    char mount_path[MAX_PATH], guest_path[MAX_PATH];
+    int mount_flags;
+    struct statbuf stat;
+    if (generic_xattr_lookup(at, path, follow, &fd, &mount, mount_path, &mount_flags, guest_path, &stat) < 0)
+        return 0;
+    dword_t flags = file_flags(fd != NULL ? fd->mount : mount, mount_path, fd);
+    if (fd != NULL)
+        fd_close(fd);
+    else
+        mount_release(mount);
+    return flags;
+}
+
+// FS_IOC_FSGETXATTR and file_getattr number them another way.
+static const struct { dword_t flag, xflag; } file_flag_numbers[] = {
+    {FILE_IMMUTABLE_, 0x8}, {FILE_APPEND_, 0x10}, {FILE_NOATIME_, 0x40}, {FILE_NODUMP_, 0x80},
+};
+static dword_t file_flags_to_x(dword_t flags) {
+    dword_t x = 0;
+    for (unsigned i = 0; i < sizeof(file_flag_numbers) / sizeof(file_flag_numbers[0]); i++)
+        if (flags & file_flag_numbers[i].flag)
+            x |= file_flag_numbers[i].xflag;
+    return x;
+}
 
 struct file_attr_ {
     qword_t xflags;
@@ -30,23 +102,43 @@ static_assert(sizeof(struct fsxattr_) == 28, "struct fsxattr");
 
 // Whether a file is on a filesystem that would keep flags for it.
 static bool file_flags_kept(struct mount *mount, mode_t_ mode) {
-    if (mount == NULL || !(S_ISREG(mode) || S_ISDIR(mode)))
-        return false;
-    return mount->fs == &fakefs || mount->fs == &tmpfs || mount->fs == &devtmpfs ||
-            mount->fs == &overlayfs;
+    return file_flags_mount(mount) && (S_ISREG(mode) || S_ISDIR(mode));
 }
 
-// Whether the caller may set these, and then that there is nothing to set.
-static int file_flags_set(const struct xattr_target *t, bool any) {
+// Linux's vfs_fileattr_set. `other` is anything asked for that is not kept.
+static int file_flags_set(struct xattr_target *t, dword_t flags, bool other) {
     if (t->mount_flags & MS_READONLY_)
         return _EROFS;
     if (current->fsuid != t->stat.uid && !capable_wrt_inode(&t->stat, CAP_FOWNER_))
         return _EPERM;
-    return any ? _EOPNOTSUPP : 0;
+    struct mount *mount = target_mount(t);
+    dword_t was = file_flags_read(mount, target_path(t), t->fd);
+    if (((flags ^ was) & (FILE_IMMUTABLE_ | FILE_APPEND_)) && !current_capable(CAP_LINUX_IMMUTABLE_))
+        return _EPERM;
+    if (other || (flags & ~FILE_FLAGS_KEPT))
+        return _EOPNOTSUPP;
+    if (flags == was)
+        return 0;
+    const struct xattr_ops *ops = xattr_ops_for_mount(mount);
+    int err = flags == 0 ? ops->remove(mount, target_path(t), t->fd, XATTR_NAME_FILE_FLAGS_) :
+        ops->set(mount, target_path(t), t->fd, XATTR_NAME_FILE_FLAGS_, &flags, sizeof(flags), 0);
+    if (err < 0)
+        return err;
+    file_flags_note();
+    xattr_changed(t);
+    return 0;
 }
 
-static bool fsxattr_any(qword_t xflags, dword_t extsize, dword_t projid, dword_t cowextsize) {
-    return xflags != 0 || extsize != 0 || projid != 0 || cowextsize != 0;
+// The same, by the other numbers.
+static int file_flags_set_x(struct xattr_target *t, qword_t xflags, dword_t extsize, dword_t projid,
+        dword_t cowextsize) {
+    dword_t flags = 0;
+    for (unsigned i = 0; i < sizeof(file_flag_numbers) / sizeof(file_flag_numbers[0]); i++) {
+        if (xflags & file_flag_numbers[i].xflag)
+            flags |= file_flag_numbers[i].flag;
+        xflags &= ~(qword_t) file_flag_numbers[i].xflag;
+    }
+    return file_flags_set(t, flags, xflags != 0 || extsize != 0 || projid != 0 || cowextsize != 0);
 }
 
 bool file_flags_ioctl(struct fd *fd, dword_t cmd, guest_addr_t arg, int *res) {
@@ -63,10 +155,12 @@ bool file_flags_ioctl(struct fd *fd, dword_t cmd, guest_addr_t arg, int *res) {
     dword_t flags = 0;
     struct fsxattr_ x = {};
     if (cmd == getflags) {
+        flags = file_flags_read(fd->mount, NULL, fd);
         *res = user_put(arg, flags) ? _EFAULT : 0;
         return true;
     }
     if (cmd == FS_IOC_FSGETXATTR_) {
+        x.xflags = file_flags_to_x(file_flags_read(fd->mount, NULL, fd));
         *res = user_put(arg, x) ? _EFAULT : 0;
         return true;
     }
@@ -77,8 +171,8 @@ bool file_flags_ioctl(struct fd *fd, dword_t cmd, guest_addr_t arg, int *res) {
     struct xattr_target t;
     *res = target_from_fd(&t, fd);
     if (*res >= 0)
-        *res = file_flags_set(&t, flags != 0 ||
-                fsxattr_any(x.xflags, x.extsize, x.projid, x.cowextsize));
+        *res = cmd == setflags ? file_flags_set(&t, flags, false) :
+            file_flags_set_x(&t, x.xflags, x.extsize, x.projid, x.cowextsize);
     target_release(&t);
     return true;
 }
@@ -97,11 +191,14 @@ dword_t sys_file_getattr_guest(fd_t dfd, guest_addr_t path_addr, guest_addr_t at
     int err = target_from_at(&t, dfd, path_addr, at_flags);
     if (err >= 0 && !file_flags_kept(target_mount(&t), t.stat.mode))
         err = _EOPNOTSUPP;
+    // A longer struct is a later version of it, whose rest is zero.
+    char attr[PAGE_SIZE] = {};
+    if (err >= 0)
+        ((struct file_attr_ *) attr)->xflags =
+            file_flags_to_x(file_flags_read(target_mount(&t), target_path(&t), t.fd));
     target_release(&t);
     if (err < 0)
         return err;
-    // A longer struct is a later version of it, whose rest is zero.
-    char attr[PAGE_SIZE] = {};
     return user_write(attr_addr, attr, (size_t) size) ? _EFAULT : 0;
 }
 
@@ -120,8 +217,7 @@ dword_t sys_file_setattr_guest(fd_t dfd, guest_addr_t path_addr, guest_addr_t at
     if (err >= 0 && !file_flags_kept(target_mount(&t), t.stat.mode))
         err = _EOPNOTSUPP;
     if (err >= 0)
-        err = file_flags_set(&t,
-                fsxattr_any(attr.xflags, attr.extsize, attr.projid, attr.cowextsize));
+        err = file_flags_set_x(&t, attr.xflags, attr.extsize, attr.projid, attr.cowextsize);
     target_release(&t);
     return err;
 }

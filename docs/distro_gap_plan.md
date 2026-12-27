@@ -41,7 +41,7 @@ gaps too. 39 checks pass on both AOK and Linux 6.12; these do not:
 | overlayfs (fixed); `unshare -C` and `-T` (cgroup and time namespaces); `cgroup.freeze` and `cgroup.kill` (all fixed) | Missing |
 
 On the fuller test roots, by itself, it also found: `fanotify`; `chattr` and
-`lsattr` ("Not a tty"; `lsattr` fixed, `chattr +i` is refused); `chrt -p` on Alpine (`sched_getattr`, fixed); and the
+`lsattr` ("Not a tty"; `lsattr` fixed, `chattr +i` kept and enforced since 2026-12-27); `chrt -p` on Alpine (`sched_getattr`, fixed); and the
 loopback interface being called `lo0`, as the Mac calls it (fixed).
 These have not been compared with Linux in the same root.
 
@@ -109,7 +109,7 @@ What is left:
 | `clone3` with CLONE_INTO_CGROUP | systemd, which falls back | Fixed |
 | `bpf` | systemd, which falls back | Missing, harmless |
 | `/dev/hugepages`, `/sys/kernel/debug`, `tracing` and `config`, `/sys/fs/fuse/connections` | systemd skips the mounts | Missing, harmless |
-| `chattr +i` | refused, not pretended | Missing, harmless |
+| `chattr +i` | kept and enforced (2026-12-27) | Fixed |
 | No `/dev/tty0` | `systemd-vconsole-setup` is skipped | Right: there is no console to set up |
 
 **Which kernel to say we are.** Everything a program can see that Linux gained

@@ -584,6 +584,8 @@ struct fd {
     // O_PATH pseudo-descriptors too. At the end, for the same reason as
     // mnt_id.
     struct mount *bind_mount;
+    // The one of the two that counts this among its `writers`, or NULL.
+    struct mount *written_mount;
 
     // realfs/fakefs: this description's file position is `offset`, not the
     // host descriptor's, and its access mode and status flags are `flags`,

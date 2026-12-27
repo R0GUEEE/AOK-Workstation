@@ -55,6 +55,23 @@ static int file(const char *path, off_t size, int flags) {
         die(path);
     return fd;
 }
+// MADV_DONTFORK is said by "dc" in VmFlags: is it so of `flagged`, and not of the page before?
+static int kept_from_forks(char *flagged) {
+    char line[512];
+    int inside = 0, there = 0, before = 0;
+    FILE *f = fopen("/proc/self/smaps", "r");
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        unsigned long from, to;
+        if (sscanf(line, "%lx-%lx ", &from, &to) == 2)
+            inside = (uintptr_t) flagged >= from && (uintptr_t) flagged < to ? 1 :
+                (uintptr_t) flagged - 4096 >= from && (uintptr_t) flagged - 4096 < to ? 2 : 0;
+        else if (strncmp(line, "VmFlags:", 8) == 0 && strstr(line, " dc") != NULL)
+            there |= inside == 1, before |= inside == 2;
+    }
+    if (f != NULL)
+        fclose(f);
+    return there && !before;
+}
 static void ok(const char *name, int good, const char *when) {
     printf("%s %s %s\n", good ? "OK" : "BAD", name, when);
     fflush(stdout);
@@ -208,6 +225,16 @@ int main(void) {
     }
     if (read(done[0], &c, 1) != 1)
         die("child");
+    char *no_fork[4] = {
+        map(16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),
+        map(128 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0),
+        map(16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0),
+        map(16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd_named, 0),
+    };
+    no_fork[0][4096] = no_fork[2][4096] = 1;
+    for (int i = 0; i < 4; i++)
+        if (madvise(no_fork[i] + 4096, 8192, MADV_DONTFORK) < 0)
+            die("MADV_DONTFORK");
     look(100, "before");
     FILE *f = fopen("/realmnt/ready", "w");
     if (f == NULL)
@@ -220,6 +247,8 @@ int main(void) {
     if (write(go[1], "x", 1) != 1)
         die("go");
     look(200, "after");
+    ok("dontfork", kept_from_forks(no_fork[0] + 4096) && kept_from_forks(no_fork[1] + 4096) &&
+        kept_from_forks(no_fork[2] + 4096) && kept_from_forks(no_fork[3] + 4096), "after");
     if (read(done[0], &c, 1) != 1)
         die("child");
     ok("split-mapping", half[0] == 1 && half[2048] == 3, "after");

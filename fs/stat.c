@@ -716,6 +716,10 @@ static dword_t sys_statx_guest_abi(fd_t at_f, guest_addr_t path_addr, dword_t fl
     statx.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT_;
     if (is_mount_root)
         statx.stx_attributes |= STATX_ATTR_MOUNT_ROOT_;
+    statx.stx_attributes_mask |= FILE_IMMUTABLE_ | FILE_APPEND_ | FILE_NODUMP_; // (the same numbers)
+    if (file_flags_in_use())
+        statx.stx_attributes |= file_flags_at(at, path, !(flags & AT_SYMLINK_NOFOLLOW_)) &
+            (FILE_IMMUTABLE_ | FILE_APPEND_ | FILE_NODUMP_);
     if (user_write(statxbuf_addr, &statx, sizeof(statx)))
         return _EFAULT;
     dpkg_stat_trace_result("statx", at_f, path, 0, &stat, true);

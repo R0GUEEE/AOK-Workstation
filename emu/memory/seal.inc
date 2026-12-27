@@ -74,5 +74,23 @@ int mem_copy_seals(struct mem *dst, const struct mem *src) {
     free(dst->sealed);
     dst->sealed = sealed;
     dst->sealed_count = src->sealed_count;
+    // Less what MADV_DONTFORK kept from the child: where nothing is mapped nothing
+    // is sealed.
+    for (unsigned i = 0; i < src->sealed_count; i++) {
+        page_t end = src->sealed[i].end;
+        if (pt_mapped_prefix(dst, src->sealed[i].start, end - src->sealed[i].start) == end - src->sealed[i].start)
+            continue;
+        dst->sealed_count = 0;
+        for (i = 0; i < src->sealed_count; i++) {
+            end = src->sealed[i].end;
+            for (page_t page = src->sealed[i].start;
+                    (page = mem_next_mapped_or_reserved(dst, page, end)) < end; ) {
+                pages_t run = pt_mapped_prefix(dst, page, end - page);
+                if (mem_seal(dst, page, run) < 0)
+                    return _ENOMEM;
+                page += run;
+            }
+        }
+    }
     return 0;
 }

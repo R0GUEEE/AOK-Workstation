@@ -89,6 +89,13 @@ static int access_check_once(struct statbuf *stat, int check, struct mount *moun
 int access_check_file(struct statbuf *stat, int check, struct mount *mount, const char *path, struct fd *fd) {
     if (fusefs_decides(mount))
         return fusefs_permission(mount, path, fd, stat, check);
+    if (check & (AC_W | AC_TIMES)) {
+        dword_t flags = file_flags(mount, path, fd);
+        if ((flags & FILE_IMMUTABLE_) || ((flags & FILE_APPEND_) && !(check & AC_W)))
+            return _EPERM;
+        if (check & AC_TIMES)
+            return 0;
+    }
     if (check & AC_OWNER)
         return current->fsuid == stat->uid || capable_wrt_inode(stat, CAP_FOWNER_) ? 0 : _EPERM;
     check &= ~AC_ASKED;
@@ -111,6 +118,9 @@ int access_check_file(struct statbuf *stat, int check, struct mount *mount, cons
 int setattr_check(struct statbuf *stat, struct attr *attr, struct mount *mount, const char *path, struct fd *fd) {
     if (fusefs_decides(mount))
         return fusefs_permission(mount, path, fd, stat, attr->type == attr_size ? AC_W : AC_OWNER);
+    dword_t flags = file_flags(mount, path, fd);
+    if (flags & (attr->type == attr_size ? FILE_APPEND_ : FILE_IMMUTABLE_ | FILE_APPEND_))
+        return _EPERM;
     switch (attr->type) {
         case attr_mode:
             // Linux's inode_owner_or_capable(): the owner, or CAP_FOWNER.

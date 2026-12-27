@@ -169,6 +169,8 @@ static int target_from_path(struct xattr_target *t, struct fd *at, const char *p
 
 // Linux's xattr_permission.
 static int xattr_permission(const struct xattr_target *t, const char *name, bool write) {
+    if (write && (file_flags(target_mount(t), target_path(t), t->fd) & (FILE_IMMUTABLE_ | FILE_APPEND_)))
+        return _EPERM;
     if (has_prefix(name, "security.") || has_prefix(name, "system."))
         return 0;
     if (has_prefix(name, "trusted.")) {
@@ -514,7 +516,8 @@ static ssize_t do_listxattr(struct xattr_target *t, char *list, size_t size) {
     size_t out = 0;
     for (ssize_t i = 0; i < len; ) {
         size_t n = strnlen(all + i, (size_t) (len - i));
-        if (show_trusted || !has_prefix(all + i, "trusted.")) {
+        if (strcmp(all + i, XATTR_NAME_FILE_FLAGS_) != 0 &&
+                (show_trusted || !has_prefix(all + i, "trusted."))) {
             memmove(all + out, all + i, n);
             all[out + n] = '\0';
             out += n + 1;

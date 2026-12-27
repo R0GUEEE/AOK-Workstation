@@ -147,6 +147,26 @@ int generic_seek(struct fd *fd, off_t_ off, int whence, size_t size);
 #define AC_ASKED 0x100
 // Instead of them: may the caller do what only a file's owner may? EPERM if not.
 #define AC_OWNER 0x200
+// Neither read, write nor execute: only whether the file's flags allow its times to be
+// set, or with AC_W to be set to now.
+#define AC_TIMES 0x400
+
+// A file's flags, chattr's (kernel/xattr/file_flags.inc). Immutable: nothing about it
+// changes, nor what a directory holds. Append-only: a file is only added to, and a
+// directory's entries stay. Both are refused to root too, with EPERM.
+#define FILE_IMMUTABLE_ 0x10
+#define FILE_APPEND_ 0x20
+#define FILE_NODUMP_ 0x40
+#define FILE_NOATIME_ 0x80
+// Kept as an extended attribute no guest sees.
+#define XATTR_NAME_FILE_FLAGS_ FAKEFS_XATTR_FLAGS
+// The object is as struct xattr_ops has it. 0 until a file has had a flag.
+dword_t file_flags(struct mount *mount, const char *path, struct fd *fd);
+dword_t file_flags_at(struct fd *at, const char *path, bool follow); // for a path
+void file_flags_note(void); // one is there now
+bool file_flags_in_use(void);
+// A restore puts files back that have them.
+void file_flags_pause(bool pause);
 int generic_accessat(struct fd *dirfd, const char *path, int mode);
 int generic_statat(struct fd *at, const char *path, struct statbuf *stat, int flags);
 // Same as generic_statat, but also reports (via is_mount_root, when non-NULL)
@@ -366,6 +386,9 @@ struct mount {
     unsigned layered;
     // And how many are Landlock rules' (inode_get_ruled), the same.
     unsigned ruled;
+    // The files open for writing on it, by this mount and not another of the same
+    // filesystem: it cannot be made read-only while there are any.
+    atomic_uint writers;
 };
 extern lock_t mounts_lock;
 
@@ -537,10 +560,12 @@ enum mount_saved_kind {
     MOUNT_SAVED_FS = 1, // a filesystem a program mounted
     MOUNT_SAVED_BIND,   // a bind: PREFIX on the filesystem mounted at ORIGIN
     MOUNT_SAVED_AWAIT,  // the boot's own, which the session was using
+    MOUNT_SAVED_STATE,  // no mount to make: how the one there was set, whoever made it
 };
 struct mount_saved {
     uint32_t kind;
     int32_t flags;
+    int32_t shared, master, unbindable; // a STATE's: struct mount's propagation
     char *str[MOUNT_SAVED_STRINGS];
 };
 int mounts_saved(struct mount_saved **out, size_t *count_out);
@@ -548,6 +573,8 @@ void mounts_saved_free(struct mount_saved *saved, size_t count);
 // Make one again: 1 when it was made, 0 when something is mounted there
 // already, _ENODEV when what it needs is not mounted (yet).
 int mount_put_back(const struct mount_saved *saved);
+// Once the rest of the session is there: the flags and the propagation of each, from the STATEs.
+void mounts_put_back_state(const struct mount_saved *saved, size_t count);
 // A directory, opened as chdir() and chroot() open one (search permission).
 struct fd *fs_open_dir(const char *path);
 

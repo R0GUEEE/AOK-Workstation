@@ -20,6 +20,7 @@ ISH=${ISH:-$REPO/build/ish}
 ROOT=${1:-$REPO/build/devuan-arm64-test}
 IMG=${TMPDIR:-/tmp}/aok-ckpt-tmpfs-$$.img
 SH=/bin/dash
+[ -e "$ROOT/data/bin/dash" ] || SH=/bin/sh
 [ -d "$ROOT" ] || { echo "no root at $ROOT" >&2; exit 2; }
 [ -x "$ISH" ] || { echo "build/ish first" >&2; exit 2; }
 trap 'rm -f "$IMG"' EXIT
@@ -144,6 +145,36 @@ echo "A-run $(ACLTOOL --show /run | cut -d" " -f3,4)"
     fi
 else
     echo "  skip    | no compiler in this root: attributes and ACLs not checked"
+fi
+
+# chattr's flags, on a file, an append-only one and a directory with something in it.
+FLAGS=/var/tmp/aok-ckpt-flags
+if ISH_REAL_MNT="$REPO/tests/manual" "$ISH" -f "$ROOT" $SH -c "gcc -w -o $FLAGS /realmnt/file_flags_kept.c" >/dev/null 2>&1; then
+    FLAGSPROG='
+mount -t tmpfs tmpfs /run || exit 1
+mkdir /run/fixed; echo kept > /run/fixed/in; echo kept > /run/log
+FLAGTOOL --set 10 /run/fixed/in && FLAGTOOL --set 10 /run/fixed && FLAGTOOL --set 20 /run/log || echo "could not set"
+echo save IMAGE > /proc/ish/checkpoint
+(echo x > /run/fixed/in) 2>/dev/null && echo "F-written"
+(echo x > /run/fixed/new) 2>/dev/null && echo "F-made"
+(echo x > /run/log) 2>/dev/null && echo "F-emptied"
+echo more >> /run/log
+echo "F-fixed $(cat /run/fixed/in) $(ls /run/fixed)"
+echo "F-log $(tr "\n" . < /run/log)"
+FLAGTOOL --set 0 /run/fixed && echo x > /run/fixed/new && echo "F-freed $(ls /run/fixed | tr "\n" .)"
+'
+    rm -f "$IMG"
+    ISH_GUEST_CHECKPOINT=1 "$ISH" -f "$ROOT" $SH -c "$(printf '%s' "$FLAGSPROG" | sed "s|IMAGE|$IMG|; s|FLAGTOOL|$FLAGS|g")" >/dev/null 2>&1 || true
+    flags_back=$(ISH_RESTORE="$IMG" "$ISH" -f "$ROOT" 2>&1 | grep '^F-' || true)
+    echo "$flags_back" | sed 's/^/  flags   | /'
+    if [ "$(echo $flags_back)" = "F-fixed kept in F-log kept.more. F-freed in.new." ]; then
+        echo "  ok      | immutable and append-only came back"
+    else
+        echo "  FAIL    | the flags did not come back"
+        fail=1
+    fi
+else
+    echo "  skip    | no compiler in this root: chattr's flags not checked"
 fi
 
 [ $fail -eq 0 ] || { echo "FAIL: /run did not come back intact"; exit 1; }

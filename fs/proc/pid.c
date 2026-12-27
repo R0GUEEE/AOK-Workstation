@@ -1256,7 +1256,7 @@ static bool maps_region_continues(struct mem *mem, page_t start, page_t page,
     // Sealed memory is a mapping of its own (mseal).
     if (mem_range_sealed(mem, page, 1) != mem_range_sealed(mem, start, 1))
         return false;
-    const unsigned kind = P_RWX | P_SHARED | P_GROWSDOWN | P_ANONYMOUS;
+    const unsigned kind = P_RWX | P_SHARED | P_GROWSDOWN | P_ANONYMOUS | P_WIPEONFORK | P_DONTFORK;
     if ((pt->flags & kind) != (start_pt->flags & kind))
         return false;
     if (__atomic_load_n(&pt->locked, __ATOMIC_RELAXED) !=
@@ -1606,13 +1606,15 @@ static void proc_smaps_region(struct proc_data *buf, struct mem *mem, page_t sta
         // "lo" is VM_LOCKED and "lf" VM_LOCKONFAULT, in the places Linux's
         // flag order puts them after the ones printed here: " lo lf" when both
         // (MEASURED on 6.12, "rd wr mr mw me lo lf ac sd").
-        proc_printf(buf, "VmFlags:%s%s%s%s%s%s%s%s\n",
+        proc_printf(buf, "VmFlags:%s%s%s%s%s%s%s%s%s%s\n",
                 start_pt->flags & P_READ ? " rd" : "",
                 start_pt->flags & P_WRITE ? " wr" : "",
                 start_pt->flags & P_EXEC ? " ex" : "",
                 shared ? " sh" : "",
                 start_pt->locked ? " lo" : "",
+                start_pt->flags & P_DONTFORK ? " dc" : "",
                 start_pt->locked & PT_LOCKONFAULT ? " lf" : "",
+                start_pt->flags & P_WIPEONFORK ? " wf" : "",
                 mem_entry_is_secret(start_pt) ? " dd" : "",
                 mem_range_sealed(mem, start, 1) ? " sl" : "");
     }
@@ -1654,13 +1656,15 @@ static void proc_smaps_reservation(struct proc_data *buf, struct mem *mem, const
     for (size_t i = 0; i < sizeof(zero_rows) / sizeof(zero_rows[0]); i++)
         proc_printf(buf, "%s%8d kB\n", zero_rows[i], 0);
     // Locked, but with nothing resident, so Locked above is 0 all the same.
-    proc_printf(buf, "VmFlags:%s%s%s%s%s%s%s\n",
+    proc_printf(buf, "VmFlags:%s%s%s%s%s%s%s%s%s\n",
             l->flags & P_READ ? " rd" : "",
             l->flags & P_WRITE ? " wr" : "",
             l->flags & P_EXEC ? " ex" : "",
             shared ? " sh" : "",
             l->flags & MEM_LAZY_LOCKED ? " lo" : "",
+            l->flags & P_DONTFORK ? " dc" : "",
             l->flags & MEM_LAZY_LOCKONFAULT ? " lf" : "",
+            l->flags & P_WIPEONFORK ? " wf" : "",
             mem_unsealed_prefix(mem, l->start, l->end - l->start) == 0 ? " sl" : "");
 }
 

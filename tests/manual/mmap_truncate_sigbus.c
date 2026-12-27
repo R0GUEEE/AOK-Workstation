@@ -203,6 +203,21 @@ int main(int argc, char **argv) {
     ran += run_in_dir("cwd write", ".", 1);
     ran += run_in_dir("cwd read", ".", 0);
 
+#if defined(__x86_64__)
+    // Again in amd64's interpreter, which runs what the translator does not know. It had
+    // no recovery from this until 579: AOK-Workstation ended.
+    int jit = open("/proc/ish/amd64_jit", O_RDWR);
+    char state[3] = "";
+    if (jit >= 0 && read(jit, state, 2) == 2 && strcmp(state, "on") == 0 && pwrite(jit, "0", 1, 0) == 1) {
+        test_logf("== the interpreter ==\n");
+        run_in_dir("interpreter write", ".", 1);
+        run_in_dir("interpreter read", ".", 0);
+        check(pwrite(jit, "1", 1, 0) == 1, "the translator is on again");
+    }
+    if (jit >= 0)
+        close(jit);
+#endif
+
     check(ran > 0, "at least one filesystem exercised the truncate-mmap fault");
 
     return finish_suite("mmap_truncate_sigbus");
