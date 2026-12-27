@@ -1994,6 +1994,118 @@ static ssize_t proc_pid_mem_pwrite(struct proc_entry *entry, struct proc_data *b
 }
 
 
+
+// ---- /proc/<pid>/map_files ------------------------------------------------
+// Linux's directory of symlinks named "<start>-<end>" for each file-backed
+// mapping, where the link target is the mapped file's path (with " (deleted)"
+// when the file has been unlinked). CRIU reads it to reconstruct mappings.
+struct map_files_entry {
+    uint64_t start, end;
+    char path[MAX_PATH];
+};
+
+static bool map_files_collect(struct proc_entry *entry, unsigned long want, struct map_files_entry *out) {
+    struct task *task = proc_get_task(entry);
+    if ((task == NULL) || (task->exiting == true)) {
+        proc_put_task(task);
+        return false;
+    }
+    bool stale;
+    struct mm *mm = proc_entry_mm_retain(entry, task, &stale);
+    proc_put_task(task);
+    struct mem *mem = mm ? &mm->mem : NULL;
+    if (mem == NULL)
+        return false;
+    mem_read_lock_quiesce_aware(mem);
+    struct maps_mark mark = {0};
+    unsigned long n = 0;
+    bool found = false;
+    struct maps_heads heads = {0};
+    struct proc_data buf = {0};
+    page_t page = 0;
+    while (page < mem->page_limit) {
+        while (page < mem->page_limit && mem_pt(mem, page) == NULL)
+            mem_next_page(mem, &page);
+        if (page >= mem->page_limit)
+            break;
+        page_t start = page;
+        struct pt_entry *start_pt = mem_pt(mem, start);
+        while (page < mem->page_limit) {
+            struct pt_entry *pt = mem_pt(mem, page);
+            if (pt == NULL || !maps_region_continues(mem, start, page, start_pt, pt))
+                break;
+            page_t prev = page;
+            mem_next_page(mem, &page);
+            if (page != prev + 1) {
+                page = prev + 1;
+                break;
+            }
+        }
+        page_t end = page;
+        if (start_pt->data != NULL && start_pt->data->fd != NULL) {
+            if (n == want) {
+                maps_head_region(&heads, &buf, start, end, start_pt);
+                struct maps_head *head = heads.count != 0 ? &heads.heads[heads.count - 1] : NULL;
+                if (head != NULL && head->fd != NULL) {
+                    bool unreachable = false;
+                    char path[MAX_PATH];
+                    path[0] = '\0';
+                    generic_getpath_shown(head->fd, path, &unreachable);
+                    maps_mark_deleted(head->fd, path, unreachable, &mark);
+                    out->start = (uint64_t) start << PAGE_BITS;
+                    out->end = (uint64_t) end << PAGE_BITS;
+                    snprintf(out->path, sizeof(out->path), "%s", path);
+                    found = true;
+                }
+                if (head != NULL && head->fd != NULL) {
+                    fd_close(head->fd);
+                    head->fd = NULL;
+                }
+                break;
+            }
+            n++;
+        }
+    }
+    mem_read_unlock_quiesce_aware(mem);
+    for (unsigned i = 0; i < heads.count; i++)
+        if (heads.heads[i].fd != NULL)
+            fd_close(heads.heads[i].fd);
+    free(heads.heads);
+    free(buf.data);
+    mm_release(mm);
+    return found;
+}
+
+static struct proc_dir_entry proc_pid_map_files_entry;
+
+static bool proc_pid_map_files_readdir(struct proc_entry *entry, unsigned long *index,
+        struct proc_entry *next_entry) {
+    struct map_files_entry found;
+    if (!map_files_collect(entry, *index, &found))
+        return false;
+    (*index)++;
+    *next_entry = (struct proc_entry) {&proc_pid_map_files_entry,
+        .pid = entry->pid, .fd = (sdword_t) (*index - 1)};
+    return true;
+}
+
+static void proc_pid_map_files_getname(struct proc_entry *entry, char *buf) {
+    struct map_files_entry found;
+    if (map_files_collect(entry, (unsigned long) entry->fd, &found))
+        snprintf(buf, 256, "%llx-%llx", (unsigned long long) found.start,
+                (unsigned long long) found.end);
+    else
+        buf[0] = '\0';
+}
+
+static int proc_pid_map_files_readlink(struct proc_entry *entry, char *buf) {
+    struct map_files_entry found;
+    if (!map_files_collect(entry, (unsigned long) entry->fd, &found))
+        return _ENOENT;
+    snprintf(buf, MAX_PATH, "%s", found.path);
+    return 0;
+}
+
 static struct proc_dir_entry proc_pid_fd;
 static struct proc_dir_entry proc_pid_fdinfo_entry;
 
@@ -2803,6 +2915,8 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"gid_map", S_IFREG | 0644, .show = proc_pid_gid_map_show, .update = proc_pid_gid_map_update},
     {"io", S_IFREG | 0400, .show = proc_pid_io_show, .ptrace_read = true},
     {"limits", .show = proc_pid_limits_show},
+    {"map_files", S_IFDIR | 0500, .readdir = proc_pid_map_files_readdir,
+        .ptrace_read = true},
     {"maps", .show = proc_pid_maps_show, .ptrace_read = true},
     // 0600 like Linux, not the 0444 default: the mode is the first gate, and
     // the credential check in the handlers is the second.
@@ -2868,6 +2982,10 @@ static mode_t_ proc_pid_fd_getmode(struct proc_entry *entry) {
 
 static struct proc_dir_entry proc_pid_fd = {NULL, S_IFLNK, .getmode = proc_pid_fd_getmode,
     .getname = proc_pid_fd_getname, .readlink = proc_pid_fd_readlink};
+
+static struct proc_dir_entry proc_pid_map_files_entry = {NULL, S_IFLNK,
+    .getname = proc_pid_map_files_getname, .readlink = proc_pid_map_files_readlink,
+    .ptrace_read = true};
 
 static struct proc_dir_entry proc_pid_fdinfo_entry = {NULL, S_IFREG,
     .getname = proc_pid_fd_getname, .show = proc_pid_fdinfo_show};

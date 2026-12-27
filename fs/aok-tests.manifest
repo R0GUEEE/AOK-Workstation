@@ -535,6 +535,7 @@ acct_records.c                 run root
 tmpfs_mmap.c                   run
 tmpfs_statfs.c                 run
 tmpfs_append.c                 run
+proc_map_files.c               run
 memfd_mmap.c                   run
 mount_stdev.c                  run
 mount_cross_dev.c              run root
