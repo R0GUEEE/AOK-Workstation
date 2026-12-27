@@ -1,4 +1,5 @@
 #include "fs/sock/sock_internal.h"
+#include "fs/xnet_internal.h"
 
 lock_t peer_lock = LOCK_INITIALIZER;
 
@@ -1097,6 +1098,10 @@ static int sock_setflags(struct fd *fd, dword_t flags) {
 }
 
 static int sock_close(struct fd *fd) {
+    if (fd->socket.xnet != NULL)
+        xnet_release(fd);
+    if (fd->socket.xudp != NULL)
+        xnet_udp_release(fd);
     sockrestart_end_listen(fd);
     if (fd->socket.domain == AF_LOCAL_ && fd->socket.listening)
         unix_listener_unregister(fd);

@@ -1,3 +1,4 @@
+#include "fs/xnet_internal.h"
 #include "fs/sock/sock_internal.h"
 
 struct unix_inflight_user {
@@ -581,6 +582,11 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
     struct fd *sock = sock_getfd(sock_fd, &sock_err);
     if (sock == NULL)
         return sock_err;
+    if (sock->socket.xnet != NULL) {
+        int gate = xnet_io_gate(sock, (flags & MSG_DONTWAIT_) != 0);
+        if (gate != 0)
+            return gate;
+    }
 
     struct msghdr msg = {};
     struct guest_msghdr_marshaled msg_fake;
@@ -862,7 +868,15 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
                 host_msg = &resume_msg;
             if (unix_seqpacket_send)
                 send_res = unix_seqpacket_sendmsg(sock, &msg, real_flags, dgram_scm_cookie, have_sent_cred ? &sent_cred : NULL);
-            else
+            else if (sock->socket.type == SOCK_DGRAM_ &&
+                    (atomic_load(&xnet_on) || sock->socket.xudp != NULL) &&
+                    xnet_udp_sendmsg(sock, host_msg, real_flags, &send_res)) {
+                if (send_res < 0) {
+                    err = errno_map();
+                    goto out_free_scm;
+                }
+                goto out_free_iov;
+            } else
                 send_res = sendmsg(sock->real_fd, host_msg, real_flags);
             if (send_res >= 0) {
                 if (!send_all)
@@ -1398,6 +1412,11 @@ static int_t sys_recvmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
     struct fd *sock = sock_getfd(sock_fd, &sock_err);
     if (sock == NULL)
         return sock_err;
+    if (sock->socket.xnet != NULL) {
+        int gate = xnet_io_gate(sock, (flags & MSG_DONTWAIT_) != 0);
+        if (gate != 0)
+            return gate;
+    }
 
     struct msghdr msg = {};
     struct guest_msghdr_marshaled msg_fake;
@@ -1604,6 +1623,9 @@ static int_t sys_recvmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
                     ((struct sockaddr *) attempt->msg_name)->sa_family = AF_UNIX;
                     attempt->msg_namelen = sizeof(sa_family_t);
                 }
+            } else if (unix_dgram && sock->socket.xudp != NULL &&
+                    xnet_udp_recvmsg(sock, attempt, host_flags, &res)) {
+                // xnet unwrapped the relay header and set msg_name to the real source.
             } else {
                 res = recvmsg(sock->real_fd, attempt, host_flags);
             }

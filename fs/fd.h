@@ -359,6 +359,10 @@ struct fd {
             // nowhere. See sys_connect_common.
             bool inet_port0_peer;
 
+            // Transparent forwarding to the app's SOCKS5 entry (fs/xnet.c).
+            struct xnet_conn *xnet;
+            struct xnet_udp *xudp;
+
             uint32_t netlink_port_id;
             uint32_t netlink_groups;
             char *netlink_reply;

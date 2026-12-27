@@ -12,6 +12,7 @@ fs_src = files(
     'file_handle.c',
     'path.c',
     'net_route.c',
+    'xnet.c',
     'real.c',
     'fake.c',
     'hostfs.c',

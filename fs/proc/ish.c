@@ -1,3 +1,4 @@
+#include "fs/xnet.h"
 #include "kernel/diag.h"
 #include "fs/proc.h"
 #include "fs/proc/ish.h"
@@ -2512,6 +2513,12 @@ static int proc_ish_show_diag(struct proc_entry *UNUSED(entry), struct proc_data
     return 0;
 }
 
+static int proc_ish_show_xnet(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    char text[2048];
+    proc_buf_append(buf, text, ish_xnet_describe(text, sizeof(text)));
+    return 0;
+}
+
 struct proc_children proc_ish_children = PROC_CHILDREN({
     {"amd64_jit", S_IFREG | 0644, .show = proc_ish_show_amd64_jit, .update = proc_ish_update_amd64_jit},
     {"amd_jit", S_IFREG | 0644, .show = proc_ish_show_amd64_jit, .update = proc_ish_update_amd64_jit},
@@ -2560,6 +2567,7 @@ struct proc_children proc_ish_children = PROC_CHILDREN({
     {"workspace", S_IFREG | 0666, .show = proc_ish_show_workspace, .update = proc_ish_update_workspace},
     {"diag", .show = proc_ish_show_diag},
     {"thermal_state", .show = proc_ish_show_thermal_state},
+    {"xnet", .show = proc_ish_show_xnet},
     {"timezone", .show = proc_ish_show_timezone},
     {"version", .show = proc_ish_show_version},
     {"wake_signals", .show = proc_ish_show_wake_signals},

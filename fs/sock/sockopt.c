@@ -1,4 +1,5 @@
 #include "fs/sock/sock_internal.h"
+#include "fs/xnet_internal.h"
 
 void sock_init_emulation_defaults(struct fd *fd) {
     strcpy(fd->socket.tcp_congestion, DEFAULT_TCP_CONGESTION);
@@ -1076,6 +1077,14 @@ static int_t sys_getsockopt_guest_abi(fd_t sock_fd, dword_t level, dword_t optio
         dword_t recverr = sock->socket.ipv6_recverr;
         sockopt_store_value(value, user_value_len, &value_len, &recverr, sizeof(recverr));
     } else if (level == SOL_SOCKET_ && option == SO_ERROR_) {
+        if (sock->socket.xnet != NULL) {
+            int xerr = 0;
+            if (xnet_so_error(sock, &xerr)) {
+                dword_t v = (dword_t) xerr;
+                sockopt_store_value(value, user_value_len, &value_len, &v, sizeof(v));
+                return 0;
+            }
+        }
         dword_t socket_error;
         if (sock->socket.domain == AF_NETLINK_ && sock->real_fd < 0) {
             socket_error = 0;

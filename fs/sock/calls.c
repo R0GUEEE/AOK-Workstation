@@ -1,4 +1,6 @@
 #include "fs/sock/sock_internal.h"
+#include "fs/xnet.h"
+#include "fs/xnet_internal.h"
 
 // Consumes SOCK_FD, the host socket, whatever happens: on success it belongs
 // to the new descriptor, and on failure it is closed here. A failed f_install
@@ -1247,6 +1249,29 @@ static int_t sys_connect_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t
                fd_getflags(sock), host_flags);
     }
 
+    // Transparent forwarding to the app's SOCKS5 entry. Hook after the guest's
+    // address is in host form and its deferred bind is materialised, before
+    // NAT or the host connect(). XNET_PASS means "carry on as before".
+    if (sock->socket.type == SOCK_STREAM_ &&
+            (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_)) {
+        if (sock->socket.xnet != NULL) {
+            int xres = xnet_reconnect(sock);
+            if (xres != XNET_PASS)
+                return xres;
+        } else if (atomic_load(&xnet_on)) {
+            int xres = xnet_connect(sock, (void *) &sockaddr, sockaddr_len);
+            if (xres != XNET_PASS)
+                return xres;
+        }
+    }
+    if (sock->socket.type == SOCK_DGRAM_ &&
+            (sock->socket.domain == AF_INET_ || sock->socket.domain == AF_INET6_) &&
+            (atomic_load(&xnet_on) || sock->socket.xudp != NULL)) {
+        int xres = xnet_udp_connect(sock, (void *) &sockaddr, sockaddr_len);
+        if (xres != XNET_PASS)
+            return xres;
+    }
+
     int saved_host_flags = -1;
     bool forced_nonblocking_connect = false;
     if (!(fd_getflags(sock) & O_NONBLOCK_) &&
@@ -1943,6 +1968,21 @@ static int_t sys_getsockname_common(fd_t sock_fd, guest_addr_t sockaddr_addr, gu
     // would tell the guest that its AF_INET socket is an unnamed AF_UNIX one.
     // Answer with the family the guest knows it by and a zero address -- the
     // state an unbound socket of that family is genuinely in.
+    if (sock->socket.xnet != NULL) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen = sizeof(xaddr);
+        int xres = xnet_getsockname(sock, &xaddr, &xlen);
+        if (xres != XNET_PASS) {
+            if (xres < 0)
+                return xres;
+            int err = sockaddr_write(sockaddr_addr, &xaddr, sockaddr_len, &xlen);
+            if (err < 0)
+                return err;
+            if (user_put(sockaddr_len_addr, xlen))
+                return _EFAULT;
+            return 0;
+        }
+    }
     if (sock->socket.ckpt_hungup) {
         dword_t real_len = sock_ckpt_hungup_addr_len(sock->socket.domain);
         memset(sockaddr, 0, sizeof(sockaddr));
@@ -2066,6 +2106,21 @@ static int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, gu
     // name, and says so.
     if (sock->socket.inet_port0_peer)
         return _ENOTCONN;
+    if (sock->socket.xnet != NULL) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen = sizeof(xaddr);
+        int xres = xnet_getpeername(sock, &xaddr, &xlen);
+        if (xres != XNET_PASS) {
+            if (xres < 0)
+                return xres;
+            int err = sockaddr_write(sockaddr_addr, &xaddr, sockaddr_len, &xlen);
+            if (err < 0)
+                return err;
+            if (user_put(sockaddr_len_addr, xlen))
+                return _EFAULT;
+            return 0;
+        }
+    }
     // See the matching comment in sys_getsockname_common: this must be a
     // fixed-size buffer, not one sized by the untrusted guest-requested
     // length. stress-ng's --sock stressor's getpeername() calls with a
@@ -2075,6 +2130,22 @@ static int_t sys_getpeername_common(fd_t sock_fd, guest_addr_t sockaddr_addr, gu
     // copy_unix_name's unsigned length subtraction, drove an out-of-bounds
     // write) whenever the guest's requested length was too small to hold it.
     char sockaddr[sizeof(struct sockaddr_storage)];
+
+    if (sock->socket.xudp != NULL) {
+        struct sockaddr_storage xaddr;
+        socklen_t xlen = sizeof(xaddr);
+        int xres = xnet_udp_getpeername(sock, &xaddr, &xlen);
+        if (xres != XNET_PASS) {
+            if (xres < 0)
+                return xres;
+            int err = sockaddr_write(sockaddr_addr, &xaddr, sockaddr_len, &xlen);
+            if (err < 0)
+                return err;
+            if (user_put(sockaddr_len_addr, xlen))
+                return _EFAULT;
+            return 0;
+        }
+    }
 
     // A restore rebuilt this one with its peer already gone, which is what
     // ENOTCONN means. Asking the host would name the closed socketpair end.
@@ -2287,6 +2358,11 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
     struct fd *sock = sock_getfd(sock_fd, &sock_err);
     if (sock == NULL)
         return sock_err;
+    if (sock->socket.xnet != NULL) {
+        int gate = xnet_io_gate(sock, (flags & MSG_DONTWAIT_) != 0);
+        if (gate != 0)
+            return gate;
+    }
     if (sock->socket.domain == AF_LOCAL_) {
         int peer_err = unix_socket_finish_peer(sock);
         if (peer_err < 0)
@@ -2351,6 +2427,24 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
             goto error;
         if (sock->socket.domain == AF_INET_ && !sock->socket.net_emul)
             inet_nat_rewrite_dest(sock, &sockaddr);
+    }
+    // UDP through the app's SOCKS5 entry (fs/xnet.c): wraps the datagram and
+    // sends it to the relay on the guest's own socket.
+    if (sock->socket.type == SOCK_DGRAM_ &&
+            (atomic_load(&xnet_on) || sock->socket.xudp != NULL)) {
+        struct iovec iov = {.iov_base = buffer, .iov_len = len};
+        struct msghdr m = {
+            .msg_name = sockaddr_addr ? (void *) &sockaddr : NULL,
+            .msg_namelen = sockaddr_len,
+            .msg_iov = &iov, .msg_iovlen = 1,
+        };
+        ssize_t xres = 0;
+        if (xnet_udp_sendmsg(sock, &m, real_flags, &xres)) {
+            free(buffer);
+            if (xres < 0)
+                return errno_map();
+            return (int_t) xres;
+        }
     }
     if (sock->socket.net_emul_icmp) {
         ssize_t sent = net_emul_icmp_send(sock, buffer, len, sockaddr_addr != 0 ? &sockaddr : NULL);
@@ -2529,6 +2623,11 @@ static int_t sys_recvfrom_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t
     struct fd *sock = sock_getfd(sock_fd, &sock_err);
     if (sock == NULL)
         return sock_err;
+    if (sock->socket.xnet != NULL) {
+        int gate = xnet_io_gate(sock, (flags & MSG_DONTWAIT_) != 0);
+        if (gate != 0)
+            return gate;
+    }
     if (sock->socket.domain == AF_LOCAL_) {
         int peer_err = unix_socket_finish_peer(sock);
         if (peer_err < 0)
@@ -2681,6 +2780,19 @@ static int_t sys_recvfrom_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t
                     ((struct sockaddr *) sockaddr)->sa_family = AF_UNIX;
             } else if (sockaddr_addr == 0 && sockaddr_len_addr == 0) {
                 res = recv(sock->real_fd, buffer + got, recv_cap - got, host_flags);
+            } else if (sock->socket.type == SOCK_DGRAM_ && sock->socket.xudp != NULL) {
+                struct iovec iov = {.iov_base = buffer + got, .iov_len = recv_cap - got};
+                struct msghdr m = {
+                    .msg_name = sockaddr_addr != 0 ? (void *) sockaddr : NULL,
+                    .msg_namelen = sockaddr_len,
+                    .msg_iov = &iov, .msg_iovlen = 1,
+                };
+                if (xnet_udp_recvmsg(sock, &m, host_flags, &res)) {
+                    sockaddr_len = m.msg_namelen;
+                    if (host_call_guarded)
+                        socket_blocking_syscall_end();
+                    break;
+                }
             } else {
                 res = recvfrom(sock->real_fd, buffer + got, recv_cap - got, host_flags,
                                sockaddr_addr != 0 ? (void *) sockaddr : NULL,

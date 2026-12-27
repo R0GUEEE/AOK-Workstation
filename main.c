@@ -29,6 +29,7 @@
 #include "kernel/checkpoint.h"
 #include "xX_main_Xx.h"
 #include "platform/platform.h"
+#include "fs/xnet.h"
 #ifdef ISH_OFFLOAD_SELFTEST
 #include "tests/offload_selftest.inc"
 #endif
@@ -1019,6 +1020,9 @@ int main(int argc, char *const argv[]) {
     // command, rather than after both. See kernel/init.h: doing it afterwards
     // made every /AOK path (and every /dev node this creates) unreachable to
     // the one command the CLI was asked to run.
+    const char *xnet_config = getenv("ISH_XNET_CONFIG");
+    if (xnet_config != NULL && ish_xnet_load_file(xnet_config) < 0)
+        fprintf(stderr, "ISH_XNET_CONFIG: could not apply %s\n", xnet_config);
     ish_boot_setup_hook = setup_host_mounts;
 #ifdef ISH_OFFLOAD_SELFTEST
     offload_selftest_register();
