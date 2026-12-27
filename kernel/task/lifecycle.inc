@@ -56,6 +56,8 @@ static struct task *task_create_pid_(struct task *parent, pid_t_ want_pid) {
     task->prof_slot = -1; // never inherited; see the field's comment
     task->cpu_time_banked = false; // per-task, not inherited via the parent copy
     task->host_thread_started = false; // ditto; task_start sets it
+    task->cpu_clock = NULL; // ditto; see thread_cpu_clock_get
+    task->cpu_clock_ended = false;
     task->exit_rusage_counted = false; // ditto; do_exit sets it
     // Not inherited either: the copy above would give a child its parent's
     // age. /proc/<pid>/stat field 22, which was hardcoded 0.
@@ -230,6 +232,8 @@ static struct task *task_create_pid_(struct task *parent, pid_t_ want_pid) {
     task->group_handoff = 0;
     task->poll_restart_valid = false;
     task->sleep_restart_valid = false;
+    task->timed_restart_valid = TIMED_RESTART_NONE;
+    task->cpu_before_utime = task->cpu_before_stime = (struct timeval_) {0};
     task->restart_nohand_pending = false;
     task->restart_sys_pending = false;
     task->futex_restart_futex = NULL;
@@ -380,6 +384,7 @@ static void task_free_final(struct task *task) {
     // A native program recorded by execve but never reached -- the task died
     // between the exec and its first execution (task_start failing, say).
     native_exec_discard_pending(task);
+    thread_cpu_clock_end(task); // already done, but for one that never ran
     native_env_discard(task);
     native_cmdline_discard(task);
     native_sigtable_discard(task);
@@ -876,6 +881,11 @@ void task_pthread_canary_note_unwind(void);
 
 static void *task_thread(void *task) {
     current = task;
+    // Its creator says this too, once pthread_create comes back to it, and the
+    // new thread can have run guest code by then: a CPU timer armed first thing
+    // was timed from its creator's CPU time, and came that much late.
+    current->thread = pthread_self();
+    current->host_thread_started = true;
 
     // The wake signals are blocked on entry (task_start created us that way).
     // Instantiate the thread-local storage sigusr1_handler relies on -- on this

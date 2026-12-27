@@ -55,6 +55,9 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
+#include <sys/ipc.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/time.h>
@@ -62,6 +65,18 @@
 #include <time.h>
 #include <unistd.h>
 
+// 32-bit musl leaves out the calls that have a time64 form, and those that only
+// socketcall() and ipc() made once. A struct timespec there has 64-bit seconds.
+#ifndef SYS_clock_nanosleep
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#endif
+#ifndef SYS_semtimedop
+#define SYS_semtimedop SYS_semtimedop_time64
+#endif
+#ifdef SYS__newselect
+#undef SYS_select
+#define SYS_select SYS__newselect
+#endif
 #ifndef CLOCK_BOOTTIME
 #define CLOCK_BOOTTIME 7
 #endif
@@ -139,6 +154,27 @@ static struct timespec to_ts(double s) {
     return t;
 }
 
+static double tv_d(struct timeval t) {
+    return (double) t.tv_sec + (double) t.tv_usec / 1e6;
+}
+
+// CPU for a child, or a thread, to have used before the save.
+#define BURN_CHILD 0.3
+static void burn_own(void) {
+    double from = now(CLOCK_THREAD_CPUTIME_ID);
+    for (volatile unsigned long x = 0; now(CLOCK_THREAD_CPUTIME_ID) - from < BURN_CHILD; )
+        for (int i = 0; i < 10000; i++)
+            x += (unsigned long) i;
+}
+static void burn_and_exit(void) {
+    burn_own();
+    _exit(0);
+}
+static void *burn_thread(void *arg) {
+    burn_own();
+    return arg;
+}
+
 static double ts_d(struct timespec t) {
     return (double) t.tv_sec + (double) t.tv_nsec / 1e9;
 }
@@ -207,13 +243,19 @@ static void *spinner(void *arg) {
 enum sleep_kind {
     SL_NANOSLEEP, SL_CNS_MONO, SL_CNS_REAL, SL_CNS_BOOT,
     SL_POLL, SL_PPOLL, SL_SELECT, SL_PSELECT, SL_EPOLL_WAIT, SL_EPOLL_PWAIT,
+    SL_FUTEX, SL_SIGWAIT, SL_SEMOP, SL_RECV, SL_CNS_CPU,
     SL_COUNT
 };
 static const char *sleep_name[SL_COUNT] = {
     "nanosleep", "clock_nanosleep-monotonic", "clock_nanosleep-realtime",
     "clock_nanosleep-boottime", "poll", "ppoll", "select", "pselect6",
     "epoll_wait", "epoll_pwait",
+    "futex", "sigtimedwait", "semtimedop", "recv", "clock_nanosleep-cpu",
 };
+// What each says when its time is up.
+static int sleep_timeout_errno(enum sleep_kind k) {
+    return k == SL_FUTEX ? ETIMEDOUT : k == SL_SIGWAIT || k == SL_SEMOP || k == SL_RECV ? EAGAIN : 0;
+}
 struct sleeper {
     enum sleep_kind kind;
     int available;
@@ -221,6 +263,7 @@ struct sleeper {
     volatile int started, done;
     double m0, b0, r0;          // just before the call
     double m1, b1, r1;          // just after it
+    double c0, c1;              // the process's CPU time, likewise
     long rc;
     int err;
 };
@@ -233,6 +276,21 @@ static void *sleeper_thread(void *arg) {
     int ep = -1;
     if (s->kind == SL_EPOLL_WAIT || s->kind == SL_EPOLL_PWAIT)
         ep = epoll_create1(0);
+    int word = 0, sem = -1, udp = -1;
+    struct { unsigned short num; short op, flags; } take = {0, -1, 0};
+    sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    if (s->kind == SL_SIGWAIT)
+        pthread_sigmask(SIG_BLOCK, &usr1, NULL);
+    if (s->kind == SL_SEMOP)
+        sem = (int) syscall(SYS_semget, IPC_PRIVATE, 1, 0600);
+    if (s->kind == SL_RECV) {
+        struct timeval tv = {(time_t) s->dur, 0};
+        udp = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(udp, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    s->c0 = now(CLOCK_PROCESS_CPUTIME_ID);
     s->m0 = now(CLOCK_MONOTONIC);
     s->b0 = now(CLOCK_BOOTTIME);
     s->r0 = now(CLOCK_REALTIME);
@@ -267,11 +325,25 @@ static void *sleeper_thread(void *arg) {
 #endif
     case SL_EPOLL_PWAIT:
         rc = syscall(SYS_epoll_pwait, ep, &ev, 1, (int) ms, NULL, 8); break;
+    case SL_FUTEX:
+        rc = syscall(SYS_futex, &word, 0 /* FUTEX_WAIT */, 0, &ts, NULL, 0); break;
+    case SL_SIGWAIT:
+        rc = syscall(SYS_rt_sigtimedwait, &usr1, NULL, &ts, 8); break;
+    case SL_SEMOP:
+        rc = syscall(SYS_semtimedop, sem, &take, 1, &ts); break;
+    case SL_RECV: {
+        char c;
+        rc = syscall(SYS_recvfrom, udp, &c, 1, 0, NULL, NULL); break; }
+    case SL_CNS_CPU:
+        rc = syscall(SYS_clock_nanosleep, CLOCK_PROCESS_CPUTIME_ID, 0, &ts, NULL); break;
     default:
         break;
     }
     s->err = rc < 0 ? errno : 0;
+    s->c1 = now(CLOCK_PROCESS_CPUTIME_ID);
     s->m1 = now(CLOCK_MONOTONIC);
+    if (sem >= 0)
+        syscall(SYS_semctl, sem, 0, IPC_RMID, 0);
     s->b1 = now(CLOCK_BOOTTIME);
     s->r1 = now(CLOCK_REALTIME);
     s->rc = rc;
@@ -307,13 +379,28 @@ static int sleep_available(enum sleep_kind k) {
 
 // A sleep asked for TIME_T_MAX, the way `sleep infinity` asks, which must still
 // be asleep after the restore rather than wake with an overflowed deadline.
-static volatile int forever_started, forever_done;
+static volatile int forever_started, forever_done, forever_polled;
 static void *forever_sleeper(void *arg) {
     (void) arg;
     struct timespec ts = {INT64_MAX, 999999999};
     forever_started = 1;
+#ifdef SYS_clock_nanosleep_time64
+    syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, &ts, NULL);    // nanosleep's seconds are 32-bit
+#else
     syscall(SYS_nanosleep, &ts, NULL);
+#endif
     forever_done = 1;
+    for (;;)
+        pause();
+    return NULL;
+}
+
+// And a poll, whose deadline overflowed whether or not a save came.
+static void *forever_poller(void *arg) {
+    (void) arg;
+    struct timespec ts = {(time_t) (~0ULL >> (65 - 8 * sizeof(time_t))), 999999999};
+    ppoll(NULL, 0, &ts, NULL);
+    forever_polled = 1;
     for (;;)
         pause();
     return NULL;
@@ -321,15 +408,14 @@ static void *forever_sleeper(void *arg) {
 
 // ---- the CPU burner --------------------------------------------------------
 //
-// Burns CPU for the CPU-time timers, and keeps its own account of what it has
-// burned. A restored thread is a new host thread, so the CPU clocks start near
-// zero again after a restore; the burner notices the drop and adds what it had
-// before it to what it burns after, which is the CPU time the timers count.
+// Burns CPU for the CPU-time timers, and watches the CPU clocks, which a restore
+// must continue: a restored thread is a new host thread, and they once started
+// near zero again.
 
 static volatile int burn_go = 1;
 static pthread_mutex_t burn_lock = PTHREAD_MUTEX_INITIALIZER;
-static double burn_thread_before, burn_thread_last;    // own thread CPU
-static double burn_proc_before, burn_proc_last;        // process CPU
+static double burn_thread_last, burn_proc_last;         // own thread CPU, process CPU
+static double burn_back;                               // furthest either went backward
 static double burn_thread_base, burn_proc_base;        // at the armings
 static timer_t tcpu_timer;
 static volatile int tcpu_armed;
@@ -361,16 +447,10 @@ static void *burner(void *arg) {
             x += (unsigned long) i * 2654435761u;
         double t = now(CLOCK_THREAD_CPUTIME_ID), p = now(CLOCK_PROCESS_CPUTIME_ID);
         pthread_mutex_lock(&burn_lock);
-        // A clock that went BACKWARD is a restore: bank what was burned
-        // before it.
-        if (t + 0.5 < burn_thread_last) {
-            burn_thread_before += burn_thread_last - burn_thread_base;
-            burn_thread_base = 0;
-        }
-        if (p + 0.5 < burn_proc_last) {
-            burn_proc_before += burn_proc_last - burn_proc_base;
-            burn_proc_base = 0;
-        }
+        if (burn_thread_last - t > burn_back)
+            burn_back = burn_thread_last - t;
+        if (burn_proc_last - p > burn_back)
+            burn_back = burn_proc_last - p;
         burn_thread_last = t;
         burn_proc_last = p;
         pthread_mutex_unlock(&burn_lock);
@@ -381,13 +461,13 @@ static void *burner(void *arg) {
 // What the burner has burned since the armings, across a restore.
 static double burned_thread(void) {
     pthread_mutex_lock(&burn_lock);
-    double v = burn_thread_before + burn_thread_last - burn_thread_base;
+    double v = burn_thread_last - burn_thread_base;
     pthread_mutex_unlock(&burn_lock);
     return v;
 }
 static double burned_proc(void) {
     pthread_mutex_lock(&burn_lock);
-    double v = burn_proc_before + burn_proc_last - burn_proc_base;
+    double v = burn_proc_last - burn_proc_base;
     pthread_mutex_unlock(&burn_lock);
     return v;
 }
@@ -568,7 +648,20 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 100000; i++)
             x += (unsigned long) i;
 
+    // What was used by a child waited for, by one not waited for until the
+    // restore, and by a thread that has ended.
+    pid_t reaped = fork();
+    if (reaped == 0)
+        burn_and_exit();
+    pid_t unreaped = fork();
+    if (unreaped == 0)
+        burn_and_exit();
     pthread_t th;
+    pthread_create(&th, NULL, burn_thread, NULL);
+    pthread_join(th, NULL);
+    waitpid(reaped, NULL, 0);
+    struct rusage before_children;
+    getrusage(RUSAGE_CHILDREN, &before_children);
     pthread_create(&th, NULL, spinner, NULL);
 
     // ---- alarm(), the reported case: a child using SIGALRM as a timeout.
@@ -656,11 +749,12 @@ int main(int argc, char **argv) {
         struct sleeper *s = &sleepers[k];
         s->kind = (enum sleep_kind) k;
         s->available = sleep_available(s->kind);
-        s->dur = k == SL_CNS_BOOT ? D_COUNTS_STOP : D_MONO;
+        s->dur = k == SL_CNS_BOOT ? D_COUNTS_STOP : k == SL_CNS_CPU ? D_CPU : D_MONO;
         if (s->available)
             pthread_create(&th, NULL, sleeper_thread, s);
     }
     pthread_create(&th, NULL, forever_sleeper, NULL);
+    pthread_create(&th, NULL, forever_poller, NULL);
     for (int k = 0; k < SL_COUNT; k++)
         while (sleepers[k].available && !sleepers[k].started)
             nanosleep(&(struct timespec) {0, 1000000}, NULL);
@@ -755,7 +849,8 @@ int main(int argc, char **argv) {
         // Everything on a clock is due within D_COUNTS_STOP of the armings;
         // the CPU-time timers need the burner to finish its D_CPU, which a
         // busy host may starve, so they get longer.
-        int cpu_waiting = (arrivals[SIG_TCPU].count == 0 || arrivals[SIGPROF].count == 0) &&
+        int cpu_waiting = (arrivals[SIG_TCPU].count == 0 || arrivals[SIGPROF].count == 0 ||
+                           !sleepers[SL_CNS_CPU].done) &&
                           m < restored_m + 20;
         if (m >= m0 + D_COUNTS_STOP + LATE + 1.0 && !cpu_waiting)
             break;
@@ -1044,13 +1139,20 @@ int main(int argc, char **argv) {
                 check(what, s->rc == 0 && s->b1 >= due - 0.01 && s->b1 <= hi,
                       "rc %ld errno %d, woke at boottime %.3f (due %.3f, or at the resume "
                       "%.3f)", s->rc, s->err, s->b1, due, boot_resumed);
+        } else if (k == SL_CNS_CPU) {
+            check(what, s->done && s->rc == 0 && s->c1 >= s->c0 + s->dur - 0.01 &&
+                        s->c1 <= s->c0 + s->dur + LATE,
+                  "%s, rc %ld errno %d, after %.3f s of the process's CPU (want %.3f)",
+                  s->done ? "woke" : "still asleep", s->rc, s->err,
+                  (s->done ? s->c1 : now(CLOCK_PROCESS_CPUTIME_ID)) - s->c0, s->dur);
         } else {
             double due = s->m0 + s->dur;
             if (!s->done)
                 check(what, 0, "still asleep at monotonic %.3f; due at %.3f",
                       now(CLOCK_MONOTONIC), due);
             else
-                check(what, s->rc == 0 && s->m1 >= due - 0.01 && s->m1 <= due + LATE,
+                check(what, s->err == sleep_timeout_errno(s->kind) &&
+                            s->m1 >= due - 0.01 && s->m1 <= due + LATE,
                       "rc %ld errno %d, woke at monotonic %.3f (due %.3f; %.3f s after "
                       "the resume)", s->rc, s->err, s->m1, due, s->r1 - resumed_at);
         }
@@ -1078,6 +1180,27 @@ int main(int argc, char **argv) {
           tg == 0 ? "ok" : strerror(errno), (long long) tfd_left.it_value.tv_sec);
     check("never-sleep", !forever_done, "a nanosleep of TIME_T_MAX %s",
           forever_done ? "RETURNED" : "is still asleep");
+    check("never-ppoll", !forever_polled, "a ppoll of TIME_T_MAX %s",
+          forever_polled ? "RETURNED" : "is still waiting");
+
+    // ---- 8. What had been used goes on from where it was.
+    check("cpu-clocks-forward", burn_back < 0.001,
+          "the CPU clocks went back by at most %.6f s", burn_back);
+    struct rusage u;
+    getrusage(RUSAGE_CHILDREN, &u);
+    check("cpu-children", tv_d(u.ru_utime) + tv_d(u.ru_stime) >= BURN_CHILD &&
+                          tv_d(u.ru_utime) >= tv_d(before_children.ru_utime),
+          "RUSAGE_CHILDREN has %.3f s of user time, and had %.3f",
+          tv_d(u.ru_utime), tv_d(before_children.ru_utime));
+    int zst = -1;
+    pid_t zw = wait4(unreaped, &zst, 0, &u);
+    check("cpu-zombie", zw == unreaped && WIFEXITED(zst) &&
+                        tv_d(u.ru_utime) + tv_d(u.ru_stime) >= BURN_CHILD,
+          "wait4 -> %d, %.3f s used", (int) zw, tv_d(u.ru_utime) + tv_d(u.ru_stime));
+    double main_cpu = now(CLOCK_THREAD_CPUTIME_ID), all_cpu = now(CLOCK_PROCESS_CPUTIME_ID);
+    check("cpu-ended-thread", all_cpu >= main_cpu + burned_thread() + BURN_CHILD,
+          "the process used %.3f s: this thread %.3f, the burner %.3f, one that has ended %.1f",
+          all_cpu, main_cpu, burned_thread(), BURN_CHILD);
 
     if (asker > 0) {
         kill(asker, SIGKILL);

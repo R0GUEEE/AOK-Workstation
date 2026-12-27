@@ -449,6 +449,42 @@ static int sleep_restart_or_eintr(void) {
     return restarted;
 }
 
+static bool timed_restart_take(enum timed_restart kind, struct timespec *deadline) {
+    if (current == NULL || current->timed_restart_valid == TIMED_RESTART_NONE)
+        return false;
+    bool mine = current->timed_restart_valid == kind &&
+        current->syscall_serial - current->timed_restart_serial <= 1;
+    current->timed_restart_valid = TIMED_RESTART_NONE;
+    if (mine)
+        *deadline = current->timed_restart_deadline;
+    return mine;
+}
+
+static void timed_restart_keep(enum timed_restart kind, struct timespec deadline) {
+    current->timed_restart_deadline = deadline;
+    current->timed_restart_serial = current->syscall_serial;
+    current->timed_restart_valid = kind;
+}
+
+// For every other wait with a relative timeout -- a futex's, sigtimedwait,
+// semtimedop, a socket's SO_RCVTIMEO: when it ends. The deadline it had, if this
+// is the call that a freeze ended, made again: the very next one, so a handler's
+// own waits and a call that was not made again after all find nothing.
+struct timespec timed_wait_deadline(struct timespec timeout) {
+    struct timespec deadline;
+    if (timed_restart_take(TIMED_RESTART_MONOTONIC, &deadline))
+        return deadline;
+    return timespec_add(timespec_now(CLOCK_MONOTONIC), timeout);
+}
+
+// Such a wait ended early. Kept only for a freeze, which the call is made again
+// after; whatever else ended it has its own answer.
+void timed_wait_interrupted(struct timespec deadline) {
+    if (current == NULL || !checkpoint_freeze_pending())
+        return;
+    timed_restart_keep(TIMED_RESTART_MONOTONIC, deadline);
+}
+
 static dword_t clock_nanosleep_common(dword_t clock, int_t flags, struct timespec req,
         guest_addr_t rem_addr, bool rem_time64) {
     // Decode the dynamic cpu-clock form BEFORE clockid_to_real, which knows
@@ -509,6 +545,8 @@ static dword_t clock_nanosleep_common(dword_t clock, int_t flags, struct timespe
             return cpu_err;
         struct timespec target = (flags & TIMER_ABSTIME_)
             ? req : timespec_add(consumed, req);
+        if (!(flags & TIMER_ABSTIME_))
+            timed_restart_take(TIMED_RESTART_CPU, &target);
         for (;;) {
             cpu_err = cpuclock_gettime(cpu_pid, false, &consumed);
             if (cpu_err < 0)
@@ -518,8 +556,11 @@ static dword_t clock_nanosleep_common(dword_t clock, int_t flags, struct timespe
             struct timespec slice = { .tv_sec = 0, .tv_nsec = 10000000 };
             if (host_sleep_interruptible(slice, &rem) < 0) {
                 int err = errno_map();
-                if (err == _EINTR)
-                    return signal_restart_or_eintr_nohand(err);
+                if (err != _EINTR)
+                    return err;
+                err = sleep_restart_or_eintr();
+                if (err == _ERESTART_NOHAND && !(flags & TIMER_ABSTIME_))
+                    timed_restart_keep(TIMED_RESTART_CPU, target);
                 return err;
             }
         }
@@ -736,6 +777,14 @@ static int clock_gettime_host_backed(uint_t clock, struct timespec *ts) {
     if (clock_gettime(clock_id, ts) < 0)
         return errno_map();
     *ts = guest_clock_from_host(clock, *ts);
+    // This thread's own time: its host thread's, and what it had used before
+    // the image it was restored from.
+    if (clock == CLOCK_THREAD_CPUTIME_ID_ && current != NULL)
+        *ts = timespec_add(*ts, (struct timespec) {
+            .tv_sec = (time_t) current->cpu_before_utime.sec + current->cpu_before_stime.sec
+                    + (current->cpu_before_utime.usec + current->cpu_before_stime.usec) / 1000000,
+            .tv_nsec = (current->cpu_before_utime.usec + current->cpu_before_stime.usec) % 1000000 * 1000L,
+        });
 #if defined(__APPLE__)
     // Darwin's wall clock is whole microseconds -- clock_gettime,
     // clock_gettime_nsec_np and mach_get_times alike -- while APFS stamps a
@@ -1862,12 +1911,10 @@ dword_t sys_adjtimex_guest(guest_addr_t tx_addr) {
     return clock_adjtime_read(tx_addr, guest_abi_is_64bit(current->abi));
 }
 
-// Read the owning thread's CPU clock, by pid rather than by pointer: the timer
-// outlives nothing, but the thread can exit while the timer is armed, and a
-// stored task pointer would be dangling by the time this ran. A thread that is
-// gone reports its clock as far in the future, so an armed timer stops
-// counting down rather than firing spuriously -- Linux disarms such a timer,
-// and never firing is the same observable outcome.
+// A thread's CPU clock, for the timers on it. One that has ended has stopped its
+// clock, and the timer with it: Linux drops a thread's CPU timers as the thread
+// goes, and they never fire. (This read by pid, and answered with a time far
+// ahead for a thread that was gone, which fired the timer at once.)
 //
 // In nanoseconds, as the host keeps it. This counted in jiffies (USER_HZ 100),
 // /proc's unit, and timer_set takes "now" from here at the arming: a 5ms
@@ -1885,21 +1932,12 @@ dword_t sys_adjtimex_guest(guest_addr_t tx_addr) {
 // stands still that long and then jumps (measured with thread_info on a
 // spinning thread). Late by up to that, as Linux is by up to a tick.
 static struct timespec posix_timer_thread_cpu_now(void *data) {
-    struct posix_timer *timer = data;
-    struct task *task = pid_get_task_global_ref(timer->cpu_clock_pid);
-    if (task == NULL) {
-        struct timespec forever = { .tv_sec = INT64_MAX / 2, .tv_nsec = 0 };
-        return forever;
-    }
-    uint64_t user_ns = 0, system_ns = 0;
-    task_thread_cpu_time_ns(task, &user_ns, &system_ns);
-    task_ref_cnt_mod(task, -1);
-    uint64_t ns = user_ns + system_ns;
-    struct timespec now = {
-        .tv_sec = (time_t) (ns / 1000000000),
-        .tv_nsec = (long) (ns % 1000000000),
-    };
-    return now;
+    struct timespec now;
+    return thread_cpu_clock_read(data, &now) ? now : TIMER_CLOCK_ENDED;
+}
+
+static bool posix_timer_on_thread_cpu(const struct posix_timer *pt) {
+    return pt->timer != NULL && pt->timer->clockid == CLOCK_THREAD_CPUTIME_ID;
 }
 
 static void posix_timer_callback(void *data, uint64_t expirations) {
@@ -1985,14 +2023,13 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
     // constant, worked. That is why the Alpine test roots never saw it and the
     // Devuan guest did.
     clockid_t real_clockid;
-    pid_t_ cpu_pid;
+    pid_t_ cpu_pid = 0;
     bool cpu_perthread;
     if (cpuclock_decode(clock, &cpu_pid, &cpu_perthread)) {
-        // Only the caller's own clocks. Linux allows a timer on another
-        // process's CPU clock only for a process you already control, and
-        // nothing in the guest asks for it; EINVAL is what it answers when the
-        // clock names someone else.
-        if (cpu_pid != 0 && current_pid_global(cpu_pid) != current->tgid && current_pid_global(cpu_pid) != current->pid)
+        // The clock of any thread of the caller's own process, looked for
+        // below, and of the process itself. Another process's thread is EINVAL
+        // on Linux as well; another process's own clock is not, there.
+        if (!cpu_perthread && cpu_pid != 0 && current_pid_global(cpu_pid) != current->tgid)
             return _EINVAL;
         real_clockid = cpu_perthread ? CLOCK_THREAD_CPUTIME_ID
                                      : CLOCK_PROCESS_CPUTIME_ID;
@@ -2061,6 +2098,19 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
     }
 
     struct tgroup *group = current->group;
+    pid_t_ cpu_clock_pid = current->pid;
+    struct thread_cpu_clock *cpu_clock = NULL;
+    if (real_clockid == CLOCK_THREAD_CPUTIME_ID) {
+        struct task *thread = cpu_pid != 0 ? pid_get_task_ref(cpu_pid) : current;
+        if (thread != NULL && thread->group == group) {
+            cpu_clock_pid = thread->pid;
+            cpu_clock = thread_cpu_clock_get(thread);
+        }
+        if (thread != NULL && cpu_pid != 0)
+            task_ref_cnt_mod(thread, -1);
+        if (cpu_clock == NULL)
+            return _EINVAL;
+    }
     lock(&group->lock, 0);
     unsigned timer_id;
     for (timer_id = 0; timer_id < TIMERS_MAX; timer_id++) {
@@ -2073,10 +2123,12 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
         // kernel is out of memory, which it is not, and sends a caller down
         // an allocation-failure path instead of a back-off-and-retry one.
         unlock(&group->lock);
+        thread_cpu_clock_put(cpu_clock);
         return _EAGAIN;
     }
     if (user_put(timer_addr, timer_id)) {
         unlock(&group->lock);
+        thread_cpu_clock_put(cpu_clock);
         return _EFAULT;
     }
 
@@ -2094,13 +2146,14 @@ static int_t sys_timer_create_guest_abi(dword_t clock, guest_addr_t sigevent_add
     // own -- which is asleep, so its thread clock never advances and the
     // deadline never arrives. The timer was created and armed and reported
     // success and then simply never fired, which is the worst of the three
-    // possible answers. Sample the clock of the thread that created it
-    // instead. (The process CPU clock needs none of this: the timer thread is
+    // possible answers. Sample the clock of the thread it names instead, the
+    // one that created it unless the id said another. (The process CPU clock needs none of this: the timer thread is
     // in the same process, so reading it on any thread gives the same number.)
     if (real_clockid == CLOCK_THREAD_CPUTIME_ID) {
-        timer->cpu_clock_pid = current->pid;
-        timer_set_clock_source(timer->timer, posix_timer_thread_cpu_now, timer);
+        timer->cpu_clock_pid = cpu_clock_pid;
+        timer_set_clock_source(timer->timer, posix_timer_thread_cpu_now, cpu_clock);
     }
+    timer->cpu_clock = cpu_clock;
     // And the process CPU clock is not the host's either: that is the whole
     // emulator's. See posix_timer_process_cpu_refresh.
     if (real_clockid == CLOCK_PROCESS_CPUTIME_ID)
@@ -2162,6 +2215,10 @@ static int_t sys_timer_gettime_common(dword_t timer_id, guest_addr_t curr_value_
             spec.value = remaining;
     }
     unlock(&timer->timer->lock);
+    // Nothing at all of a timer whose thread has gone, as on Linux.
+    struct timespec thread_now;
+    if (posix_timer_on_thread_cpu(timer) && !thread_cpu_clock_read(timer->cpu_clock, &thread_now))
+        spec = (struct timer_spec) {};
     unlock(&current->group->lock);
 
     if (!time64) {
@@ -2235,12 +2292,19 @@ static int_t sys_timer_settime_common(dword_t timer_id, int_t flags, guest_addr_
         return _EINVAL;
     }
     bool process_cpu = posix_timer_on_process_cpu(timer);
+    struct timespec thread_now;
+    bool thread_cpu = posix_timer_on_thread_cpu(timer);
+    if (thread_cpu && !thread_cpu_clock_read(timer->cpu_clock, &thread_now)) {
+        unlock(&current->group->lock);
+        return _ESRCH;
+    }
     struct timer_spec old_spec;
     if (flags & TIMER_ABSTIME_) {
         // Guest deadline minus guest now; the interval that comes out is what
         // the host-clock timer thread arms on. See clock_nanosleep above.
         struct timespec now = process_cpu
             ? posix_timer_process_cpu_ts(current->group)
+            : thread_cpu ? thread_now
             : guest_clock_now(timer->clock, timer->timer->clockid);
         spec.value = timespec_subtract(spec.value, now);
     }
@@ -2313,6 +2377,8 @@ int_t sys_timer_delete(dword_t timer_id) {
     }
     timer_free(timer->timer);
     timer->timer = NULL;
+    thread_cpu_clock_put(timer->cpu_clock);
+    timer->cpu_clock = NULL;
     unlock(&current->group->lock);
     signal_timer_disown(current->group, (int) timer_id);
     return 0;
@@ -2827,8 +2893,8 @@ unsigned group_timers_ckpt_arm(struct tgroup *group, const struct group_timers_c
     }
 
     // ITIMER_VIRTUAL and ITIMER_PROF: CPU time left, against what this group
-    // has run since it was rebuilt -- its CPU clocks start again with its host
-    // threads -- and the sampler that watches them, if either is armed.
+    // has run, before the image and since -- and the sampler that watches them,
+    // if either is armed.
     struct timespec cpu_user = group_cpu_now(group, false);
     struct timespec cpu_total = group_cpu_now(group, true);
     lock(&group->lock, 0);
@@ -2848,9 +2914,21 @@ unsigned group_timers_ckpt_arm(struct tgroup *group, const struct group_timers_c
             continue;
         }
         struct posix_timer *pt = &group->posix_timers[r->timer_id];
+        // NULL if the thread had ended by the save, or its number is someone
+        // else's now: a timer that is there and never fires, as it was.
+        struct thread_cpu_clock *cpu_clock = NULL;
+        if (r->real_clockid == (uint32_t) CLOCK_THREAD_CPUTIME_ID) {
+            struct task *thread = pid_get_task_global_ref(r->cpu_clock_pid);
+            if (thread != NULL) {
+                if (thread->group == group)
+                    cpu_clock = thread_cpu_clock_get(thread);
+                task_ref_cnt_mod(thread, -1);
+            }
+        }
         lock(&group->lock, 0);
         if (pt->timer != NULL) {
             unlock(&group->lock);
+            thread_cpu_clock_put(cpu_clock);
             failed++;
             continue;
         }
@@ -2858,6 +2936,7 @@ unsigned group_timers_ckpt_arm(struct tgroup *group, const struct group_timers_c
                                     posix_timer_callback, pt);
         if (t == NULL) {
             unlock(&group->lock);
+            thread_cpu_clock_put(cpu_clock);
             failed++;
             continue;
         }
@@ -2875,16 +2954,17 @@ unsigned group_timers_ckpt_arm(struct tgroup *group, const struct group_timers_c
         // Before it is armed, as timer_set_clock_source asks: see
         // posix_timer_thread_cpu_now for why a thread's CPU clock needs one.
         if (r->real_clockid == (uint32_t) CLOCK_THREAD_CPUTIME_ID)
-            timer_set_clock_source(t, posix_timer_thread_cpu_now, pt);
+            timer_set_clock_source(t, posix_timer_thread_cpu_now, cpu_clock);
+        pt->cpu_clock = cpu_clock;
         bool process_cpu = r->real_clockid == (uint32_t) CLOCK_PROCESS_CPUTIME_ID;
         if (process_cpu)
             timer_set_clock_source(t, posix_timer_process_cpu_now, group);
         pt->tgroup = signals ? group : NULL;
         pt->timer = t;
         unlock(&group->lock);
-        // Outside group->lock: a thread CPU clock's sampler takes pids_lock,
-        // and the process clock's reading takes it and group->lock. Read from
-        // the group, not the restoring thread (group_cpu_now says why).
+        // Outside group->lock: the process clock's reading takes pids_lock and
+        // group->lock. Read from the group, not the restoring thread
+        // (group_cpu_now says why).
         if (process_cpu) {
             struct timespec cpu = group_cpu_now(group, true);
             uint64_t ns = (uint64_t) cpu.tv_sec * 1000000000ull + (uint64_t) cpu.tv_nsec;

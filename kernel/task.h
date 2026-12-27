@@ -897,7 +897,37 @@ struct task {
     // inherited. At the end for the reason given above native_standin_child.
     int *ckpt_native_fds;
     int ckpt_native_nfds;
+
+    // The deadline of a timed wait that a freeze ended, for the call that is
+    // made again after it (timed_wait_deadline, kernel/time.c), and which
+    // system call this was. sleep_restart_deadline's counterpart for the waits
+    // that answer a freeze with EINTR. On the host's CLOCK_MONOTONIC; a
+    // checkpoint image carries it. The thread's own; not inherited. At the end
+    // for the reason given above native_standin_child.
+    // For a clock_nanosleep on a CPU clock it is on that clock instead.
+    struct timespec timed_restart_deadline;
+    uint64_t timed_restart_serial;
+    enum timed_restart {
+        TIMED_RESTART_NONE,
+        TIMED_RESTART_MONOTONIC,
+        TIMED_RESTART_CPU,
+    } timed_restart_valid;
+
+    // The CPU time this task had used before the image it was restored from was
+    // written, which its host thread of now knows nothing about
+    // (task_usage_ckpt_load). At the end for the reason given above
+    // native_standin_child.
+    struct timeval_ cpu_before_utime, cpu_before_stime;
+
+    // This thread's CPU clock as its timers hold it, NULL until one does; see
+    // thread_cpu_clock_get. Under thread_cpu_clock_lock, with the flag.
+    struct thread_cpu_clock *cpu_clock;
+    bool cpu_clock_ended;
 };
+
+// The deadline of a relative timeout, kept across a freeze (kernel/time.c).
+struct timespec timed_wait_deadline(struct timespec timeout);
+void timed_wait_interrupted(struct timespec deadline);
 // whether the riscv64 V extension is on for this task (PR_RISCV_V_*)
 static inline bool riscv64_v_enabled(struct task *task) {
     return (task->riscv64_v_ctrl & 3) != 1;
@@ -969,7 +999,8 @@ bool pgrp_is_orphaned(pid_t_ pgid, pid_t_ sid, const struct tgroup *ignore);
 
 struct posix_timer {
     // For a CLOCK_THREAD_CPUTIME_ID timer: the thread whose CPU clock it
-    // counts against. See posix_timer_thread_cpu_now in kernel/time.c.
+    // counts against, and that clock (thread_cpu_clock_get), NULL if the thread
+    // had ended by the time the timer was made.
     pid_t_ cpu_clock_pid;
     // The guest clockid it was created on. timer->clockid is only the host
     // clock under it, which on Darwin is the same for MONOTONIC and BOOTTIME;
@@ -994,6 +1025,7 @@ struct posix_timer {
     // queued, so a handler that outlived a period asked for its own count and
     // got 0, or the count building behind it.
     int_t last_overrun;
+    struct thread_cpu_clock *cpu_clock;
 };
 
 // struct thread_group is way too long to type comfortably
@@ -1381,6 +1413,14 @@ uint64_t task_timer_slack(const struct task *task);
 // 0 for the default.
 void task_set_timer_slack(struct task *task, uint64_t slack);
 void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *system_ns);
+// A thread's CPU clock, held by what may outlive the thread: a timer on it
+// (kernel/task/clocks.inc). The holder of `task` keeps it alive for the first.
+struct thread_cpu_clock *thread_cpu_clock_get(struct task *task);
+void thread_cpu_clock_put(struct thread_cpu_clock *clock);
+// False once the thread has ended, whose clock then says no more.
+bool thread_cpu_clock_read(struct thread_cpu_clock *clock, struct timespec *now);
+// The thread is ending: called by it, while its host thread still runs.
+void thread_cpu_clock_end(struct task *task);
 // The calling host thread's own CPU clock, in nanoseconds (kernel/task.c).
 uint64_t host_thread_cpu_ns_self(void);
 // Charges the exiting task's final thread CPU time to its per-virtual-CPU

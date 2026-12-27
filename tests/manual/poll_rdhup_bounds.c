@@ -29,6 +29,7 @@
 //
 // Measured against x86_64 glibc on Linux 6.12.
 #define _GNU_SOURCE
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -308,6 +309,20 @@ int main(int argc, char **argv) {
             FD_SET(pf[0], &rs);
             struct timeval t2 = { 0, 200000 };
             ck("an ordinary select still works", select(pf[0] + 1, &rs, NULL, NULL, &t2), 1);
+            // The longest timeout there is waits: added to the clock it once
+            // came out in the past.
+            char byte;
+            if (read(pf[0], &byte, 1) != 1)
+                failures_total++;
+            pid_t writer = fork();
+            if (writer == 0) {
+                usleep(200000);
+                _exit(write(pf[1], "x", 1) != 1);
+            }
+            struct timespec forever = { (time_t) (~0ULL >> (65 - 8 * sizeof(time_t))), 999999999 };
+            p.revents = 0;
+            ck("ppoll with the longest timeout waits", ppoll(&p, 1, &forever, NULL), 1);
+            waitpid(writer, NULL, 0);
             close(pf[0]);
             close(pf[1]);
         }

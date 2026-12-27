@@ -110,7 +110,7 @@
 #include "util/sync.h"
 
 #define CKPT_MAGIC "AOKCKPT"
-#define CKPT_VERSION 32  // 32: the timer slack, and what was written under /proc/sys; 31: coredump_filter; 30: fanotify; 29: Landlock, and the inode numbers of a tmpfs; 28: pids.max and its counts, sealed memory; 27: cgroups, and who is in them; 26: a tmpfs file's extended attributes and ACLs; 25: the mounts a program made, and a chroot is still one after a restore; 24: shared memory travels once and comes back shared, deleted files with their contents, empty pages not at all; 23: an executable that is a memfd travels as one; 22: a memfd's identity and position; 21: the capability bounding set; 20: NX -- 64-bit guests return from signals through a [sigpage], and the personality; 19: seccomp mode and filters, dumpable; 18: a queued signal says whether it is a POSIX timer's own; 17: no_new_privs; 16: the executable behind /proc/<pid>/exe, capabilities, supplementary groups; 15: the root it was saved from; 14: timers, queued signals, the deadline a frozen wait carries; timerfd as a deadline; 13: the guest's clocks, task start times, timerfd guest clock; 12: a terminal record names its terminal; 11: socket options and unix node attributes; 10: threads and shared objects; 9: socket pairs; 8: anon fds + epoll section; 7: pty slave owner; 6: tmpfs contents; 4: ckpt_task.native_standin_child
+#define CKPT_VERSION 33  // 33: what each task has used, and the deadline of any timed wait; 32: the timer slack, and what was written under /proc/sys; 31: coredump_filter; 30: fanotify; 29: Landlock, and the inode numbers of a tmpfs; 28: pids.max and its counts, sealed memory; 27: cgroups, and who is in them; 26: a tmpfs file's extended attributes and ACLs; 25: the mounts a program made, and a chroot is still one after a restore; 24: shared memory travels once and comes back shared, deleted files with their contents, empty pages not at all; 23: an executable that is a memfd travels as one; 22: a memfd's identity and position; 21: the capability bounding set; 20: NX -- 64-bit guests return from signals through a [sigpage], and the personality; 19: seccomp mode and filters, dumpable; 18: a queued signal says whether it is a POSIX timer's own; 17: no_new_privs; 16: the executable behind /proc/<pid>/exe, capabilities, supplementary groups; 15: the root it was saved from; 14: timers, queued signals, the deadline a frozen wait carries; timerfd as a deadline; 13: the guest's clocks, task start times, timerfd guest clock; 12: a terminal record names its terminal; 11: socket options and unix node attributes; 10: threads and shared objects; 9: socket pairs; 8: anon fds + epoll section; 7: pty slave owner; 6: tmpfs contents; 4: ckpt_task.native_standin_child
                          // 5: ckpt_map.kind, reservations saved as reservations
 // How long the freezer waits for a task to reach a syscall boundary.
 //
@@ -426,6 +426,9 @@ struct ckpt_task {
     // did; the restore's own clock reading would make every process look as
     // though it had started at the restore.
     uint64_t start_time_ticks;
+    // And what it had used: its CPU time went back to nothing at a restore, and
+    // its process's, which only ever go up.
+    struct task_usage_ckpt usage;
     // The syscall this task was parked in, rewound to run again, and what it
     // had left. A sleep or a poll-family wait the freeze interrupted carries
     // its deadline into the call that re-executes it (struct task's
@@ -439,6 +442,9 @@ struct ckpt_task {
     int64_t sleep_restart_value_ns;
     uint32_t poll_restart_valid, restart_pending;        // bit 0 NOHAND, bit 1 SYS
     int64_t poll_restart_value_ns;
+    // And any other timed wait's (struct task's timed_restart_deadline).
+    uint32_t timed_restart_valid, timed_restart_pad;
+    int64_t timed_restart_value_ns;
     // Signals sent and not yet taken, each a struct ckpt_sigqueue after the
     // descriptors: this task's own, and -- in the record of the task that
     // holds its signal handlers for the others (sighand_owner 0) -- the

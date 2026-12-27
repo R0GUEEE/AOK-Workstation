@@ -681,6 +681,83 @@ void task_thread_cpu_time_ns(struct task *task, uint64_t *user_ns, uint64_t *sys
             *user_ns = (uint64_t) ts.tv_sec * NSEC_PER_SEC_U64 + (uint64_t) ts.tv_nsec;
     }
 #endif
+    // And what it had used before the image it was restored from.
+    *user_ns += (uint64_t) task->cpu_before_utime.sec * NSEC_PER_SEC_U64
+                + (uint64_t) task->cpu_before_utime.usec * 1000;
+    *system_ns += (uint64_t) task->cpu_before_stime.sec * NSEC_PER_SEC_U64
+                  + (uint64_t) task->cpu_before_stime.usec * 1000;
+}
+
+// ---- a thread's CPU clock, for a timer on it -------------------------------
+//
+// The timer's own thread reads it with the timer's lock held, and
+// timer_gettime with the process's as well. It used to look the thread up by
+// number each time, which takes pids_lock -- and pids_lock comes BEFORE
+// group->lock everywhere else, so a program that made threads while others
+// asked a timer for its time could stop for good, and the whole machine with
+// it (tests/manual/timer_thread_cpu_early.c's new threads: within a second).
+// This lock is taken last, and nothing is taken under it.
+//
+// The thread lets go of its clock as it ends and before its host thread does,
+// under the lock, so whoever finds a task here reads a thread that is running.
+struct thread_cpu_clock {
+    unsigned refs; // the thread's own, and one for each timer
+    struct task *task; // NULL once it has ended
+};
+static lock_t thread_cpu_clock_lock = LOCK_INITIALIZER;
+
+struct thread_cpu_clock *thread_cpu_clock_get(struct task *task) {
+    lock(&thread_cpu_clock_lock, 0);
+    struct thread_cpu_clock *clock = task->cpu_clock;
+    if (clock == NULL && !task->cpu_clock_ended) {
+        clock = malloc(sizeof(*clock));
+        if (clock != NULL) {
+            *clock = (struct thread_cpu_clock) {.refs = 1, .task = task};
+            task->cpu_clock = clock;
+        }
+    }
+    if (clock != NULL)
+        clock->refs++;
+    unlock(&thread_cpu_clock_lock);
+    return clock;
+}
+
+void thread_cpu_clock_put(struct thread_cpu_clock *clock) {
+    if (clock == NULL)
+        return;
+    lock(&thread_cpu_clock_lock, 0);
+    bool last = --clock->refs == 0;
+    unlock(&thread_cpu_clock_lock);
+    if (last)
+        free(clock);
+}
+
+bool thread_cpu_clock_read(struct thread_cpu_clock *clock, struct timespec *now) {
+    uint64_t user_ns = 0, system_ns = 0;
+    lock(&thread_cpu_clock_lock, 0);
+    bool running = clock != NULL && clock->task != NULL;
+    if (running)
+        task_thread_cpu_time_ns(clock->task, &user_ns, &system_ns);
+    unlock(&thread_cpu_clock_lock);
+    if (!running)
+        return false;
+    uint64_t ns = user_ns + system_ns;
+    *now = (struct timespec) {
+        .tv_sec = (time_t) (ns / NSEC_PER_SEC_U64),
+        .tv_nsec = (long) (ns % NSEC_PER_SEC_U64),
+    };
+    return true;
+}
+
+void thread_cpu_clock_end(struct task *task) {
+    lock(&thread_cpu_clock_lock, 0);
+    struct thread_cpu_clock *clock = task->cpu_clock;
+    task->cpu_clock = NULL;
+    task->cpu_clock_ended = true;
+    if (clock != NULL)
+        clock->task = NULL;
+    unlock(&thread_cpu_clock_lock);
+    thread_cpu_clock_put(clock);
 }
 
 void task_bank_cpu_time(struct task *task) {

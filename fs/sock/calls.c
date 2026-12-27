@@ -1664,6 +1664,7 @@ static int_t sys_accept4_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_
     // Hoisted out of the wait block below: the SA_RESTART decision on the
     // error path needs it (a timed accept is never restarted).
     bool has_deadline = false;
+    struct timespec deadline = {0};
     if (!sock->socket.listening) {
         // Not a listening socket: the host accept() fails immediately
         // (EINVAL/EOPNOTSUPP) and can never block, so take the direct path.
@@ -1707,16 +1708,8 @@ static int_t sys_accept4_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_
         if (getsockopt(sock->real_fd, SOL_SOCKET, SO_RCVTIMEO, &rcvtimeo, &rcvtimeo_len) < 0)
             rcvtimeo = (struct timeval) {0, 0};
         has_deadline = !guest_nonblock && (rcvtimeo.tv_sec != 0 || rcvtimeo.tv_usec != 0);
-        struct timespec deadline;
-        if (has_deadline) {
-            deadline = timespec_now(CLOCK_MONOTONIC);
-            deadline.tv_sec += rcvtimeo.tv_sec;
-            deadline.tv_nsec += (long) rcvtimeo.tv_usec * 1000;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec++;
-                deadline.tv_nsec -= 1000000000L;
-            }
-        }
+        if (has_deadline)
+            deadline = timed_wait_deadline((struct timespec) {rcvtimeo.tv_sec, (long) rcvtimeo.tv_usec * 1000});
 
         // A SIGUSR1 poke alone is NOT enough to wake this sleep. SIGUSR1 does
         // not queue and doubles as the TLB/quiesce shootdown poke, and a poke
@@ -1883,6 +1876,8 @@ static int_t sys_accept4_common(fd_t sock_fd, guest_addr_t sockaddr_addr, guest_
         // SA_RESTART: accept() is restartable, but not with SO_RCVTIMEO armed
         // (signal(7)) -- restarting would silently extend the guest's timeout.
         int mapped = errno_map();
+        if (mapped == _EINTR && has_deadline)
+            timed_wait_interrupted(deadline);
         if (mapped == _EINTR)
             mapped = has_deadline ? signal_eintr_no_restart(mapped)
                                   : signal_restart_or_eintr(mapped);

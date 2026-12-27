@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-780 C programs in `tests/manual/`, of which **720 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+781 C programs in `tests/manual/`, of which **720 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -97,6 +97,7 @@ does not say what it is for.
 | `checkpoint_seccomp/witness.c` | — | The process checkpoint_seccomp.sh saves and restores: sandboxed with a seccomp filter (getppid -> EPERM) that a second thread shares, and... |
 | `checkpoint_settings.c` | — | What was set under /proc/sys, and what prctl(2) set of a process that nothing else in an image says: they are the same after a checkpoint and a... |
 | `checkpoint_shared.c` | — | Memory that two mappings share is still shared after a checkpoint and a restore, and a file with no name left still has its contents. Run by... |
+| `checkpoint_sockopts.c` | — | What setsockopt(2) put on a socket is still there after a checkpoint and a restore: each option is read back once it is set and must read the same... |
 | `checkpoint_sockpair.c` | — | checkpoint_sockpair.c -- local sockets across a checkpoint, the way udevd and dbus-daemon hold them. Driven by checkpoint_sockpair.sh, which sets... |
 | `checkpoint_sysv.c` | — | SysV semaphores and message queues after a checkpoint and a restore: the values, who has something to undo, the messages, and those who were... |
 | `checkpoint_threads.c` | — | checkpoint_threads.c -- a multi-threaded process across a checkpoint. Driven by checkpoint_threads.sh. |

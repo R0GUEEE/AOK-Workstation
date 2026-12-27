@@ -181,6 +181,11 @@ static struct timespec timer_now(struct timer *timer) {
     return timespec_now(timer->clockid);
 }
 
+// Whether `now`, from timer_now, says the clock has stopped for good.
+static bool timer_clock_ended(struct timer *timer, struct timespec now) {
+    return timer->clock_now != NULL && now.tv_sec < 0;
+}
+
 void timer_set_clock_source(struct timer *timer, timer_clock_fn fn, void *data) {
     lock(&timer->lock, 0);
     timer->clock_now = fn;
@@ -270,11 +275,17 @@ static void *timer_thread(void *param) {
 
     lock(&timer->lock, 1);
     while (true) {
+        // Freed or disarmed before this thread got here: as below, its clock
+        // is not to be read.
+        if (!timer->active)
+            break;
         uint64_t generation = timer->generation;
         struct timespec end = timer->end;
         struct timespec interval = timer->interval;
-        struct timespec remaining = timespec_subtract(timer->end, timer_now(timer));
-        while (timer->active &&
+        struct timespec now = timer_now(timer);
+        struct timespec remaining = timespec_subtract(timer->end, now);
+        while (!timer_clock_ended(timer, now) &&
+               timer->active &&
                 timer->generation == generation &&
                 timespec_positive(remaining)) {
             // Read under the lock; it cannot change while this thread lives.
@@ -304,17 +315,22 @@ static void *timer_thread(void *param) {
             // (a POSIX timer's process or thread) can be gone by then.
             if (!timer->active)
                 break;
-            remaining = timespec_subtract(timer->end, timer_now(timer));
+            now = timer_now(timer);
+            remaining = timespec_subtract(timer->end, now);
         }
         if (!timer->active)
             break;
+        if (timer_clock_ended(timer, now)) {
+            timer->active = false;
+            break;
+        }
         if (timer->generation != generation)
             continue;
 
         // Only fire the callback for the arm we actually slept on. A later
         // arm/cancel updates the generation and should not inherit this wakeup.
-        struct timespec now = timer_now(timer);
-        if (timespec_positive(timespec_subtract(timer->end, now)))
+        now = timer_now(timer);
+        if (timer_clock_ended(timer, now) || timespec_positive(timespec_subtract(timer->end, now)))
             continue;
         // Every expiry due by now, in this one call: the one at `end` and each
         // period since, which the thread missed if it was late -- the host
@@ -514,7 +530,13 @@ bool timer_read(struct timer *timer, struct timer_spec *spec) {
         // about to, or behind: how long ago it was due. Armed again with
         // that, a periodic timer counts the periods since and keeps its grid.
         // Never zero, which would disarm it.
-        spec->value = timespec_subtract(timer->end, timer_now(timer));
+        struct timespec now = timer_now(timer);
+        if (timer_clock_ended(timer, now)) {
+            spec->interval = (struct timespec) {0};
+            unlock(&timer->lock);
+            return false;
+        }
+        spec->value = timespec_subtract(timer->end, now);
         if (timespec_is_zero(spec->value))
             spec->value = (struct timespec) {.tv_sec = 0, .tv_nsec = 1};
     }

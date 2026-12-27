@@ -366,14 +366,25 @@ static int ckpt_restore_signals_and_timers(FILE *f, const struct ckpt_task *rec,
                 TIMER_CKPT_MONOTONIC, rec->poll_restart_value_ns));
         current->poll_restart_valid = true;
     }
+    if (rec->timed_restart_valid) {
+        // One on a CPU clock is on a clock that goes on where it was.
+        int64_t at = rec->timed_restart_value_ns;
+        if (rec->timed_restart_valid == TIMED_RESTART_CPU)
+            current->timed_restart_deadline = (struct timespec) {at / 1000000000, at % 1000000000};
+        else
+            current->timed_restart_deadline =
+                    ckpt_host_deadline_after(timer_ckpt_left(TIMER_CKPT_MONOTONIC, at));
+        current->timed_restart_serial = current->syscall_serial;
+        current->timed_restart_valid = (enum timed_restart) rec->timed_restart_valid;
+    }
     current->restart_nohand_pending = (rec->restart_pending & 1) != 0;
     current->restart_sys_pending = (rec->restart_pending & 2) != 0;
     if (rec->n_sigqueue != 0 || rec->n_group_sigqueue != 0 || rec->group_timers ||
-            rec->sleep_restart_valid || rec->poll_restart_valid)
+            rec->sleep_restart_valid || rec->poll_restart_valid || rec->timed_restart_valid)
         CKPT_TRACE("  load pid %u: %u signals queued, %u for the process%s%s%s\n",
                    rec->pid, rec->n_sigqueue, rec->n_group_sigqueue,
                    rec->group_timers ? ", its process's timers" : "",
                    rec->sleep_restart_valid ? ", a sleep's deadline" : "",
-                   rec->poll_restart_valid ? ", a poll's deadline" : "");
+                   rec->timed_restart_valid ? ", a timed wait's deadline" : rec->poll_restart_valid ? ", a poll's deadline" : "");
     return 0;
 }

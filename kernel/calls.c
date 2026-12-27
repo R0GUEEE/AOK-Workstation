@@ -235,11 +235,11 @@ static bool syscall_result_should_restart(dword_t *resultp) {
     //
     // What it costs is a timed wait's remaining time, which a restart has to
     // carry the way Linux's restart_block does. The sleeps and the poll family
-    // do: they report a freeze as the _ERESTART_NOHAND it is and keep their
-    // deadline (sleep_restart_deadline, poll_restart_deadline), which a
-    // checkpoint image carries too. Every other timed wait arrives here as a
-    // bare EINTR and starts its timeout again -- futex, sigtimedwait,
-    // semtimedop, a socket's SO_RCVTIMEO (docs/TODO.md).
+    // report a freeze as the _ERESTART_NOHAND it is and keep their deadline
+    // (sleep_restart_deadline, poll_restart_deadline). Every other timed wait
+    // arrives here as a bare EINTR, having kept its own with
+    // timed_wait_interrupted -- futex, sigtimedwait, semtimedop, a socket's
+    // SO_RCVTIMEO. A checkpoint image carries all three.
     if (r == _EINTR && checkpoint_freeze_pending()) {
         if (current != NULL) {
             current->restart_nohand_pending = false;

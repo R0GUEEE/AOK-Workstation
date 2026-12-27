@@ -280,15 +280,19 @@ int task_start(struct task *task) {
     // was silently ignored: the fully-linked task had no host thread behind
     // it — a ghost that leaked its pid forever and wedged its thread group's
     // exit. Found via the bmt 10k-thread storm benchmark.
+    // Held meanwhile: a thread can have run, exited and been let go of by the
+    // time this one gets to write its handle.
+    task_ref_cnt_mod(task, 1);
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
     pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
-    if (err != 0)
-        return _EAGAIN; // matches Linux clone() at the thread/rlimit ceiling
     // Only now does task->thread refer to this task's own host thread rather
     // than the parent's (copied in task_create_); let the per-CPU accounting
-    // walker sample it. See host_thread_started in task.h.
-    task->host_thread_started = true;
-    return 0;
+    // walker sample it. See host_thread_started in task.h. The thread has said
+    // so itself if it got here first.
+    if (err == 0)
+        task->host_thread_started = true;
+    task_ref_cnt_mod(task, -1);
+    return err != 0 ? _EAGAIN : 0; // matches Linux clone() at the thread/rlimit ceiling
 }
 
 int_t sys_sched_yield(void) {

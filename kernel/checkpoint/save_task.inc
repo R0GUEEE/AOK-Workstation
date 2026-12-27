@@ -184,6 +184,7 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
             .tgid = (uint32_t) task->tgid,
             .start_time_ticks = task->start_time_ticks,
         };
+        task_usage_ckpt_save(task, as_killed, &z.usage);
         memcpy(z.comm, task->comm, sizeof(z.comm));
         CKPT_TRACE("save pid %d (ppid %d) %s: %s, exit code %#x\n",
                    z.pid, z.ppid, z.comm, departed ? "DEPARTED LEADER" : "ZOMBIE",
@@ -368,6 +369,7 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
         .n_group_sigqueue = n_group_signals,
         .group_timers = sh->group_timers ? 1 : 0,
     };
+    task_usage_ckpt_save(task, false, &rec.usage);
     // The call the freezer rewound it over, and what that call has left. Not
     // for a native program, whose calls are not rewound but re-issued, and
     // which is re-launched anyway.
@@ -385,6 +387,16 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
             rec.poll_restart_value_ns = timer_ckpt_carry(
                     TIMER_CKPT_MONOTONIC,
                     ckpt_host_deadline_left_ns(task->poll_restart_deadline));
+        }
+        if (task->timed_restart_valid) {
+            struct timespec at = task->timed_restart_deadline;
+            rec.timed_restart_valid = (uint32_t) task->timed_restart_valid;
+            if (task->timed_restart_valid != TIMED_RESTART_CPU)
+                rec.timed_restart_value_ns = timer_ckpt_carry(
+                        TIMER_CKPT_MONOTONIC, ckpt_host_deadline_left_ns(at));
+            else
+                rec.timed_restart_value_ns = at.tv_sec > INT64_MAX / 1000000000 - 1
+                        ? INT64_MAX : (int64_t) at.tv_sec * 1000000000 + at.tv_nsec;
         }
         rec.restart_pending = (task->restart_nohand_pending ? 1u : 0u) |
                               (task->restart_sys_pending ? 2u : 0u);
@@ -656,11 +668,11 @@ static int ckpt_save_task(struct ckpt_writer *w, struct task *task,
         wr(w, posix, (size_t) timers.n_posix * sizeof(*posix));
     }
     if (n_own_signals != 0 || n_group_signals != 0 || rec.sleep_restart_valid ||
-            rec.poll_restart_valid)
+            rec.poll_restart_valid || rec.timed_restart_valid)
         CKPT_TRACE("  pid %d: %u signals queued, %u for the process%s%s\n",
                    task->pid, n_own_signals, n_group_signals,
                    rec.sleep_restart_valid ? ", a sleep's deadline" : "",
-                   rec.poll_restart_valid ? ", a poll's deadline" : "");
+                   rec.timed_restart_valid ? ", a timed wait's deadline" : rec.poll_restart_valid ? ", a poll's deadline" : "");
     if (sh->group_timers)
         CKPT_TRACE("  pid %d: itimer %s, %u POSIX timers\n", task->pid,
                    timers.real.armed ? "armed" : "not armed", timers.n_posix);

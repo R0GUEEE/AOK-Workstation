@@ -114,6 +114,8 @@ static bool exit_tgroup(struct task *task) {
             pt->tgroup = NULL;
             timer_free(pt->timer);
             pt->timer = NULL;
+            thread_cpu_clock_put(pt->cpu_clock);
+            pt->cpu_clock = NULL;
         }
 
         // The group will be removed from its group and session by reap_if_zombie,
@@ -944,8 +946,12 @@ noreturn void do_exit(struct task *task, int status) {
     // accounting slot (/proc/stat cpuN) while the host thread still exists
     // to be queried. Only on first entry; re-entry would just re-check the
     // banked flag anyway.
-    if (!was_already_exiting)
+    if (!was_already_exiting) {
         task_bank_cpu_time(task);
+        // And its timers' last look at its clock: Linux drops a thread's CPU
+        // timers with the thread, and they never fire.
+        thread_cpu_clock_end(task);
+    }
 
     // Report PTRACE_EVENT_EXIT only on the FIRST entry to do_exit. If we re-enter
     // (ptrace_stop_common can see a pending SIGKILL during this very event-exit

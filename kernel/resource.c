@@ -426,6 +426,22 @@ static void rusage_fill_task_counters(struct rusage_ *rusage, struct task *task)
     rusage->maxrss = (dword_t) task_maxrss_kb(task);
 }
 
+static void timeval_add_(struct timeval_ *to, const struct timeval_ *more) {
+    to->sec += more->sec;
+    to->usec += more->usec;
+    if (to->usec >= 1000000) {
+        to->usec -= 1000000;
+        to->sec++;
+    }
+}
+
+// A host thread's time is what the task has used since this machine was started
+// or restored; the rest came with the image.
+static void cpu_usage_add_before(struct rusage_ *rusage, struct task *task) {
+    timeval_add_(&rusage->utime, &task->cpu_before_utime);
+    timeval_add_(&rusage->stime, &task->cpu_before_stime);
+}
+
 // The calling host thread's user and system time, and nothing else.
 static struct rusage_ cpu_usage_self(void) {
     struct rusage_ rusage;
@@ -475,6 +491,8 @@ static struct rusage_ cpu_usage_self(void) {
         rusage.utime.usec = user_usec % 1000000;
     }
 #endif
+    if (current != NULL)
+        cpu_usage_add_before(&rusage, current);
     return rusage;
 }
 
@@ -522,6 +540,7 @@ static struct rusage_ cpu_usage_other(struct task *task) {
     rusage.stime.sec = info.system_time.seconds;
     rusage.stime.usec = info.system_time.microseconds;
 #endif
+    cpu_usage_add_before(&rusage, task);
     return rusage;
 }
 
@@ -694,6 +713,58 @@ struct rusage_ rusage_get_thread_cpu(struct task *task) {
     }
     unlock(&task->group->lock);
     return rusage;
+}
+
+// Not asked through `current`, which the writer of an image sets to the task it
+// is writing without being its thread.
+void task_usage_ckpt_save(struct task *task, bool whole_group, struct task_usage_ckpt *out) {
+    struct task *saved = current;
+    current = NULL;
+    *out = (struct task_usage_ckpt) {
+        .minflt = task->minflt,
+        .nvcsw = task->nvcsw,
+        .maxrss_kb = task->maxrss_kb,
+    };
+    if (task->group != NULL) {
+        struct rusage_ own = rusage_get_thread_cpu(task);
+        out->utime = own.utime;
+        out->stime = own.stime;
+        struct rusage_ all = whole_group ? rusage_get_group_cpu_of(task->group) : (struct rusage_) {0};
+        lock(&task->group->lock, 0);
+        out->exited = whole_group ? all : task->group->rusage;
+        out->children = task->group->children_rusage;
+        memcpy(out->io_dead, &task->group->io_dead, sizeof(out->io_dead));
+        unlock(&task->group->lock);
+    }
+    memcpy(out->io, &task->io, sizeof(out->io));
+    current = saved;
+}
+
+// `ended`: a zombie, or a main thread that has gone before the others, whose own
+// time is in its process's already.
+void task_usage_ckpt_load(struct task *task, bool ended, const struct task_usage_ckpt *in) {
+    _Static_assert(sizeof(in->io) == sizeof(task->io), "struct task_usage_ckpt's io[]");
+    task->minflt = in->minflt;
+    task->nvcsw = in->nvcsw;
+    task->maxrss_kb = in->maxrss_kb;
+    memcpy(&task->io, in->io, sizeof(in->io));
+    task->cpu_before_utime = in->utime;
+    task->cpu_before_stime = in->stime;
+    // Its cgroup's own count came with the image too.
+    task->cgroup_cpu_user = (uint64_t) in->utime.sec * 1000000 + in->utime.usec;
+    task->cgroup_cpu_system = (uint64_t) in->stime.sec * 1000000 + in->stime.usec;
+    lock(&task->group->lock, 0);
+    if (ended) {
+        task->exit_utime = in->utime;
+        task->exit_stime = in->stime;
+        task->exit_rusage_counted = true;
+    }
+    if (task->group->leader == task) {
+        task->group->rusage = in->exited;
+        task->group->children_rusage = in->children;
+        memcpy(&task->group->io_dead, in->io_dead, sizeof(in->io_dead));
+    }
+    unlock(&task->group->lock);
 }
 
 struct rusage_ rusage_get_group(void) {

@@ -432,13 +432,7 @@ static void socket_io_wait_resolve(struct socket_io_wait *wait, struct fd *sock,
         return;
     if (timeo.tv_sec == 0 && timeo.tv_usec == 0)
         return;
-    wait->deadline = timespec_now(CLOCK_MONOTONIC);
-    wait->deadline.tv_sec += timeo.tv_sec;
-    wait->deadline.tv_nsec += (long) timeo.tv_usec * 1000;
-    if (wait->deadline.tv_nsec >= 1000000000L) {
-        wait->deadline.tv_sec++;
-        wait->deadline.tv_nsec -= 1000000000L;
-    }
+    wait->deadline = timed_wait_deadline((struct timespec) {timeo.tv_sec, (long) timeo.tv_usec * 1000});
     wait->has_deadline = true;
 }
 
@@ -456,6 +450,8 @@ static void socket_io_wait_resolve(struct socket_io_wait *wait, struct fd *sock,
 int socket_intr_errno(struct fd *sock, short events, struct socket_io_wait *wait) {
     if (!wait->resolved)
         socket_io_wait_resolve(wait, sock, events);
+    if (wait->has_deadline)
+        timed_wait_interrupted(wait->deadline);
     return wait->has_deadline ? signal_eintr_no_restart(_EINTR) : signal_restart_or_eintr(_EINTR);
 }
 

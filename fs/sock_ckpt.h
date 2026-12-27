@@ -90,6 +90,20 @@ struct sock_ckpt_desc {
     uint32_t passcred;
     uint32_t so_rcvbuf, so_sndbuf, so_rcvbuf_set, so_sndbuf_set;
     int32_t host_rcvbuf, host_sndbuf;
+    // The rest of what the host keeps, as it gave them (host_options[] in
+    // fs/sock/ckpt.c, in order; len 0 for none), and of what AOK does.
+    struct { uint32_t len; uint8_t value[16]; } host[32];
+    struct {
+        uint32_t reuseaddr, reuseport, ip_recverr, ipv6_recverr, ip_retopts;
+        uint32_t icmp6_filter_valid, icmp6_filter[8];
+        uint32_t defer_accept, syncnt, linger2, window_clamp, user_timeout;
+        uint32_t quickack, quickack_set, maxseg, fastopen;
+        uint32_t priority, mark, busy_poll, busy_poll_budget, prefer_busy_poll;
+        uint32_t no_check, incoming_cpu, peek_off;
+        uint32_t netlink_rcvbuf, netlink_sndbuf, rcvtimeo_set, sndtimeo_set;
+        int64_t rcvtimeo_ns, sndtimeo_ns;       // netlink's; the host has the others
+        char congestion[16], device[16];
+    } own;
     // Those of fs/sock/opttab.c's table that were set.
     uint32_t kept_count;
     struct { uint32_t level, option; int64_t value; } kept[64];

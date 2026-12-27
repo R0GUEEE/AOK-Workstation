@@ -14,9 +14,10 @@
 //   - it returned what it would have without a freeze (errno and result), and
 //   - it did not return early: never before its own timeout or before the
 //     helper that ends it acts, and
-//   - a sleep or a poll-family wait did not return LATE either: its timeout is
-//     a deadline, which the freeze must carry across the restart rather than
-//     start again (task->sleep_restart_deadline, poll_restart_deadline). It
+//   - a wait with a timeout did not return LATE either: that is a deadline,
+//     which the freeze must carry across the restart rather than start again
+//     (task->sleep_restart_deadline, poll_restart_deadline,
+//     timed_restart_deadline). It
 //     returns by that deadline, or at the thaw if the freeze outlasted it, and
 //   - the freeze really happened inside the call. `saves` in
 //     /proc/ish/checkpoint went from N to N+1 across the call, and the call
@@ -49,6 +50,34 @@
 #include <netinet/in.h>
 #include <time.h>
 #include <unistd.h>
+
+// 32-bit musl leaves out the calls that have a time64 form, and those that only
+// socketcall() and ipc() made once. A struct timespec there has 64-bit seconds.
+#ifndef SYS_clock_nanosleep
+#define SYS_clock_nanosleep SYS_clock_nanosleep_time64
+#endif
+#ifndef SYS_semtimedop
+#define SYS_semtimedop SYS_semtimedop_time64
+#endif
+#ifndef SYS_semop
+#define SEMOP(id, op) syscall(SYS_semtimedop, id, op, 1, NULL)
+#else
+#define SEMOP(id, op) syscall(SYS_semop, id, op, 1)
+#endif
+#ifndef SYS_accept
+#define ACCEPT(fd) syscall(SYS_accept4, fd, NULL, NULL, 0)
+#else
+#define ACCEPT(fd) syscall(SYS_accept, fd, NULL, NULL)
+#endif
+// i386's own select takes one pointer to its arguments.
+#ifdef SYS_fcntl64      // struct flock has 64-bit offsets
+#undef SYS_fcntl
+#define SYS_fcntl SYS_fcntl64
+#endif
+#ifdef SYS__newselect
+#undef SYS_select
+#define SYS_select SYS__newselect
+#endif
 
 #define SOCK_TIMEOUT_MS 4000L   // SO_RCVTIMEO / SO_SNDTIMEO
 #define WAIT_MS         6000L   // sleeps, poll-family timeouts, helper deadlines
@@ -232,7 +261,7 @@ struct fifo_end { const char *path; int flags; };
 static void act_open(void *arg) { open(((struct fifo_end *) arg)->path, ((struct fifo_end *) arg)->flags); }
 static void act_sem_post(void *arg) {
     struct sembuf_ op = {0, 1, 0};
-    syscall(SYS_semop, *(int *) arg, &op, 1);
+    SEMOP(*(int *) arg, &op);
 }
 static void act_msg_send(void *arg) {
     struct msgbuf_ m = {1, {'x'}};
@@ -265,14 +294,6 @@ static pid_t lock_holder(const char *path, int use_flock) {
 
 // ---- the cases ----------------------------------------------------------------
 
-#define TIMED(name, want_err, want_rc, ms, call) do {                           \
-        struct result r;                                                       \
-        begin(&r, name, want_err, want_rc);                                    \
-        long rc = (call);                                                      \
-        int e = errno;                                                         \
-        finish(&r, rc, e, r.t0 + (ms) * 1000L);                                \
-    } while (0)
-
 // A wait whose timeout is a deadline the freeze has to keep: see the header.
 #define TIMED_BOUNDED(name, want_err, want_rc, ms, call) do {                   \
         struct result r;                                                       \
@@ -299,29 +320,29 @@ static void run_case(int which) {
     switch (which) {
     // -- socket receive, SO_RCVTIMEO: EAGAIN, and not before the timeout
     case 0: { int fd = timed_udp();
-        TIMED("read-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_read, fd, buf, sizeof(buf))); break; }
+        TIMED_BOUNDED("read-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_read, fd, buf, sizeof(buf))); break; }
     case 1: { int fd = timed_udp();
-        TIMED("readv-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_readv, fd, &iov, 1)); break; }
+        TIMED_BOUNDED("readv-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_readv, fd, &iov, 1)); break; }
     case 2: { int fd = timed_udp();
-        TIMED("recvfrom-udp", EAGAIN, 0, SOCK_TIMEOUT_MS,
+        TIMED_BOUNDED("recvfrom-udp", EAGAIN, 0, SOCK_TIMEOUT_MS,
               syscall(SYS_recvfrom, fd, buf, sizeof(buf), 0, NULL, NULL)); break; }
     case 3: { int fd = timed_udp();
-        TIMED("recvmsg-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_recvmsg, fd, &mh, 0)); break; }
+        TIMED_BOUNDED("recvmsg-udp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_recvmsg, fd, &mh, 0)); break; }
     case 4: { int fd = timed_netlink();
-        TIMED("recvfrom-netlink", EAGAIN, 0, SOCK_TIMEOUT_MS,
+        TIMED_BOUNDED("recvfrom-netlink", EAGAIN, 0, SOCK_TIMEOUT_MS,
               syscall(SYS_recvfrom, fd, buf, sizeof(buf), 0, NULL, NULL)); break; }
     case 5: { int fd = timed_listener();
-        TIMED("accept-tcp", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_accept, fd, NULL, NULL)); break; }
+        TIMED_BOUNDED("accept-tcp", EAGAIN, 0, SOCK_TIMEOUT_MS, ACCEPT(fd)); break; }
     // -- socket send into a full buffer, SO_SNDTIMEO
     case 6: { int fd = full_unix_socket();
-        TIMED("write-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_write, fd, buf, sizeof(buf))); break; }
+        TIMED_BOUNDED("write-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_write, fd, buf, sizeof(buf))); break; }
     case 7: { int fd = full_unix_socket();
-        TIMED("writev-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_writev, fd, &iov, 1)); break; }
+        TIMED_BOUNDED("writev-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_writev, fd, &iov, 1)); break; }
     case 8: { int fd = full_unix_socket();
-        TIMED("sendto-unix", EAGAIN, 0, SOCK_TIMEOUT_MS,
+        TIMED_BOUNDED("sendto-unix", EAGAIN, 0, SOCK_TIMEOUT_MS,
               syscall(SYS_sendto, fd, buf, sizeof(buf), 0, NULL, 0)); break; }
     case 9: { int fd = full_unix_socket();
-        TIMED("sendmsg-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_sendmsg, fd, &mh, 0)); break; }
+        TIMED_BOUNDED("sendmsg-unix", EAGAIN, 0, SOCK_TIMEOUT_MS, syscall(SYS_sendmsg, fd, &mh, 0)); break; }
     // -- sleeps and timed waits: they time out normally, and not early
     case 10:
         TIMED_BOUNDED("nanosleep", 0, 0, WAIT_MS, syscall(SYS_nanosleep, &wait_ts, NULL)); break;
@@ -349,13 +370,13 @@ static void run_case(int which) {
               syscall(SYS_epoll_pwait, ep, &ev, 1, (int) WAIT_MS, NULL, 8)); break; }
     case 18: { sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR2);
         sigprocmask(SIG_BLOCK, &set, NULL);
-        TIMED("rt_sigtimedwait", EAGAIN, 0, WAIT_MS,
+        TIMED_BOUNDED("rt_sigtimedwait", EAGAIN, 0, WAIT_MS,
               syscall(SYS_rt_sigtimedwait, &set, NULL, &wait_ts, 8)); break; }
     case 19: { int v = 0;
-        TIMED("futex_wait", ETIMEDOUT, 0, WAIT_MS,
+        TIMED_BOUNDED("futex_wait", ETIMEDOUT, 0, WAIT_MS,
               syscall(SYS_futex, &v, FUTEX_WAIT_, 0, &wait_ts, NULL, 0)); break; }
     case 20: { int id = (int) syscall(SYS_semget, IPC_PRIVATE, 1, 0600); struct sembuf_ op = {0, -1, 0};
-        TIMED("semtimedop", EAGAIN, 0, WAIT_MS, syscall(SYS_semtimedop, id, &op, 1, &wait_ts));
+        TIMED_BOUNDED("semtimedop", EAGAIN, 0, WAIT_MS, syscall(SYS_semtimedop, id, &op, 1, &wait_ts));
         syscall(SYS_semctl, id, 0, IPC_RMID, 0); break; }
     // -- ended by a helper at the shared deadline
     case 21: { pid_t h = helper_at_deadline(act_nothing, NULL); int st;
@@ -378,7 +399,7 @@ static void run_case(int which) {
         BY_DEADLINE("readv-pipe", 0, 1, syscall(SYS_readv, p[0], &iov, 1)); break; }
     case 27: { int id = (int) syscall(SYS_semget, IPC_PRIVATE, 1, 0600); struct sembuf_ op = {0, -1, 0};
         helper_at_deadline(act_sem_post, &id);
-        BY_DEADLINE("semop", 0, 0, syscall(SYS_semop, id, &op, 1));
+        BY_DEADLINE("semop", 0, 0, SEMOP(id, &op));
         syscall(SYS_semctl, id, 0, IPC_RMID, 0); break; }
     case 28: { int id = (int) syscall(SYS_msgget, IPC_PRIVATE, 0600); struct msgbuf_ m;
         helper_at_deadline(act_msg_send, &id);

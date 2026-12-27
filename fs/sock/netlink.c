@@ -1492,7 +1492,13 @@ static int netlink_wait_for_message_locked(struct fd *sock) {
     struct timespec left = sock->socket.netlink_rcvtimeo;
     if (timed && !timespec_positive(left))
         return _EAGAIN;
+    struct timespec deadline = timed ? timed_wait_deadline(left) : (struct timespec) {};
     for (;;) {
+        if (timed) {
+            left = timespec_subtract(deadline, timespec_now(CLOCK_MONOTONIC));
+            if (!timespec_positive(left))
+                left = (struct timespec) {0};
+        }
         int err = wait_for(&sock->socket.netlink_reply_cond,
                 &sock->socket.netlink_reply_lock, timed ? &left : NULL);
         // A message first, whatever else ended the wait:
@@ -1510,8 +1516,11 @@ static int netlink_wait_for_message_locked(struct fd *sock) {
         // its receive, with no signal sent. Only a signal or a freeze ends the
         // wait; the same test wait_for itself makes, so the next call cannot
         // come straight back with the same answer.
-        if (err < 0 && (task_wake_signal_pending() || checkpoint_freeze_pending()))
+        if (err < 0 && (task_wake_signal_pending() || checkpoint_freeze_pending())) {
+            if (timed)
+                timed_wait_interrupted(deadline);
             return err;
+        }
     }
 }
 

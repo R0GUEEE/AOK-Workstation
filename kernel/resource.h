@@ -113,6 +113,17 @@ struct rusage_ rusage_get_group_cpu_of(struct tgroup *group);
 // One thread's own utime and stime (nothing else is filled), live or already
 // exited: /proc/<pid>/task/<tid>/stat. Takes task->group->lock.
 struct rusage_ rusage_get_thread_cpu(struct task *task);
+
+// What a task and its process have used, for a checkpoint image.
+struct task_usage_ckpt {
+    struct timeval_ utime, stime;       // the thread's own
+    uint64_t minflt, nvcsw, maxrss_kb;
+    uint64_t io[9], io_dead[9];         // struct task_io_counters, in order
+    struct rusage_ exited;              // the process's threads that have ended
+    struct rusage_ children;            // and the children it has waited for
+};
+void task_usage_ckpt_save(struct task *task, bool whole_group, struct task_usage_ckpt *out);
+void task_usage_ckpt_load(struct task *task, bool ended, const struct task_usage_ckpt *in);
 // One live thread's usage, for the per-thread CPU clocks (kernel/time.c).
 struct rusage_ rusage_get_task(struct task *task);
 struct siginfo_;

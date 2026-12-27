@@ -21,7 +21,11 @@ static inline struct timespec timespec_now(clockid_t clockid) {
     return now;
 }
 
+// A time too far off to say is the last one there is, as Linux's
+// timespec64_add_safe has it: a guest may ask to wait for all of tv_sec.
 static inline struct timespec timespec_add(struct timespec x, struct timespec y) {
+    if (x.tv_sec > 0 && y.tv_sec > INT64_MAX - 1 - x.tv_sec)
+        return (struct timespec) {.tv_sec = INT64_MAX - 1};
     x.tv_sec += y.tv_sec;
     x.tv_nsec += y.tv_nsec;
     if (x.tv_nsec >= 1000000000) {
@@ -75,6 +79,10 @@ static inline struct timespec timespec_normalize(struct timespec ts) {
 // pthread_cond_timedwait and select are no better; a thread's QoS does not
 // change it. Only a kqueue timer marked NOTE_CRITICAL opts out.
 int host_nanosleep_precise(struct timespec req, long slack_ns);
+
+// What a timer's clock source answers once its clock has stopped for good (a
+// thread's CPU clock, its thread gone): the timer is disarmed and never fires.
+#define TIMER_CLOCK_ENDED ((struct timespec) {.tv_sec = -1})
 
 // Called on the timer's own thread, with timer->lock dropped, for what has
 // expired: `expirations` is 1, or for a periodic timer whose thread fell

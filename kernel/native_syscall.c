@@ -249,6 +249,7 @@ static sqword_t native_syscall_issue(unsigned num, const qword_t args[6], bool w
         if (wait && nlibc_handlers_run() != handlers_run) {
             current->sleep_restart_valid = false;
             current->poll_restart_valid = false;
+            current->timed_restart_valid = TIMED_RESTART_NONE;
             return _EINTR;
         }
 
@@ -279,6 +280,7 @@ static sqword_t native_syscall_issue(unsigned num, const qword_t args[6], bool w
         if (nlibc_delivery_deferred()) {
             current->sleep_restart_valid = false;
             current->poll_restart_valid = false;
+            current->timed_restart_valid = TIMED_RESTART_NONE;
             return _EINTR;
         }
     }

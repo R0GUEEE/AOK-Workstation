@@ -33,7 +33,62 @@ static bool sock_ckpt_addr_is_bound(const void *addr, socklen_t len) {
     return false;
 }
 
+// What only the host socket knows. A receive with a timeout waited for ever
+// after a restore, and a connection was no longer kept alive.
+static const struct {
+    int level, option;
+} host_options[] = {
+    {IPPROTO_IPV6, IPV6_V6ONLY},        // first: sock_ckpt_rebuild wants it early
+    {SOL_SOCKET, SO_RCVTIMEO}, {SOL_SOCKET, SO_SNDTIMEO}, {SOL_SOCKET, SO_LINGER},
+    {SOL_SOCKET, SO_BROADCAST}, {SOL_SOCKET, SO_KEEPALIVE}, {SOL_SOCKET, SO_DONTROUTE},
+    {SOL_SOCKET, SO_OOBINLINE}, {SOL_SOCKET, SO_RCVLOWAT},
+    {IPPROTO_TCP, TCP_NODELAY}, {IPPROTO_TCP, TCP_KEEPINTVL}, {IPPROTO_TCP, TCP_KEEPCNT},
+#if defined(__APPLE__)
+    {IPPROTO_TCP, TCP_KEEPALIVE}, {IPPROTO_TCP, TCP_NOPUSH}, {IPPROTO_IP, IP_BOUND_IF},
+    {IPPROTO_IP, IP_RECVPKTINFO},
+#else
+    {IPPROTO_TCP, TCP_KEEPIDLE}, {IPPROTO_TCP, TCP_CORK}, {IPPROTO_IP, IP_PKTINFO},
+#endif
+    {IPPROTO_IP, IP_TTL}, {IPPROTO_IP, IP_TOS}, {IPPROTO_IP, IP_RECVTTL}, {IPPROTO_IP, IP_RECVTOS},
+    {IPPROTO_IP, IP_MULTICAST_TTL}, {IPPROTO_IP, IP_MULTICAST_LOOP}, {IPPROTO_IP, IP_MULTICAST_IF},
+    {IPPROTO_IPV6, IPV6_UNICAST_HOPS}, {IPPROTO_IPV6, IPV6_TCLASS},
+    {IPPROTO_IPV6, IPV6_RECVHOPLIMIT}, {IPPROTO_IPV6, IPV6_RECVTCLASS},
+#ifdef IPV6_RECVPKTINFO
+    {IPPROTO_IPV6, IPV6_RECVPKTINFO},
+#else
+    {IPPROTO_IPV6, 61},     // Darwin's headers hide it (sock_opt_to_real)
+#endif
+    {IPPROTO_IPV6, IPV6_MULTICAST_HOPS}, {IPPROTO_IPV6, IPV6_MULTICAST_LOOP},
+    {IPPROTO_IPV6, IPV6_MULTICAST_IF},
+};
+#define HOST_OPTIONS (sizeof(host_options) / sizeof(host_options[0]))
+_Static_assert(HOST_OPTIONS <= sizeof(((struct sock_ckpt_desc *) 0)->host) /
+               sizeof(((struct sock_ckpt_desc *) 0)->host[0]), "struct sock_ckpt_desc's host[]");
+
+static bool host_option_get(int fd, size_t i, void *value, socklen_t *len) {
+    *len = sizeof(((struct sock_ckpt_desc *) 0)->host[0].value);
+    return getsockopt(fd, host_options[i].level, host_options[i].option, value, len) == 0;
+}
+
+// Only what the new socket does not have already: setting an option is not
+// always free of anything else.
+static void host_option_put(int fd, size_t i, const struct sock_ckpt_desc *desc) {
+    uint8_t now[sizeof(desc->host[0].value)];
+    socklen_t len, want = desc->host[i].len;
+    if (want == 0 || want > sizeof(now) || !host_option_get(fd, i, now, &len) ||
+            (len == want && memcmp(now, desc->host[i].value, len) == 0))
+        return;
+    (void) setsockopt(fd, host_options[i].level, host_options[i].option, desc->host[i].value, want);
+}
+
 // The options a rebuild would otherwise lose; see sock_ckpt_desc.
+static int64_t timeo_ns(struct timespec t) {
+    return t.tv_sec > INT64_MAX / 1000000000 - 1 ? INT64_MAX : (int64_t) t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static struct timespec ns_timeo(int64_t ns) {
+    return (struct timespec) {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
+}
+
 static void sock_ckpt_capture_options(struct fd *sock, struct sock_ckpt_desc *out) {
     out->passcred = sock->socket.unix_passcred ? 1 : 0;
     lock(&peer_lock, 0);
@@ -49,8 +104,50 @@ static void sock_ckpt_capture_options(struct fd *sock, struct sock_ckpt_desc *ou
     out->so_sndbuf = sock->socket.so_sndbuf;
     out->so_rcvbuf_set = sock->socket.so_rcvbuf_set ? 1 : 0;
     out->so_sndbuf_set = sock->socket.so_sndbuf_set ? 1 : 0;
+    __typeof__(sock->socket) *s = &sock->socket;
+    out->own.reuseaddr = s->reuseaddr;
+    out->own.reuseport = s->reuseport;
+    out->own.ip_recverr = s->ip_recverr;
+    out->own.ipv6_recverr = s->ipv6_recverr;
+    out->own.ip_retopts = s->ip_retopts;
+    out->own.icmp6_filter_valid = s->icmp6_filter_valid;
+    memcpy(out->own.icmp6_filter, s->icmp6_filter, sizeof(out->own.icmp6_filter));
+    out->own.defer_accept = s->tcp_defer_accept;
+    out->own.syncnt = s->tcp_syncnt;
+    out->own.linger2 = s->tcp_linger2;
+    out->own.window_clamp = s->tcp_window_clamp;
+    out->own.user_timeout = s->tcp_user_timeout;
+    out->own.quickack = s->tcp_quickack;
+    out->own.quickack_set = s->tcp_quickack_set;
+    out->own.maxseg = s->tcp_maxseg;
+    out->own.fastopen = s->tcp_fastopen;
+    out->own.priority = s->so_priority;
+    out->own.mark = s->so_mark;
+    out->own.busy_poll = s->so_busy_poll;
+    out->own.busy_poll_budget = s->so_busy_poll_budget;
+    out->own.prefer_busy_poll = s->so_prefer_busy_poll;
+    out->own.no_check = s->so_no_check;
+    out->own.incoming_cpu = s->so_incoming_cpu;
+    out->own.peek_off = s->so_peek_off;
+    memcpy(out->own.congestion, s->tcp_congestion, sizeof(out->own.congestion));
+    memcpy(out->own.device, s->so_bindtodevice, sizeof(out->own.device));
+    if (s->domain == AF_NETLINK_) {
+        lock(&s->netlink_reply_lock, 0);
+        out->own.netlink_rcvbuf = s->netlink_rcvbuf;
+        out->own.netlink_sndbuf = s->netlink_sndbuf;
+        out->own.rcvtimeo_set = s->netlink_rcvtimeo_set;
+        out->own.sndtimeo_set = s->netlink_sndtimeo_set;
+        out->own.rcvtimeo_ns = timeo_ns(s->netlink_rcvtimeo);
+        out->own.sndtimeo_ns = timeo_ns(s->netlink_sndtimeo);
+        unlock(&s->netlink_reply_lock);
+    }
     if (sock->real_fd < 0)
         return;
+    for (size_t i = 0; i < HOST_OPTIONS && out->domain != AF_NETLINK_; i++) {
+        socklen_t got;
+        if (host_option_get(sock->real_fd, i, out->host[i].value, &got))
+            out->host[i].len = got;
+    }
     int v = 0;
     socklen_t len = sizeof(v);
     if (sock->socket.so_rcvbuf_set &&
@@ -82,8 +179,52 @@ void sock_ckpt_apply_options(struct fd *sock, const struct sock_ckpt_desc *desc)
         sock->socket.so_sndbuf = desc->so_sndbuf;
         sock->socket.so_sndbuf_set = true;
     }
+    __typeof__(sock->socket) *s = &sock->socket;
+    s->reuseaddr = desc->own.reuseaddr != 0;
+    s->reuseport = desc->own.reuseport != 0;
+    s->ip_recverr = desc->own.ip_recverr != 0;
+    s->ipv6_recverr = desc->own.ipv6_recverr != 0;
+    if (s->ipv6_recverr)
+        (void) ipv6_recverr_fd_get(sock);
+    s->ip_retopts = desc->own.ip_retopts != 0;
+    s->icmp6_filter_valid = desc->own.icmp6_filter_valid != 0;
+    memcpy(s->icmp6_filter, desc->own.icmp6_filter, sizeof(s->icmp6_filter));
+    s->tcp_defer_accept = desc->own.defer_accept;
+    s->tcp_syncnt = desc->own.syncnt;
+    s->tcp_linger2 = desc->own.linger2;
+    s->tcp_window_clamp = desc->own.window_clamp;
+    s->tcp_user_timeout = desc->own.user_timeout;
+    s->tcp_quickack = desc->own.quickack;
+    s->tcp_quickack_set = desc->own.quickack_set != 0;
+    s->tcp_maxseg = desc->own.maxseg;
+    s->tcp_fastopen = desc->own.fastopen;
+    s->so_priority = desc->own.priority;
+    s->so_mark = desc->own.mark;
+    s->so_busy_poll = desc->own.busy_poll;
+    s->so_busy_poll_budget = desc->own.busy_poll_budget;
+    s->so_prefer_busy_poll = desc->own.prefer_busy_poll != 0;
+    s->so_no_check = desc->own.no_check != 0;
+    s->so_incoming_cpu = desc->own.incoming_cpu;
+    s->so_peek_off = desc->own.peek_off;
+    memcpy(s->tcp_congestion, desc->own.congestion, sizeof(s->tcp_congestion));
+    memcpy(s->so_bindtodevice, desc->own.device, sizeof(s->so_bindtodevice));
+    if (s->domain == AF_NETLINK_) {
+        lock(&s->netlink_reply_lock, 0);
+        s->netlink_rcvbuf = desc->own.netlink_rcvbuf;
+        s->netlink_sndbuf = desc->own.netlink_sndbuf;
+        s->netlink_rcvtimeo_set = desc->own.rcvtimeo_set != 0;
+        s->netlink_sndtimeo_set = desc->own.sndtimeo_set != 0;
+        s->netlink_rcvtimeo = ns_timeo(desc->own.rcvtimeo_ns);
+        s->netlink_sndtimeo = ns_timeo(desc->own.sndtimeo_ns);
+        unlock(&s->netlink_reply_lock);
+    }
     if (sock->real_fd < 0)
         return;
+    // Not on what stands in for a connection that is gone, which is of another
+    // family, but for how long to wait on it.
+    for (size_t i = 0; i < HOST_OPTIONS; i++)
+        if (desc->state != SOCK_CKPT_HUNGUP || host_options[i].level == SOL_SOCKET)
+            host_option_put(sock->real_fd, i, desc);
     // Best effort, as the original setsockopt was: the host's own limits are
     // its business, and a refusal here costs an option, not the socket.
     if (desc->host_rcvbuf > 0) {
@@ -727,6 +868,8 @@ struct fd *sock_ckpt_rebuild(const struct sock_ckpt_desc *desc, int *err) {
 #ifdef SO_REUSEPORT
     setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
 #endif
+    // Before the bind, which it decides about: an IPv6 port alone, or IPv4's too.
+    host_option_put(s, 0, desc);
     if (desc->addr_len != 0 &&
             bind(s, (const struct sockaddr *) desc->addr,
                  (socklen_t) desc->addr_len) < 0) {

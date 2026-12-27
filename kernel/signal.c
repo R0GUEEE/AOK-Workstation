@@ -247,6 +247,7 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // restarted wait gets its whole timeout, and the handler's own futex calls
     // or a longjmp out of it cannot pick up a deadline meant for another call.
     current->futex_restart_timed = false;
+    current->timed_restart_valid = TIMED_RESTART_NONE;
 
     // A thread inside its rseq critical section takes the signal from the
     // section's abort handler, so that is where its handler returns to; a

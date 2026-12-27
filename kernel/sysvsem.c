@@ -338,6 +338,8 @@ static int_t semop_common(int_t semid, guest_addr_t sops_addr, uint_t nsops,
         }
         if (err < 0) {
             unlock(&ns->sem_lock);
+            if (deadline != NULL)
+                timed_wait_interrupted(*deadline);
             return _EINTR;
         }
     }
@@ -362,7 +364,7 @@ static int_t semtimedop(enum guest_abi abi, int_t semid, guest_addr_t sops_addr,
         return _EFAULT;
     if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000)
         return _EINVAL;
-    struct timespec deadline = timespec_add(timespec_now(CLOCK_MONOTONIC), timeout);
+    struct timespec deadline = timed_wait_deadline(timeout);
     return semop_common(semid, sops_addr, nsops, &deadline);
 }
 

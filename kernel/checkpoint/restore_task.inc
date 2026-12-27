@@ -1388,6 +1388,7 @@ static void ckpt_restore_unwind(struct task **built, unsigned nbuilt,
         // The call the image's init was parked in is not the one the boot runs.
         first->sleep_restart_valid = false;
         first->poll_restart_valid = false;
+        first->timed_restart_valid = TIMED_RESTART_NONE;
         first->restart_nohand_pending = false;
         first->restart_sys_pending = false;
         first->ckpt_restored = false;
@@ -1659,6 +1660,7 @@ static int ckpt_restore_locked(const char *host_path) {
         task->ckpt_restored = true;
         task->ckpt_syscalls_traced = 0;
         task->start_time_ticks = rec.start_time_ticks;
+        task_usage_ckpt_load(task, rec.departed || rec.zombie, &rec.usage);
         built[nbuilt++] = task;
 
         if (rec.departed) {

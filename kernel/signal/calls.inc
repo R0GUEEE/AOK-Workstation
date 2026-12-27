@@ -537,10 +537,18 @@ static int_t sys_rt_sigtimedwait_common(guest_addr_t set_addr, guest_addr_t info
     current->waiting = set;
     int err = 0;
     bool found = false;
+    struct timespec deadline = {};
+    if (timeout_addr != 0)
+        deadline = timed_wait_deadline(timeout);
     TASK_MAY_BLOCK {
         // The signals waited for are blocked, so one that arrives does not count
         // as an interruption: each wakeup looks for one.
         do {
+            if (timeout_addr != 0) {
+                timeout = timespec_subtract(deadline, timespec_now(CLOCK_MONOTONIC));
+                if (!timespec_positive(timeout))
+                    timeout = (struct timespec) {0};
+            }
             err = wait_for_blocked(&current->pause, &current->sighand->lock, timeout_addr == 0 ? NULL : &timeout);
             found = signal_take_next_locked(current, set, &info);
         } while (err == 0 && !found);
@@ -560,8 +568,11 @@ static int_t sys_rt_sigtimedwait_common(guest_addr_t set_addr, guest_addr_t info
         STRACE("sigtimedwait timed out\n");
         return _EAGAIN;
     }
-    if (!found)
+    if (!found) {
+        if (timeout_addr != 0)
+            timed_wait_interrupted(deadline);
         return _EINTR;
+    }
     if (info_addr != 0)
         if (siginfo_to_user(current, info_addr, &info))
             return _EFAULT;

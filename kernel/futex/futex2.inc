@@ -86,7 +86,7 @@ dword_t sys_futex_wait2_guest(guest_addr_t uaddr, qword_t val, qword_t mask, dwo
     if ((err = futex2_key(uaddr, flags, &key)) < 0)
         return err;
     err = futex_wait_masked(uaddr, flags & FUTEX2_PRIVATE_, (dword_t) val,
-            timeout_addr != 0 ? &timeout : NULL, (dword_t) mask);
+            timeout_addr != 0 ? &timeout : NULL, false, (dword_t) mask);
     if (err == _EINTR) {
         if (signal_should_restart_syscall())
             return _ERESTART; // keep the parked wait; the restart resumes it

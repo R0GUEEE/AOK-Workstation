@@ -672,11 +672,14 @@ static void exec_discard_posix_timers(void) {
         if (pt->timer == NULL)
             continue;
         struct timer *timer = pt->timer;
+        struct thread_cpu_clock *cpu_clock = pt->cpu_clock;
         pt->tgroup = NULL;
         pt->timer = NULL;
         pt->timer_id = 0;
+        pt->cpu_clock = NULL;
         unlock(&group->lock);
         timer_free(timer);
+        thread_cpu_clock_put(cpu_clock);
         // Its signal, if queued, stays -- pending signals survive an exec --
         // but is no longer the signal of any timer the new image makes here.
         signal_timer_disown(group, i);

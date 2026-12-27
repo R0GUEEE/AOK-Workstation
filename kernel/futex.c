@@ -475,7 +475,9 @@ void futex_release_restart_park(void) {
     unlock(&futex_lock);
 }
 
-static int futex_wait_masked(guest_addr_t uaddr, dword_t op, dword_t val, struct timespec *timeout, dword_t bitset) {
+// `relative`: the timeout is the guest's own, not what is left of an instant it named.
+static int futex_wait_masked(guest_addr_t uaddr, dword_t op, dword_t val, struct timespec *timeout, bool relative,
+        dword_t bitset) {
     struct futex_key key;
     if (futex_key_of(uaddr, op, &key) < 0)
         return _EFAULT;
@@ -545,6 +547,8 @@ static int futex_wait_masked(guest_addr_t uaddr, dword_t op, dword_t val, struct
             if (resumed_timed && resumed_timeout.tv_sec == timeout->tv_sec &&
                     resumed_timeout.tv_nsec == timeout->tv_nsec)
                 deadline = resumed_deadline;
+            else if (relative)
+                deadline = timed_wait_deadline(*timeout);
             else
                 deadline = timespec_add(timespec_now(CLOCK_MONOTONIC), *timeout);
         }
@@ -674,6 +678,8 @@ static int futex_wait_masked(guest_addr_t uaddr, dword_t op, dword_t val, struct
         w->magic = 0;
 
         if (err == _EINTR) {
+            if (timeout != NULL && relative)
+                timed_wait_interrupted(deadline);
             // The wait was interrupted by a signal that may restart the syscall
             // (SA_RESTART). Park across the restart: keep this futex PINNED (do
             // NOT drop the ref) so its wake_seq survives while we are off-queue
@@ -1671,7 +1677,7 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
         case FUTEX_WAIT_:
             STRACE("futex(FUTEX_WAIT, %#x, %d, 0x%x {%ds %dns}) = ...\n", uaddr, val, timeout_or_val2, timeout.tv_sec, timeout.tv_nsec);
             dword_t return_val;
-            return_val = futex_wait_masked(uaddr, op, val, timeout_or_val2 ? &timeout : NULL, ~0u);
+            return_val = futex_wait_masked(uaddr, op, val, timeout_or_val2 ? &timeout : NULL, true, ~0u);
             if ((int) return_val == _EINTR) {
                 if (signal_should_restart_syscall())
                     return _ERESTART; // keep the parked wait; the restart resumes it
@@ -1710,7 +1716,7 @@ dword_t sys_futex_common(guest_addr_t uaddr, dword_t op, dword_t val, guest_addr
             if (val3 == 0)
                 return _EINVAL;
             {
-                dword_t return_val = futex_wait_masked(uaddr, op, val, timeout_or_val2 ? &timeout : NULL, val3);
+                dword_t return_val = futex_wait_masked(uaddr, op, val, timeout_or_val2 ? &timeout : NULL, false, val3);
                 if ((int) return_val == _EINTR) {
                     if (signal_should_restart_syscall())
                         return _ERESTART; // keep the parked wait; the restart resumes it
