@@ -577,6 +577,7 @@ proc_cmdline_environ.c         run
 proc_read_snapshot.c           run
 proc_read_writeonly.c          run root
 proc_sys_keys.c                run root
+proc_listing.c                 run
 proc_pid_exit_race.c           run
 sock_conn_error.c              run
 sock_getfd_errno.c             run

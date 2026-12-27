@@ -637,6 +637,8 @@ static struct rusage_ group_usage_pids_locked(struct tgroup *group, bool counter
                 live = rusage_get_task(t);
             else
                 live = t == current ? cpu_usage_self() : cpu_usage_other(t);
+            if (!counters)
+                live.minflt = (dword_t) t->minflt;  // /proc/PID/stat has it too
         } else if (counters) {
             // No CPU of its own yet, but the non-CPU counters are readable
             // and are what pid 1 contributes on the sampler-thread path.

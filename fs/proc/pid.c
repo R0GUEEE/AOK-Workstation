@@ -38,8 +38,9 @@ static void proc_pid_getname(struct proc_entry *entry, char *buf) {
     snprintf(buf, 256, "%d", current_pid_shown(entry->pid));
 }
 
-static char proc_task_state_char_from_snapshot(pid_t_ pid, bool zombie, bool io_block, bool stopped) {
+static char proc_task_state_char_from_snapshot(pid_t_ pid, bool zombie, bool io_block, bool stopped, bool traced_stop) {
     return (zombie ? 'Z' :
+            traced_stop ? 't' :
             stopped ? 'T' :
             io_block && pid != current->pid ? 'S' :
             'R');
@@ -80,6 +81,23 @@ struct task *proc_get_task(struct proc_entry *entry) {
 void proc_put_task(struct task *task) {
     if (task != NULL)
         task_ref_cnt_mod(task, -1);
+}
+
+// It has ended and is waited for: a zombie, or the main thread of a process whose
+// other threads run on, which Linux shows as one and AOK does not call one, since
+// there is nothing to wait for yet.
+static bool proc_task_ended(struct task *task) {
+    return task->zombie || (task->exiting && atomic_load_explicit(&task->exit_finished, memory_order_acquire));
+}
+// It is ending right now, and what a handler would read is being let go of.
+static bool proc_task_going(struct task *task) {
+    return task->exiting && !proc_task_ended(task);
+}
+
+// How many threads its process has, the ended main one among them. Caller holds
+// pids_lock.
+static unsigned long proc_thread_count(struct task *task) {
+    return list_size(&task->group->threads) + (proc_task_ended(task->group->leader) ? 1 : 0);
 }
 
 // Every handler below holds a reference on its task (proc_get_task), so none
@@ -283,8 +301,8 @@ static int proc_kthread_stat(pid_t_ pid, const char *name, struct proc_data *buf
     // Fields in the order /proc/PID/stat has them, with zeros for everything
     // that would be a lie to invent. State R and ppid 0 match Linux's kthreadd.
     proc_printf(buf, "%d (%s) S 0 0 0 0 -1 %u 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 "
-                     "%u 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                pid, name, 0x00200040u /* PF_KTHREAD|PF_NOFREEZE */, (unsigned) -1);
+                     "%llu 0 0 0 0 0 0 0 2147483647 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                pid, name, 0x00200040u /* PF_KTHREAD|PF_NOFREEZE */, ~0ull);
     return 0;
 }
 
@@ -297,6 +315,9 @@ static int proc_kthread_status(pid_t_ pid, const char *name, struct proc_data *b
     proc_printf(buf, "Uid:\t0\t0\t0\t0\n");
     proc_printf(buf, "Gid:\t0\t0\t0\t0\n");
     proc_printf(buf, "Threads:\t1\n");
+    // Linux has them ignore every signal.
+    proc_printf(buf, "SigPnd:\t%016x\nShdPnd:\t%016x\nSigBlk:\t%016x\n", 0, 0, 0);
+    proc_printf(buf, "SigIgn:\tffffffffffffffff\nSigCgt:\t%016x\n", 0);
     return 0;
 }
 
@@ -319,7 +340,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     if (pid_is_kthread((dword_t) entry->pid, &kname))
         return proc_kthread_stat(entry->pid, kname, buf);
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true && !task->zombie)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -342,6 +363,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     // Fields 16 and 17, in both views: the process's waited-for children,
     // what getrusage(RUSAGE_CHILDREN) reports. They were a hardcoded 0.
     unsigned long long cutime_ticks = 0, cstime_ticks = 0;
+    unsigned long children_minflt = 0;
 
     struct mm *mm = proc_task_mm_retain(task);
     struct proc_mem_usage usage = proc_mem_usage(mm ? &mm->mem : NULL);
@@ -398,6 +420,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     bool stopped = task->group->stopped;
     pgid = task->group->pgid;
     sid = task->group->sid;
+    children_minflt = task->group->children_rusage.minflt;
     cutime_ticks = proc_ticks_from_timeval(task->group->children_rusage.utime);
     cstime_ticks = proc_ticks_from_timeval(task->group->children_rusage.stime);
     struct tty *tty = task->group->tty;
@@ -408,7 +431,7 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
         unlock(&tty->lock);
     } else {
         tty_dev = 0;
-        tty_fg_group = 0;
+        tty_fg_group = -1;
     }
     unlock(&task->group->lock);
 
@@ -421,17 +444,20 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *parent = task_process_parent(task);
     // (0 for a parent the reader's pid namespace does not hold.)
     parent_pid = parent != NULL && task_visible(parent) ? parent->tgid : 0;
-    thread_count = list_size(&task->group->threads);
+    thread_count = (long) proc_thread_count(task);
     pending = task->pending;
     blocked = task->blocked;
     exit_signal = task->exit_signal;
-    zombie = task->zombie;
+    zombie = proc_task_ended(task);
     io_block = task->io_block;
     unlock(&pids_lock);
+    lock(&task->ptrace.lock, 0);
+    bool traced_stop = task->ptrace.stopped;
+    unlock(&task->ptrace.lock);
     if (mm != NULL)
         mm_release(mm);
 
-    proc_state = proc_task_state_char_from_snapshot(pid, zombie, io_block, stopped);
+    proc_state = proc_task_state_char_from_snapshot(pid, zombie, io_block, stopped, traced_stop);
 
     // Every pid here as the reader's pid namespace numbers it.
     proc_printf(buf, "%d ", current_pid_shown(pid));
@@ -441,14 +467,12 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%d ", current_pid_shown(pgid));
     proc_printf(buf, "%d ", current_pid_shown(sid));
     proc_printf(buf, "%d ", tty_dev);
-    proc_printf(buf, "%d ", current_pid_shown(tty_fg_group));
+    proc_printf(buf, "%d ", tty_fg_group < 0 ? -1 : current_pid_shown(tty_fg_group));
     proc_printf(buf, "%u ", 0); // flags
 
-    // page faults (no data available)
-    proc_printf(buf, "%lu ", 0l); // minor faults
-    proc_printf(buf, "%lu ", 0l); // children minor faults
-    proc_printf(buf, "%lu ", 0l); // major faults
-    proc_printf(buf, "%lu ", 0l); // children major faults
+    // Page faults. None is major: see rusage_fill_task_counters.
+    proc_printf(buf, "%lu ", thread_view ? task->minflt : (unsigned long) cpu.minflt);
+    proc_printf(buf, "%lu 0 0 ", children_minflt); // of children, then the major ones
 
     // values that would be returned from getrusage
     proc_printf(buf, "%llu ", utime_ticks); // user time
@@ -662,8 +686,12 @@ static int proc_pid_oom_score_adj_update(struct proc_entry *entry, struct proc_d
 }
 
 static int proc_pid_statm_show(struct proc_entry *entry, struct proc_data *buf) {
+    if (pid_is_kthread((dword_t) entry->pid, NULL)) {
+        proc_printf(buf, "0 0 0 0 0 0 0\n");
+        return 0;
+    }
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -685,7 +713,7 @@ static int proc_pid_statm_show(struct proc_entry *entry, struct proc_data *buf) 
 
 static int proc_pid_auxv_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -805,7 +833,7 @@ static int proc_pid_comm_show(struct proc_entry *entry, struct proc_data *buf) {
         return 0;
     }
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -940,7 +968,7 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     if (pid_is_kthread((dword_t) entry->pid, &kname))
         return proc_kthread_status(entry->pid, kname, buf);
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true && !task->zombie)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -952,17 +980,21 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     sigset_t_ blocked = 0;
     unsigned long thread_count = 0;
     unsigned seccomp_filters = 0;
+    pid_t_ tracer_pid = 0;
     complex_lockt(&pids_lock, 0);
     // PPid is the parent PROCESS (task_tgid_nr(real_parent)), see sys_getppid()
     // and task_process_parent.
     struct task *parent = task_process_parent(task);
     if (parent != NULL && task_visible(parent))
         ppid = parent->tgid;
-    zombie = task->zombie;
+    zombie = proc_task_ended(task);
     io_block = task->io_block;
+    struct task *tracer = tracer_of(task);
+    if (tracer != NULL && task_visible(tracer))
+        tracer_pid = tracer->pid;
     pending = task->pending;
     blocked = task->blocked;
-    thread_count = list_size(&task->group->threads);
+    thread_count = proc_thread_count(task);
     // Seccomp_filters (Linux 5.9+). pids_lock is what keeps the chain from
     // changing under a TSYNC while it is walked -- and it is counted HERE, not
     // beside the Seccomp line below, because pids_lock ranks above
@@ -990,6 +1022,9 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
         proc_put_task(task);
         return _ESRCH;
     }
+    lock(&task->ptrace.lock, 0);
+    bool traced_stop = task->ptrace.stopped;
+    unlock(&task->ptrace.lock);
     lock(&task->group->lock, 0);
     bool stopped = task->group->stopped;
 
@@ -998,12 +1033,22 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     unsigned allowed_mask = cpu_count >= 31 ? 0x7fffffffU : ((1U << cpu_count) - 1U);
 
     proc_printf(buf, "Name:\t%s\n", task->comm);
-    proc_printf(buf, "State:\t%c\n", proc_task_state_char_from_snapshot(task->pid, zombie, io_block, stopped));
+    // The only place a process's umask is seen from outside. It lives on the
+    // (possibly shared) fs_info, not the task, and goes with it.
+    if (task->fs != NULL) {
+        lock(&task->fs->lock, 0);
+        mode_t_ umask = task->fs->umask;
+        unlock(&task->fs->lock);
+        proc_printf(buf, "Umask:\t%04o\n", umask & 07777);
+    }
+    char state = proc_task_state_char_from_snapshot(task->pid, zombie, io_block, stopped, traced_stop);
+    proc_printf(buf, "State:\t%c (%s)\n", state, state == 'Z' ? "zombie" : state == 't' ? "tracing stop" :
+            state == 'T' ? "stopped" : state == 'S' ? "sleeping" : "running");
     proc_printf(buf, "Tgid:\t%d\n", current_pid_shown(task->tgid));
     proc_printf(buf, "Ngid:\t0\n");
     proc_printf(buf, "Pid:\t%d\n", current_pid_shown(task->pid));
     proc_printf(buf, "PPid:\t%d\n", current_pid_shown(ppid));
-    proc_printf(buf, "TracerPid:\t0\n");
+    proc_printf(buf, "TracerPid:\t%d\n", current_pid_shown(tracer_pid));
     // As the READER's user namespace names them (kernel/user_ns.h).
     proc_printf(buf, "Uid:\t%u\t%u\t%u\t%u\n", current_uid_shown(task->uid), current_uid_shown(task->euid),
             current_uid_shown(task->suid), current_uid_shown(task->fsuid));
@@ -1018,35 +1063,28 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     proc_show_ns_ids(buf, "NSpid", task, task->pid);
     proc_show_ns_ids(buf, "NSpgid", task, task->group->pgid);
     proc_show_ns_ids(buf, "NSsid", task, task->group->sid);
-    proc_printf(buf, "VmPeak:\t%lu kB\n", (unsigned long) usage.vm_peak * page_kb);
-    proc_printf(buf, "VmSize:\t%lu kB\n", (unsigned long) usage.vm * page_kb);
-    proc_printf(buf, "VmLck:\t%lu kB\n", (unsigned long) usage.locked * page_kb);
-    proc_printf(buf, "VmPin:\t0 kB\n");
-    proc_printf(buf, "VmHWM:\t%lu kB\n", (unsigned long) usage.rss_peak * page_kb);
-    proc_printf(buf, "VmRSS:\t%lu kB\n", (unsigned long) usage.rss * page_kb);
-    // VmPTE, as Linux has it: the host memory in this address space's page
-    // tables, which is what a guest can see of an emulator cost that has been
-    // over a gigabyte (emu/memory.c, mem_lazy_materialize_only). Linux's order,
-    // less the Vm lines between VmRSS and VmPTE that AOK does not print.
-    proc_printf(buf, "VmPTE:\t%lu kB\n", (unsigned long) (usage.pte_bytes / 1024));
-    // VmSwap appears only when swap is on, because with it off this file has to
-    // be byte-for-byte what it was before the pager existed and there was no
-    // VmSwap line here at all. Linux prints it unconditionally; the comment on
-    // swap_enabled() in kernel/swap.h says why the disabled column wins that
-    // argument.
-    if (swap_enabled())
-        proc_printf(buf, "VmSwap:\t%lu kB\n", (unsigned long) usage.swap * page_kb);
-    proc_printf(buf, "Threads:\t%lu\n", thread_count);
-    // Linux prints Umask between Name and State; it was missing entirely, and
-    // it is the only place a process's umask is observable from outside.
-    // The umask lives on the (possibly shared) fs_info, not the task.
-    mode_t_ umask = 0;
-    if (task->fs != NULL) {
-        lock(&task->fs->lock, 0);
-        umask = task->fs->umask;
-        unlock(&task->fs->lock);
+    // (Nothing of memory it no longer has.)
+    if (!zombie) {
+        proc_printf(buf, "VmPeak:\t%lu kB\n", (unsigned long) usage.vm_peak * page_kb);
+        proc_printf(buf, "VmSize:\t%lu kB\n", (unsigned long) usage.vm * page_kb);
+        proc_printf(buf, "VmLck:\t%lu kB\n", (unsigned long) usage.locked * page_kb);
+        proc_printf(buf, "VmPin:\t0 kB\n");
+        proc_printf(buf, "VmHWM:\t%lu kB\n", (unsigned long) usage.rss_peak * page_kb);
+        proc_printf(buf, "VmRSS:\t%lu kB\n", (unsigned long) usage.rss * page_kb);
+        // VmPTE, as Linux has it: the host memory in this address space's page
+        // tables, which is what a guest can see of an emulator cost that has been
+        // over a gigabyte (emu/memory.c, mem_lazy_materialize_only). Linux's order,
+        // less the Vm lines between VmRSS and VmPTE that AOK does not print.
+        proc_printf(buf, "VmPTE:\t%lu kB\n", (unsigned long) (usage.pte_bytes / 1024));
+        // VmSwap appears only when swap is on, because with it off this file has to
+        // be byte-for-byte what it was before the pager existed and there was no
+        // VmSwap line here at all. Linux prints it unconditionally; the comment on
+        // swap_enabled() in kernel/swap.h says why the disabled column wins that
+        // argument.
+        if (swap_enabled())
+            proc_printf(buf, "VmSwap:\t%lu kB\n", (unsigned long) usage.swap * page_kb);
     }
-    proc_printf(buf, "Umask:\t%04o\n", umask & 07777);
+    proc_printf(buf, "Threads:\t%lu\n", thread_count);
     proc_printf(buf, "SigQ:\t0/0\n");
     // Linux's render_sigset_t() prints the whole 64-bit sigset, all 16 hex
     // digits of it. sigset_t_ is 64 bits here too, so %08x both under-read the
@@ -1090,6 +1128,9 @@ static int proc_pid_status_show(struct proc_entry *entry, struct proc_data *buf)
     proc_printf(buf, "Cpus_allowed_list:\t0-%u\n", cpu_count > 0 ? cpu_count - 1 : 0);
     proc_printf(buf, "Mems_allowed:\t1\n");
     proc_printf(buf, "Mems_allowed_list:\t0\n");
+    // As getrusage has them.
+    proc_printf(buf, "voluntary_ctxt_switches:\t%lu\n", task->nvcsw);
+    proc_printf(buf, "nonvoluntary_ctxt_switches:\t0\n");
 
     unlock(&task->group->lock);
     unlock(&task->general_lock);
@@ -1182,14 +1223,14 @@ static int proc_pid_cgroup_show(struct proc_entry *entry, struct proc_data *buf)
 
 static int proc_pid_sched_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
 
     unsigned long thread_count = 0;
     complex_lockt(&pids_lock, 0);
-    thread_count = list_size(&task->group->threads);
+    thread_count = proc_thread_count(task);
     unlock(&pids_lock);
 
     proc_printf(buf, "%s (%d, #threads: %lu)\n", task->comm, task->pid, thread_count);
@@ -1458,7 +1499,7 @@ static void proc_maps_dump_entry(struct proc_entry *entry, struct task *task, st
 
 static int proc_pid_maps_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
+    if ((task == NULL) || proc_task_going(task)) {
         proc_put_task(task);
         return _ESRCH;
     }
@@ -2045,8 +2086,9 @@ static int proc_pid_fdinfo_show(struct proc_entry *entry, struct proc_data *buf)
 static int proc_pid_exe_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL || task->exiting == true) {
+        int err = task != NULL && proc_task_ended(task) ? _ENOENT : _ESRCH;
         proc_put_task(task);
-        return _ESRCH;
+        return err;
     }
     if (!task_lock_unless_exiting(task)) {
         proc_put_task(task);
@@ -2096,32 +2138,41 @@ static bool proc_pid_task_dir_readdir(struct proc_entry *entry, unsigned long *i
     return false;
 }
 
+// From the lowest number up, *index being the last one told: a thread that goes
+// while the directory is read moves none of the others.
 static bool proc_pid_task_readdir(struct proc_entry *entry, unsigned long *index, struct proc_entry *next_entry) {
-    struct task *task = proc_get_task(entry);
-    if ((task == NULL) || (task->exiting == true)) {
-        proc_put_task(task);
-        return false;
+    if (pid_is_kthread((dword_t) entry->pid, NULL)) {
+        if (*index != 0)
+            return false;
+        *index = (unsigned long) entry->pid;
+        *next_entry = (struct proc_entry) {&proc_pid_task, .pid = entry->pid};
+        return true;
     }
+    struct task *task = proc_get_task(entry);
+    if (task == NULL)
+        return false;
 
     pid_t_ tid = 0;
-    bool found = false;
-    unsigned long i = 0;
     complex_lockt(&pids_lock, 0);
-    struct task *t;
-    list_for_each_entry(&task->group->threads, t, group_links) {
-        if (i == *index) {
+    // One that has ended has left the group's list, and is still here until it is
+    // waited for: a zombie by itself, or a main thread whose others run on. After
+    // that the group may be gone.
+    struct pid *slot = pid_get_global((dword_t) task->pid);
+    if (slot != NULL && slot->task == task) {
+        struct task *t = task->group->leader;
+        if (t != NULL && (unsigned long) t->pid > *index)
             tid = t->pid;
-            found = true;
-            break;
+        list_for_each_entry(&task->group->threads, t, group_links) {
+            if ((unsigned long) t->pid > *index && (tid == 0 || t->pid < tid))
+                tid = t->pid;
         }
-        i++;
     }
     unlock(&pids_lock);
     proc_put_task(task);
 
-    if (!found)
+    if (tid == 0)
         return false;
-    (*index)++;
+    *index = (unsigned long) tid;
     *next_entry = (struct proc_entry) {&proc_pid_task, .pid = tid};
     return true;
 }
@@ -2610,8 +2661,9 @@ struct fd *proc_ns_open(int pid, const char *name) {
 static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL || task->exiting == true) {
+        int err = task != NULL && proc_task_ended(task) ? _ENOENT : _ESRCH;
         proc_put_task(task);
-        return _ESRCH;
+        return err;
     }
     struct fs_info *fs = proc_task_fs_retain(task);
     if (fs == NULL) {
@@ -2632,8 +2684,9 @@ static int proc_pid_cwd_readlink(struct proc_entry *entry, char *buf) {
 static int proc_pid_root_readlink(struct proc_entry *entry, char *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL || task->exiting == true) {
+        int err = task != NULL && proc_task_ended(task) ? _ENOENT : _ESRCH;
         proc_put_task(task);
-        return _ESRCH;
+        return err;
     }
     struct fs_info *fs = proc_task_fs_retain(task);
     if (fs == NULL) {

@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-779 C programs in `tests/manual/`, of which **719 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+780 C programs in `tests/manual/`, of which **720 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -385,6 +385,7 @@ does not say what it is for.
 | `proc_ish_host_state.c` | yes | proc_ish_host_state.c — the host state /proc/ish reports: the battery files, thermal_state, timezone, and the Workspace applets. |
 | `proc_link_chroot_escape.c` | yes | proc_link_chroot_escape.c -- a /proc/self/fd/N link to a file outside the caller's chroot leads to that file. Linux follows these links by jumping... |
 | `proc_link_deleted.c` | yes | " (deleted)" in what /proc shows for a file whose name no longer reaches it, and getcwd in a directory that has been removed. |
+| `proc_listing.c` | yes | What a process listing reads of /proc that AOK had otherwise, found by comparing two ps on one /proc: the foreground group of a process with no... |
 | `proc_loadavg_rises.c` | yes | proc_loadavg_rises -- a busy task lifts the load average, and the average does not depend on anyone reading it. |
 | `proc_maps_objects.c` | yes | What /proc/<pid>/maps and smaps say each mapping is of. Linux gives the device and inode number of the file, which is how a reader (lsof, a... |
 | `proc_net_socket_ids.c` | yes | /proc/net/{tcp,tcp6,udp,udp6,unix} and NETLINK_SOCK_DIAG (what ss reads) must describe a socket by the numbers the rest of the system uses for it. |

@@ -289,6 +289,9 @@ bool ptrace_attach_fork_child(struct task *child, struct task *tracee);
 
 // The system call a task is in, from its registers: its number, with its
 // arguments and the two pointers. For /proc/<pid>/syscall.
+// The task tracing `task`, or NULL. Caller holds pids_lock. (kernel/exit.c)
+struct task *tracer_of(const struct task *task);
+
 qword_t ptrace_syscall_now(const struct task *task, qword_t args[6], qword_t *ip, qword_t *sp);
 
 #endif /* KERNEL_PTRACE_H */

@@ -293,7 +293,7 @@ static void ptrace_detach_from_tracer(struct task *tracer, struct task *tracee) 
 // whichever thread created it, in the same process -- and a zombie held for a
 // tracer inside its own process would never be collected, and neither would
 // the process.
-static struct task *tracer_of(const struct task *task) {
+struct task *tracer_of(const struct task *task) {
     if (!task->ptrace.traced)
         return NULL;
     struct task *tracer = task->ptrace.tracer != NULL ? task->ptrace.tracer : task->parent;
