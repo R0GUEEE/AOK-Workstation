@@ -164,7 +164,7 @@ static struct fd *open_dir(const char *path) {
     // Checked here against the stat we already have, so the open below is only
     // asked for the descriptor. A directory nobody may search still fails: the
     // check is real, just the right one.
-    err = access_check_at(&stat, AC_X, AT_PWD, path, true);
+    err = access_check_at(&stat, AC_X | AC_ASKED, AT_PWD, path, true);
     if (err < 0)
         return ERR_PTR(err);
 
@@ -212,6 +212,14 @@ dword_t sys_fchdir(fd_t f) {
     // sockabuse retry loop spun for minutes.
     if (!S_ISDIR(dir->type))
         return _ENOTDIR;
+    // Search permission, as chdir needs: a directory can be open that may not be
+    // gone into.
+    struct statbuf stat;
+    int err = generic_fstat(dir, &stat);
+    if (err >= 0)
+        err = access_check_file(&stat, AC_X | AC_ASKED, dir->mount, NULL, dir);
+    if (err < 0)
+        return err;
     dir->refcount++;
     fs_chdir(current->fs, dir);
     return 0;

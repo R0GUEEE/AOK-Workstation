@@ -347,3 +347,48 @@ bool fusefs_recheck(struct mount *mount, const char *path, struct fd *fd, struct
     }
     return again;
 }
+
+// -- permission --
+
+bool fusefs_decides(struct mount *mount) {
+    if (mount == NULL || mount->fs != &fusefs)
+        return false;
+    struct fuse_conn *conn = fuse_mount_conn(mount);
+    // One that asked for ACLs to be enforced asked for modes to be as well.
+    return conn != NULL && !conn->default_permissions && !conn->posix_acl;
+}
+
+struct fuse_access_in { uint32_t mask, padding; };
+
+static int fuse_access_once(struct mount *mount, const char *path, struct fd *fd, const struct fuse_access_in *in) {
+    struct fuse_conn *conn;
+    struct fuse_node *node;
+    int err = fuse_xattr_node(mount, path, fd, &conn, &node);
+    if (err < 0)
+        return err;
+    err = fuse_conn_call(conn, FUSE_ACCESS, node->nodeid, in, sizeof(*in), NULL, 0, NULL, NULL, true);
+    fuse_node_put(conn, node);
+    return err;
+}
+
+int fusefs_permission(struct mount *mount, const char *path, struct fd *fd, struct statbuf *stat, int check) {
+    struct fuse_conn *conn = fuse_mount_conn(mount);
+    if (!fuse_allows_current(conn))
+        return _EACCES;
+    if (check & AC_ASKED) {
+        if (atomic_load(&conn->no_access))
+            return 0;
+        struct fuse_access_in in = {.mask = (uint32_t) (check & (AC_R | AC_W | AC_X))};
+        int err = FUSE_STALE_RETRY(mount, fuse_access_once(mount, path, fd, &in));
+        if (err == _ENOSYS) {
+            atomic_store(&conn->no_access, true);
+            err = 0;
+        }
+        return err;
+    }
+    // The one mode Linux goes by: what nobody may execute is not executed.
+    if ((check & AC_X) && S_ISREG(stat->mode) && !(stat->mode & 0111) &&
+            (!fusefs_recheck(mount, path, fd, stat) || !(stat->mode & 0111)))
+        return _EACCES;
+    return 0;
+}

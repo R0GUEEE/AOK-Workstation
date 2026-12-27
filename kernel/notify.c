@@ -26,7 +26,12 @@ void notify_changed(const char *path, uint32_t mask) {
 
 void notify_fd_changed(struct fd *fd, uint32_t mask) {
     char path[MAX_PATH];
-    if (notify_listened() && fd->mount != NULL && generic_getpath(fd, path) == 0)
+    if (!notify_listened() || fd->mount == NULL)
+        return;
+    // A name that is gone, or that another file has now, says nothing of this one.
+    if (fd->inode != NULL && fd->inode->deleted)
+        notify_fd(fd, mask);
+    else if (generic_getpath(fd, path) == 0)
         notify_changed(path, mask);
 }
 

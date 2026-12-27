@@ -101,10 +101,9 @@ static dword_t sys_utime_common(fd_t at_f, guest_addr_t path_addr, struct timesp
         if (owner_err < 0)
             return owner_err;
         if (current->fsuid != owner.uid && !capable_wrt_inode(&owner, CAP_FOWNER_)) {
-            if (!times_are_now)
-                return _EPERM;
-            int perm_err = path_addr == 0 ? access_check_file(&owner, AC_W, at->mount, NULL, at) :
-                    access_check_at(&owner, AC_W, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
+            int check = times_are_now ? AC_W : AC_OWNER;
+            int perm_err = path_addr == 0 ? access_check_file(&owner, check, at->mount, NULL, at) :
+                    access_check_at(&owner, check, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
             if (perm_err < 0)
                 return perm_err;
         }

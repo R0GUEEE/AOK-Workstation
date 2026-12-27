@@ -16,6 +16,7 @@
 #include "kernel/posix_acl.h"
 #include "kernel/xattr.h"
 #include "kernel/anonfd_ckpt.h"
+#include "fs/mem.h"
 #include "fs/fd.h"
 #include "fs/fifo.h"
 #include "fs/fuse.h"

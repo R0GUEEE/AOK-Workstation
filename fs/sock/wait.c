@@ -476,6 +476,13 @@ int socket_intr_errno(struct fd *sock, short events, struct socket_io_wait *wait
 // published below, and fs/real.c with a 100ms timeout; a periodic wakeup is
 // the wrong trade here, since a blocked recv() on an idle connection is the
 // common case and should cost nothing until something happens.
+void unix_dgram_queue_full(struct fd *sock, struct socket_io_wait *wait) {
+    if (errno != ENOBUFS || !sock_is_unix_dgram(sock))
+        return;
+    errno = EAGAIN;
+    wait->queue_full = true;
+}
+
 int socket_wait_ready(struct fd *sock, short events, struct socket_io_wait *wait) {
     if (wait != NULL && !wait->resolved)
         socket_io_wait_resolve(wait, sock, events);
@@ -558,11 +565,16 @@ int socket_wait_ready(struct fd *sock, short events, struct socket_io_wait *wait
             current->poll_notify_fd = notify_pipe[1];
             unlock(&current->sighand->lock);
         }
+        bool nap = wait != NULL && wait->queue_full;
+        if (nap && timeout > 2) {
+            timeout = 2;
+            capped = true;
+        }
         struct pollfd pfd[2];
         int npfd = 1;
         pfd[0] = (struct pollfd) {
             .fd = sock->real_fd,
-            .events = events | POLLERR | POLLHUP,
+            .events = (nap ? 0 : events) | POLLERR | POLLHUP,
         };
         if (notify_pipe[0] >= 0) {
             pfd[1] = (struct pollfd) {.fd = notify_pipe[0], .events = POLLIN};
@@ -595,6 +607,8 @@ int socket_wait_ready(struct fd *sock, short events, struct socket_io_wait *wait
                 err = _EAGAIN;
                 break;
             }
+            if (nap)
+                break;
             // The cap above expired, not a deadline the caller asked for. Going
             // round is what makes the cap invisible to the guest: re-poll, and
             // the pending check below gets its chance at a wake that was lost.

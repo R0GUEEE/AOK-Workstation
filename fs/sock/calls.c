@@ -724,7 +724,10 @@ void unix_dgram_cred_hdr_fill(struct unix_dgram_cred_hdr *hdr) {
 // Linux's net.core.wmem_default and rmem_default: what SO_SNDBUF and
 // SO_RCVBUF read on a new socket, and less 32 the largest message a send
 // takes (unix_dgram_sendmsg).
-#define UNIX_SEQPACKET_LINUX_BUF 212992
+#define UNIX_LINUX_BUF 212992
+#define UNIX_SEQPACKET_LINUX_BUF UNIX_LINUX_BUF
+// Room for what AOK puts before a datagram (struct unix_dgram_cred_hdr).
+#define UNIX_DGRAM_EXTRA 512
 // The host buffers under a framed socket. A frame goes out whole only while it
 // fits the host send buffer (the low-water mark that keeps it whole is clamped
 // to that, and a larger frame goes out in pieces -- measured), so they must
@@ -768,6 +771,37 @@ void unix_seqpacket_host_init(struct fd *sock) {
     sock->socket.so_rcvbuf = UNIX_SEQPACKET_LINUX_BUF;
     sock->socket.so_sndbuf_set = true;
     sock->socket.so_rcvbuf_set = true;
+}
+
+// The host buffers under any other unix socket. Darwin gives a stream 8 KiB and a
+// datagram socket 2, where Linux holds about 200 KiB of either
+// (tests/manual/unix_socket_room.c): a program that wrote 9 KiB before anybody
+// read stood still, and a 4 KiB datagram, which syslog and journald send, was
+// EMSGSIZE. A stream is held back by the sender's buffer. A datagram is limited by
+// it, the queue by the receiver's.
+void unix_host_buffers_init(struct fd *sock) {
+    if (sock->socket.domain != AF_LOCAL_ || sock->real_fd < 0 || sock->socket.seqpacket_framed ||
+            (sock->socket.type != SOCK_STREAM_ && sock->socket.type != SOCK_DGRAM_))
+        return;
+#if defined(__APPLE__)
+    unix_host_buffers(sock, UNIX_LINUX_BUF);
+#endif
+    sock->socket.so_sndbuf = sock->socket.so_rcvbuf = UNIX_LINUX_BUF;
+    sock->socket.so_sndbuf_set = sock->socket.so_rcvbuf_set = true;
+}
+
+void unix_host_buffers(struct fd *sock, uint32_t sndbuf) {
+    bool dgram = sock->socket.type == SOCK_DGRAM_;
+    int send = dgram ? (int) sndbuf + UNIX_DGRAM_EXTRA : (int) sndbuf;
+    // What is in the queue is the senders' business on Linux, not the receiver's.
+    int receive = dgram && send < UNIX_SEQPACKET_HOST_BUF ? UNIX_SEQPACKET_HOST_BUF : send;
+    (void) setsockopt(sock->real_fd, SOL_SOCKET, SO_SNDBUF, &send, sizeof(send));
+    (void) setsockopt(sock->real_fd, SOL_SOCKET, SO_RCVBUF, &receive, sizeof(receive));
+}
+
+// Is a datagram of `len` bytes more than Linux would take on this socket?
+bool unix_dgram_too_long(struct fd *sock, size_t len) {
+    return sock_is_unix_dgram(sock) && sock->socket.so_sndbuf_set && len + 32 > sock->socket.so_sndbuf;
 }
 
 // The largest message a send takes whole: Linux's limit, and the host's.
@@ -1290,6 +1324,13 @@ static int_t sys_connect_common(fd_t sock_fd, guest_addr_t sockaddr_addr, uint_t
             port0_peer = true;
         }
     }
+
+    // Nothing listens at TCP's port 0. Linux finds that out from the other end;
+    // the host will not ask.
+    if (sock->socket.type == SOCK_STREAM_ && sock_can_disconnect(sock) &&
+            ((((struct sockaddr *) &sockaddr)->sa_family == AF_INET && ((struct sockaddr_in *) &sockaddr)->sin_port == 0) ||
+             (((struct sockaddr *) &sockaddr)->sa_family == AF_INET6 && ((struct sockaddr_in6 *) &sockaddr)->sin6_port == 0)))
+        return _ECONNREFUSED;
 
     if (sock_trace_enabled()) {
         int host_flags = sock->real_fd >= 0 ? fcntl(sock->real_fd, F_GETFL, 0) : -1;
@@ -2468,6 +2509,10 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
             dgram_msg.msg_namelen = sockaddr_len;
         }
     }
+    if (unix_dgram_too_long(sock, len)) {
+        free(buffer);
+        return _EMSGSIZE;
+    }
     ssize_t res = 0;
     // A blocking send on a byte stream does not return until the whole request
     // is queued. The host used to run that loop for us; now that the host call
@@ -2510,6 +2555,7 @@ static int_t sys_sendto_common(fd_t sock_fd, guest_addr_t buffer_addr, dword_t l
             }
             if (sock_io_drop_peer_gone(sock, &peer_gone_dropped))
                 continue;
+            unix_dgram_queue_full(sock, &wait);
             if (socket_should_retry_io_eintr(sock, real_flags))
                 continue;
             if (socket_should_retry_io_eagain(sock, real_flags)) {

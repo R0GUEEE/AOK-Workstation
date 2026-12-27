@@ -23,6 +23,14 @@ ssize_t fusefs_access_acl(struct mount *mount, const char *path, struct fd *fd, 
 // False for any other filesystem.
 bool fusefs_recheck(struct mount *mount, const char *path, struct fd *fd, struct statbuf *stat);
 
+// A FUSE mount without default_permissions, whose daemon decides who may do what: no
+// mode, ACL or owner is looked at for it (Linux's fuse_permission).
+bool fusefs_decides(struct mount *mount);
+// What is asked of such a mount, `check` being kernel/fs.h's AC_ bits.
+int fusefs_permission(struct mount *mount, const char *path, struct fd *fd, struct statbuf *stat, int check);
+// Whether there is any FUSE mount.
+bool fusefs_in_use(void);
+
 extern const struct xattr_ops fusefs_xattr_ops;
 
 #endif

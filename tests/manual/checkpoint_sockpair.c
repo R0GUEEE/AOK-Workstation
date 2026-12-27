@@ -117,7 +117,7 @@ int main(void) {
     long fs_in = fill(fs[1], 0), fd_in = fill(fd2[1], 1);
     // One whose owner asked for bigger buffers than the host's defaults, which
     // is what a rebuilt pair gets.
-    int bs[2], big = 65536;
+    int bs[2], big = 212992; // doubled, twice the default
     socketpair(AF_UNIX, SOCK_STREAM, 0, bs);
     setsockopt(bs[1], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
     setsockopt(bs[0], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));

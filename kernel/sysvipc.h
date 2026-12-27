@@ -52,6 +52,24 @@ int shm_ckpt_region_new(struct mm *mm, const struct shm_ckpt_region *r);
 // Every segment in the initial namespace removed, for a restore that failed.
 void shm_ckpt_discard(void);
 
+// The initial namespace's semaphore sets and message queues across a checkpoint,
+// as bytes, malloc'd: every set with the undo values each process holds, every
+// queue with its messages. A task that waited on one asks again when it goes on.
+struct tgroup;
+int sysv_ckpt_save(char **data, size_t *size);
+// `group_of` says which process has this pid now, NULL for none: what one that did
+// not come back had promised to undo is undone.
+int sysv_ckpt_restore(const char *data, size_t size, struct tgroup *(*group_of)(void *ctx, uint32_t pid), void *ctx);
+// All of them removed, for a restore that failed.
+void sysv_ckpt_discard(void);
+// The two halves, in kernel/sysvsem.c and kernel/sysvmsg.c.
+struct ckpt_blob;
+struct ckpt_blob_rd;
+void sem_ckpt_save(struct ckpt_blob *b);
+int sem_ckpt_restore(struct ckpt_blob_rd *r, struct tgroup *(*group_of)(void *ctx, uint32_t pid), void *ctx);
+void msg_ckpt_save(struct ckpt_blob *b);
+int msg_ckpt_restore(struct ckpt_blob_rd *r);
+
 // Guest-ABI SysV ipc64_perm layouts, shared by shm (kernel/ipc.c) and
 // message queues (kernel/sysvmsg.c). The "amd64" layout is the common
 // 64-bit shape (amd64/arm64/riscv64 all match).

@@ -211,6 +211,10 @@ static int setsockopt_buffer_size(struct fd *sock, dword_t option, char *value, 
         int want = (int) doubled + (int) sizeof(struct unix_seqpacket_hdr);
         if (want > sock->socket.seqpacket_host_buf)
             unix_seqpacket_host_buffers(sock, want);
+    } else if (sock->socket.domain == AF_LOCAL_) {
+        // Linux holds a sender to its own SO_SNDBUF, and SO_RCVBUF does nothing.
+        if (!rcv)
+            unix_host_buffers(sock, doubled);
     } else {
         int host_val = (int) (v == 0 ? floor / 2 : v);
         (void) setsockopt(sock->real_fd, SOL_SOCKET,

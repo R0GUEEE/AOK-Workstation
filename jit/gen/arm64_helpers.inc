@@ -523,6 +523,7 @@ static bool arm64_host_flag(const char *feat, const char *legacy) {
 #endif
 static bool arm64_host_has_sha512;
 static bool arm64_host_has_crc32;
+static bool arm64_host_has_dotprod, arm64_host_has_i8mm; // simd_ext.S
 __attribute__((constructor)) static void arm64_probe_host_caps(void) {
 #if defined(__APPLE__)
     // New-style names first (iOS 15+/macOS 12+), then the legacy spellings.
@@ -530,17 +531,21 @@ __attribute__((constructor)) static void arm64_probe_host_caps(void) {
                                             "hw.optional.armv8_2_sha512");
     arm64_host_has_crc32 = arm64_host_flag("hw.optional.arm.FEAT_CRC32",
                                            "hw.optional.armv8_crc32");
+    arm64_host_has_dotprod = arm64_host_flag("hw.optional.arm.FEAT_DotProd", "");
+    arm64_host_has_i8mm = arm64_host_flag("hw.optional.arm.FEAT_I8MM", "");
 #elif defined(__linux__)
     unsigned long hwcap = getauxval(AT_HWCAP);
     arm64_host_has_sha512 = hwcap & (1ul << 21); // HWCAP_SHA512
     arm64_host_has_crc32 = hwcap & (1ul << 7);   // HWCAP_CRC32
+    arm64_host_has_dotprod = hwcap & (1ul << 20);              // HWCAP_ASIMDDP
+    arm64_host_has_i8mm = getauxval(AT_HWCAP2) & (1ul << 13);  // HWCAP2_I8MM
 #endif
     // Anything unprobed stays false: the soft paths are always correct.
     // Test escape hatch: exercise the pre-A13/pre-A10 soft paths on a
     // host that has the native instructions.
     const char *force = getenv("ISH_ARM64_FORCE_SOFT_CRYPTO");
     if (force != NULL && *force == '1')
-        arm64_host_has_sha512 = arm64_host_has_crc32 = false;
+        arm64_host_has_sha512 = arm64_host_has_crc32 = arm64_host_has_dotprod = arm64_host_has_i8mm = false;
 }
 
 // -O0 idiom fusion (see memory.S's "Fused -O0 idioms" section): starting

@@ -77,7 +77,10 @@ Things worth knowing:
 ## arm64
 
 The arm64 guest reports what an ARMv8 core with the crypto extensions has —
-`fp asimd cpuid aes pmull sha1 sha2 crc32 atomics lrcpc sha3 sha512 ilrcpc` — plus **MOPS**,
+`fp asimd aes pmull sha1 sha2 crc32 atomics cpuid lrcpc sha3 sha512 ilrcpc` —,
+from
+build 579 what programs built for a newer core use without asking,
+`asimdrdm jscvt fcma asimddp flagm flagm2 frint i8mm`, plus **MOPS**,
 ARMv8.8's memory-copy and memory-set instructions, which no Apple chip has.
 glibc 2.41 turns `memcpy`, `memmove` and `memset` into a single MOPS
 instruction when it sees the bit, and to a gadget JIT that is one dispatch
@@ -98,6 +101,12 @@ died with "Illegal instruction" at startup until the guest had it. `ilrcpc`
 is ARMv8.4's `LDAPUR` and `STLUR`, the same load and store with an offset,
 which compilers use once they target v8.4; from build 573 they run, and the
 guest reports them.
+
+`asimddp` and `i8mm` are the dot and matrix products of bytes that video codecs
+and language models look for (`dav1d`, `ffmpeg`, `llama.cpp`), and the default for a
+program built with `-mcpu=neoverse-n1` or for a Raspberry Pi 5. They run on every
+device, as one instruction where its own chip has them. Half-precision arithmetic
+(`fphp`, `asimdhp`), `bf16` and SVE are not there and not reported.
 
 Pointer authentication is not reported (no `paca` or `pacg`), because nothing
 signs a pointer here. What compilers emit for it anyway still runs:

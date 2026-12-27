@@ -580,6 +580,9 @@ struct socket_io_wait {
     // 0 not begun, 1 trying, 2 over.
     int spin_state;
     struct wait_spin spin;
+    // A datagram found its receiver's queue full. The host does not wait for that
+    // and has no event for it, so the call sleeps a little and tries again.
+    bool queue_full;
 };
 
 // Where each message queued to a raw ICMP socket came from, in the order
@@ -725,6 +728,11 @@ void socket_blocking_syscall_end(void);
 void socket_force_host_nonblock(struct fd *sock);
 int socket_intr_errno(struct fd *sock, short events, struct socket_io_wait *wait);
 int socket_wait_ready(struct fd *sock, short events, struct socket_io_wait *wait);
+// After a send that failed: a full queue is Linux's EAGAIN, and the host's ENOBUFS.
+void unix_dgram_queue_full(struct fd *sock, struct socket_io_wait *wait);
+void unix_host_buffers_init(struct fd *sock);
+void unix_host_buffers(struct fd *sock, uint32_t sndbuf);
+bool unix_dgram_too_long(struct fd *sock, size_t len);
 void socket_iov_advance(struct iovec *iov, int *iovlen, size_t consumed);
 bool socket_is_stream(struct fd *sock);
 bool socket_tcp_connect_established(struct fd *sock);

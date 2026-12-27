@@ -369,7 +369,8 @@ it. What exists now:
   `checkpoint_forking.sh` that a save is not refused over a program that is making
   threads and processes as it starts,
   `checkpoint_shared.sh` that memory several mappings share is still shared and
-  a deleted file keeps its contents, `checkpoint_mounts.sh` that the mounts a
+  a deleted file keeps its contents, `checkpoint_sysv.sh` that System V
+  semaphores and message queues come back, `checkpoint_mounts.sh` that the mounts a
   session made come back and a process in a chroot is still in it,
   `checkpoint_cgroup.sh` that cgroups come back with their limits, counts and
   members, and frozen ones still frozen,

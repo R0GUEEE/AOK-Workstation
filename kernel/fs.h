@@ -142,6 +142,11 @@ int generic_seek(struct fd *fd, off_t_ off, int whence, size_t size);
 #define AC_W 2
 #define AC_X 1
 #define AC_F 0
+// With them: access(2) and chdir(2) ask, which a FUSE daemon that decides for itself
+// is told of (Linux's MAY_ACCESS and MAY_CHDIR).
+#define AC_ASKED 0x100
+// Instead of them: may the caller do what only a file's owner may? EPERM if not.
+#define AC_OWNER 0x200
 int generic_accessat(struct fd *dirfd, const char *path, int mode);
 int generic_statat(struct fd *at, const char *path, struct statbuf *stat, int flags);
 // Same as generic_statat, but also reports (via is_mount_root, when non-NULL)

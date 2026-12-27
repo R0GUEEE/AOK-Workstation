@@ -45,6 +45,7 @@
 #define SHM_DEST_    01000
 
 #include "kernel/sysvipc.h"
+#include "kernel/anonfd_ckpt.h"
 #include "kernel/ipc_ns.h"
 
 bool ipc_access_ok(uid_t_ uid, uid_t_ gid, uid_t_ cuid, uid_t_ cgid,
@@ -830,6 +831,30 @@ int shm_ckpt_region_new(struct mm *mm, const struct shm_ckpt_region *r) {
 
 void shm_ckpt_discard(void) {
     shm_ns_teardown(&init_ipc_ns);
+}
+
+int sysv_ckpt_save(char **data, size_t *size) {
+    struct ckpt_blob b = {0};
+    sem_ckpt_save(&b);
+    msg_ckpt_save(&b);
+    if (b.failed) {
+        free(b.buf);
+        return _ENOMEM;
+    }
+    *data = b.buf;
+    *size = b.len;
+    return 0;
+}
+
+int sysv_ckpt_restore(const char *data, size_t size, struct tgroup *(*group_of)(void *, uint32_t), void *ctx) {
+    struct ckpt_blob_rd r = {.p = data, .left = size};
+    int err = sem_ckpt_restore(&r, group_of, ctx);
+    return err < 0 ? err : msg_ckpt_restore(&r);
+}
+
+void sysv_ckpt_discard(void) {
+    sem_ns_teardown(&init_ipc_ns);
+    msg_ns_teardown(&init_ipc_ns);
 }
 
 void ipc_mm_init(struct mm *mm) {

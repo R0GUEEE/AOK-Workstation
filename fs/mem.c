@@ -104,6 +104,10 @@ struct dev_ops zero_dev = {
     .fd.mmap = zero_mmap,
 };
 
+bool mem_dev_looks_at_nothing(struct fd *fd) {
+    return fd != NULL && (fd->ops == &null_dev.fd || fd->ops == &zero_dev.fd);
+}
+
 static ssize_t full_write(struct fd *UNUSED(fd), const void *UNUSED(buf), size_t UNUSED(bufsize)) {
     return _ENOSPC;
 }

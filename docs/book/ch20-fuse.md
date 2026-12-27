@@ -407,11 +407,19 @@ known gaps, and both were silent failures rather than honest refusals:
   more. Being let in by an old answer is what the daemon agreed to when it gave
   the answer a time; being kept out by one is not. `fusefs_recheck` does the same.
 
+- **The daemon's own say in who may do what.** Linux checks modes on a FUSE mount
+  only when asked to, with `default_permissions` or `FUSE_POSIX_ACL`, and
+  otherwise leaves it to the daemon. AOK checked them on every mount until 579, so
+  a file that `sshfs` showed as somebody else's, mode 0600, was refused before the
+  server had been asked. Now `access_check_file`, which every such question goes
+  through, asks `fusefs_decides` first. An open, a `chmod` or a `mkdir` is then
+  simply sent, and the daemon's answer is the call's. `access(2)`, `chdir(2)` and
+  `fchdir(2)` have nothing to send, and are sent as `FUSE_ACCESS`; a daemon that
+  answers `ENOSYS` lets everybody through and is not asked again. One mode still
+  counts: a file that nobody may execute is not executed.
+
 What is still absent, and visibly so:
 
-- **The daemon's own say in who may do what.** Linux checks modes on a FUSE
-  mount only when asked to, with `default_permissions` or `FUSE_POSIX_ACL`, and
-  otherwise leaves it to the daemon. AOK always checks them.
 - **`readdirplus`**, which returns each entry's attributes alongside its name
   and would collapse `ls -l`'s `LOOKUP` per entry into one request. Until 579
   there was nowhere to keep the answers; now there is, and it has not been done.

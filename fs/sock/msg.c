@@ -876,7 +876,10 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
             struct msghdr *host_msg = unix_dgram_send ? &host_send_msg : &msg;
             if (resume_iov != NULL)
                 host_msg = &resume_msg;
-            if (unix_seqpacket_send)
+            if (unix_dgram_send && unix_dgram_too_long(sock, requested)) {
+                send_res = -1;
+                errno = EMSGSIZE;
+            } else if (unix_seqpacket_send)
                 send_res = unix_seqpacket_sendmsg(sock, &msg, real_flags, dgram_scm_cookie, have_sent_cred ? &sent_cred : NULL);
             else
                 send_res = sendmsg(sock->real_fd, host_msg, real_flags);
@@ -917,6 +920,7 @@ static int_t sys_sendmsg_guest_abi(fd_t sock_fd, guest_addr_t msghdr_addr, int_t
             }
             if (sock_io_drop_peer_gone(sock, &peer_gone_dropped))
                 continue;
+            unix_dgram_queue_full(sock, &wait);
             if (socket_should_retry_io_eintr(sock, real_flags))
                 continue;
             if (socket_should_retry_io_eagain(sock, real_flags)) {

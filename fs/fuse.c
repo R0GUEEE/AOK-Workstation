@@ -99,6 +99,7 @@
 #define FUSE_READDIR 28
 #define FUSE_RELEASEDIR 29
 #define FUSE_FSYNCDIR 30
+#define FUSE_ACCESS 34
 #define FUSE_CREATE 35
 #define FUSE_INTERRUPT 36
 #define FUSE_RENAME2 45
@@ -552,6 +553,8 @@ struct fuse_conn {
     uid_t_ user_id;
     uid_t_ group_id;
     bool allow_other;
+    bool default_permissions;   // the kernel checks modes, not the daemon
+    atomic_bool no_access;      // the daemon has no FUSE_ACCESS
 
     struct fuse_names names;
 };
@@ -1266,6 +1269,12 @@ static bool fuse_mount_flag(const char *info, const char *name) {
     return false;
 }
 
+static atomic_uint fuse_mounts;
+
+bool fusefs_in_use(void) {
+    return atomic_load_explicit(&fuse_mounts, memory_order_relaxed) != 0;
+}
+
 // Mount data is libfuse's "fd=7,rootmode=40000,user_id=0,group_id=0[,...]".
 static int fusefs_mount(struct mount *mount) {
     const char *info = mount->info != NULL ? mount->info : "";
@@ -1314,6 +1323,7 @@ static int fusefs_mount(struct mount *mount) {
     conn->user_id = user_id;
     conn->group_id = group_id;
     conn->allow_other = fuse_mount_flag(info, "allow_other");
+    conn->default_permissions = fuse_mount_flag(info, "default_permissions");
     conn->pid_ns = pid_ns_retain(current->pid_ns);
     fuse_conn_retain(conn); // the mount's reference
     unlock(&conn->lock);
@@ -1335,6 +1345,7 @@ static int fusefs_mount(struct mount *mount) {
         mount->data = NULL;
         return err;
     }
+    atomic_fetch_add(&fuse_mounts, 1);
     return 0;
 }
 
@@ -1348,6 +1359,7 @@ static int fusefs_umount(struct mount *mount) {
     fuse_conn_kill(conn);
     fuse_conn_release(conn);
     mount->data = NULL;
+    atomic_fetch_sub(&fuse_mounts, 1);
     return 0;
 }
 

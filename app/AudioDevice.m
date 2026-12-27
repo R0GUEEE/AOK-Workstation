@@ -33,6 +33,11 @@ struct guest_audio_buf_info_ {
 static const size_t kAudioRingCapacity = 256 * 1024;
 static const size_t kAudioFragmentSize = 4096;
 static const size_t kWAVHeaderLimit = 64 * 1024;
+// How long the queue plays silence before it rests. To iOS a queue that plays
+// silence is an app that plays audio, so a program that only kept /dev/dsp open
+// kept AOK-Workstation running in the background. The wait leaves the queue alone
+// between a program's sounds.
+static const uint64_t kAudioRestAfterNsec = 3 * NSEC_PER_SEC;
 
 typedef NS_ENUM(NSUInteger, AudioInputKind) {
     AudioInputKindPCM,
@@ -119,8 +124,11 @@ static WavParseResult wav_parse_header(const uint8_t *bytes, size_t length, stru
     size_t _used;
     BOOL _started;
     BOOL _starting;
+    BOOL _everStarted;
     BOOL _closing;
     BOOL _startFailed;
+    BOOL _resting; // asked to, and not done yet
+    uint64_t _quietSince; // CLOCK_MONOTONIC, 0 while there is something to play
     NSMutableData *_inputPrefix;
     AudioInputKind _inputKind;
     size_t _wavBytesRemaining;
@@ -228,6 +236,28 @@ static WavParseResult wav_parse_header(const uint8_t *bytes, size_t length, stru
     [_inputPrefix setLength:remaining];
 }
 
+// Nothing has been written for a while: no queue, until the next write makes one.
+- (void)rest {
+    lock(&_lock, 0);
+    AudioOutput *output = nil;
+    if (_started && !_starting && !_closing && _used == 0 && _quietSince != 0) {
+        // A write waits in ensureStarted until this queue is gone.
+        _starting = YES;
+        _started = NO;
+        output = self.output;
+        self.output = nil;
+    }
+    unlock(&_lock);
+    [output stop];
+    lock(&_lock, 0);
+    if (output != nil)
+        _starting = NO;
+    _resting = NO;
+    _quietSince = 0;
+    notify(&_stateChanged);
+    unlock(&_lock);
+}
+
 - (int)ensureStarted {
     lock(&_lock, 0);
     while (_starting) {
@@ -262,7 +292,9 @@ static WavParseResult wav_parse_header(const uint8_t *bytes, size_t length, stru
     if (started && !_closing) {
         self.output = output;
         _started = YES;
-    } else {
+        _everStarted = YES;
+    } else if (!_everStarted) {
+        // One that has played before may again: the next write tries.
         _startFailed = YES;
     }
     notify(&_stateChanged);
@@ -293,6 +325,14 @@ static WavParseResult wav_parse_header(const uint8_t *bytes, size_t length, stru
         if (_closing) {
             unlock(&_lock);
             return total > 0 ? (ssize_t) total : _EPIPE;
+        }
+        if (!_started) {
+            // It went to rest since.
+            unlock(&_lock);
+            err = [self ensureStarted];
+            if (err < 0)
+                return total > 0 ? (ssize_t) total : err;
+            continue;
         }
         size_t copied = [self copyIntoRingLocked:cursor + total size:size - total];
         unlock(&_lock);
@@ -544,7 +584,24 @@ static WavParseResult wav_parse_header(const uint8_t *bytes, size_t length, stru
     size_t copied = [self consumeFromRingLocked:buffer size:capacity];
     wakeWritable = copied != 0;
     drained = _used == 0;
+    BOOL rest = NO;
+    if (copied != 0) {
+        _quietSince = 0;
+    } else {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (_quietSince == 0) {
+            _quietSince = now;
+        } else if (!_resting && now - _quietSince >= kAudioRestAfterNsec) {
+            _resting = YES;
+            rest = YES;
+        }
+    }
     unlock(&_lock);
+    if (rest)
+        // Not from here: stopping the queue waits for this callback.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [self rest];
+        });
 
     if (wakeWritable) {
         notify(&_spaceAvailable);

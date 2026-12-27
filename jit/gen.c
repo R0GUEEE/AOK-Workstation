@@ -1518,6 +1518,7 @@ bool gen_start_arm64(guest_addr_t addr, struct gen_state *state) {
 #include "jit/gen/arm64_3_simd_atomics.inc"
 
 #include "jit/gen/arm64_4_control.inc"
+#include "jit/gen/arm64_5_extensions.inc"
 
 int gen_step_arm64(struct gen_state *state, struct tlb *tlb) {
     state->arm64_orig_ip = state->arm64_ip;
@@ -1568,6 +1569,8 @@ int gen_step_arm64(struct gen_state *state, struct tlb *tlb) {
     if ((ret = gen_arm64_loads_stores(state, tlb, insn)) != ARM64_NOT_MINE)
         return ret;
     if ((ret = gen_arm64_simd_moves(state, insn)) != ARM64_NOT_MINE)
+        return ret;
+    if ((ret = gen_arm64_extensions(state, insn)) != ARM64_NOT_MINE)
         return ret;
     if ((ret = gen_arm64_fp(state, insn)) != ARM64_NOT_MINE)
         return ret;

@@ -19,6 +19,10 @@ that begins with a RIFF/WAVE header is recognised and its `fmt ` chunk is
 applied, so `cat file.wav > /dev/dsp` works. Only signed 16-bit little-endian
 is accepted; 8–48 kHz, one or two channels.
 
+A program can keep the device open between sounds. After three seconds with nothing
+to play the audio output rests, so iOS may suspend the app; the next write starts it
+again.
+
 ```sh
 cat tune.wav > /dev/dsp
 ```

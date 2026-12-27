@@ -674,7 +674,7 @@ static int gen_arm64_system(struct gen_state *state, uint32_t insn) {
     // for EL0, so real binaries do read them — musl/glibc feature probes).
     // Values advertise exactly what this JIT implements: base FP+AdvSIMD
     // (PFR0), AES+PMULL / SHA1 / SHA2+SHA512 / SHA3 / CRC32 / LSE atomics
-    // (ISAR0), LRCPC2 (ISAR1), MOPS (ISAR2). SHA512/SHA3/CRC32 hold on every host: gadgets fall back to
+    // (ISAR0), LRCPC2 (ISAR1), MOPS (ISAR2), and simd_ext.S's. SHA512/SHA3/CRC32 hold on every host: gadgets fall back to
     // soft implementations where the host instruction is missing. The
     // rest read as zero. Ported from OpenMinis' d5300000 sysreg fallback,
     // with the values matched to OUR feature set rather than theirs.
@@ -690,12 +690,12 @@ static int gen_arm64_system(struct gen_state *state, uint32_t insn) {
             value = 0;    // ID_AA64PFR1_EL1 / ID_AA64ZFR0_EL1
         else if (op1 == 0 && crn == 0 && crm == 6 && op2 == 0)
             // ID_AA64ISAR0_EL1: AES=2(+PMULL) SHA1=1 SHA2=2(+SHA512)
-            // CRC32=1 Atomics=2(LSE) SHA3=1
-            value = 0x212120 | (1ULL << 32);
+            // CRC32=1 Atomics=2(LSE) RDM=1 SHA3=1 DP=1 TS=2(FlagM2)
+            value = 0x10212120 | (1ULL << 32) | (1ULL << 44) | (2ULL << 52);
         else if (op1 == 0 && crn == 0 && crm == 6 && op2 == 1)
             // ID_AA64ISAR1_EL1: LRCPC=2, LDAPR (the LSE arm above) and
-            // LDAPUR/STLUR (the arm after it)
-            value = 2ULL << 20;
+            // LDAPUR/STLUR (the arm after it); JSCVT=1 FCMA=1 FRINTTS=1 I8MM=1
+            value = (1ULL << 12) | (1ULL << 16) | (2ULL << 20) | (1ULL << 32) | (1ULL << 52);
         else if (op1 == 0 && crn == 0 && crm == 6 && op2 == 2)
             // ID_AA64ISAR2_EL1: MOPS=1 (jit/arm64_mops.c)
             value = arm64_mops_advertised() ? 1ULL << 16 : 0;

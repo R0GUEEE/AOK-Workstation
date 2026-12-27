@@ -1214,6 +1214,17 @@ static struct task *ckpt_built(struct task **built, unsigned nbuilt, uint32_t pi
     return NULL;
 }
 
+struct ckpt_built_tasks {
+    struct task **built;
+    unsigned nbuilt;
+};
+
+static struct tgroup *ckpt_group_of(void *ctx, uint32_t pid) {
+    struct ckpt_built_tasks *all = ctx;
+    struct task *task = ckpt_built(all->built, all->nbuilt, pid);
+    return task == NULL ? NULL : task->group;
+}
+
 // Built the way clone() builds one: an object shared with an owner is that
 // owner's, retained, exactly as copy_task retains it for CLONE_VM / FILES / FS
 // / SIGHAND, and a THREAD joins its leader's group -- limits, session, process
@@ -1414,6 +1425,8 @@ static int ckpt_restore_locked(const char *host_path) {
     bool clocks_resumed = false, cgroups_made = false;
     notify_pause(true);
     struct cgroup_member *members = NULL;
+    char *sysv = NULL;
+    bool sysv_made = false;
     unsigned n_members = 0;
     // What the restore builds as it goes: the shared standard streams, the
     // descriptor identity table, and the pipes. See ckpt_restore_task.
@@ -1526,6 +1539,16 @@ static int ckpt_restore_locked(const char *host_path) {
         if (err < 0)
             goto out;
     }
+    // The semaphores and message queues, which wait for the processes that have
+    // something to undo.
+    if (h.sysv_size > CKPT_SYSV_MAX) {
+        err = _EINVAL;
+        goto out;
+    }
+    sysv = malloc((size_t) h.sysv_size + 1);
+    err = sysv == NULL ? _ENOMEM : rd(f, sysv, (size_t) h.sysv_size);
+    if (err < 0)
+        goto out;
     if ((err = ckpt_tmpfs_restore(f, h.n_tmpfs)) < 0)
         goto out;
     ckpt_mounts_put_back(&mounts_in, true);
@@ -1729,6 +1752,10 @@ static int ckpt_restore_locked(const char *host_path) {
         if (task != NULL && task->group != NULL)
             cgroup_restore_member(task->group, members[i].cgroup);
     }
+    struct ckpt_built_tasks all = {built, nbuilt};
+    sysv_made = true;
+    if ((err = sysv_ckpt_restore(sysv, (size_t) h.sysv_size, ckpt_group_of, &all)) < 0)
+        goto out;
 
     landlock_ckpt_done();
     notify_pause(false);
@@ -1879,6 +1906,9 @@ out:
     for (unsigned i = 0; i < n_members; i++)
         cgroup_release(members[i].cgroup);
     free(members);
+    free(sysv);
+    if (err < 0 && sysv_made)
+        sysv_ckpt_discard();
     if (err < 0 && (nbuilt > 0 || ckpt_restore_mounted_n > 0))
         ckpt_restore_unwind(built, nbuilt, current);
     else

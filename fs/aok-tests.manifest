@@ -178,6 +178,7 @@ stat_time_range.c              run
 anon_inode_names.c             run
 creds_groups_access.c          run root
 sock_optlen.c                  run
+inotify_links.c                run
 inotify_events.c               run
 posix_timer_exec.c             run
 sock_options.c                 run
@@ -201,6 +202,7 @@ setns_shared_fs.c              run
 sysv_msg_limits.c              run root
 mm_huge_ranges.c               run
 netlink_rcvbuf_bound.c         run
+unix_socket_room.c             run
 unix_inflight_limit.c          run
 seccomp_tsync_clone.c          run
 brk_mremap_edges.c             run
@@ -280,6 +282,7 @@ mounts_list_race.c             run root
 sysctl_write_rules.c           run root
 fallocate_modes.c              run
 openat2_resolve.c              run
+copy_short.c                   run
 open_flag_bits.c               run
 splice_vmsplice.c              run
 privs_syscall_misc.c           run
@@ -469,6 +472,7 @@ fuse_fsopen.c                  run root
 fuse_init_flags.c              run root
 fuse_names.c                   run root
 fuse_threaded_daemon.c         run root
+fuse_permissions.c             run root
 fuse_xattr.c                   run root
 native_stdio_lock.c            run
 native_dead_stream.c           run
@@ -484,6 +488,7 @@ native_coreutils.c             run
 native_applet_race.c           run
 native_tz_roots.c              run root
 native_libc_state.c            run
+native_wait_state.c            run
 native_abort.c                 run
 native_net_options.c           run
 unaligned_page_edge.c          run
@@ -701,6 +706,7 @@ arm64/arm64_regress.c          run=arm64
 arm64/vector_smoke.c           run=arm64
 arm64/simd_elem_moves.c        run=arm64
 arm64/simd_three_same.c        run=arm64
+arm64/simd_ext.c               run=arm64
 arm64/alu_ospec.c              run=arm64
 arm64/ldst_lspec.c             run=arm64
 arm64/vldst_lspec.c            run=arm64

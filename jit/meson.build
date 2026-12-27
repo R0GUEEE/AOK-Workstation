@@ -48,6 +48,7 @@ if jit_cpu_family == 'aarch64' and guest_archs.contains('arm64')
         'guest-arm64/simd_arith.S',
         'guest-arm64/simd_misc.S',
         'guest-arm64/simd_shift.S',
+        'guest-arm64/simd_ext.S',
         'guest-arm64/crypto.S',
         'guest-arm64/fp.S',
     )

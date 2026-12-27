@@ -87,6 +87,11 @@ static int access_check_once(struct statbuf *stat, int check, struct mount *moun
 }
 
 int access_check_file(struct statbuf *stat, int check, struct mount *mount, const char *path, struct fd *fd) {
+    if (fusefs_decides(mount))
+        return fusefs_permission(mount, path, fd, stat, check);
+    if (check & AC_OWNER)
+        return current->fsuid == stat->uid || capable_wrt_inode(stat, CAP_FOWNER_) ? 0 : _EPERM;
+    check &= ~AC_ASKED;
     int err = access_check_once(stat, check, mount, path, fd);
     // Nobody is refused by what a FUSE daemon said a while ago.
     if (err == _EACCES && fusefs_recheck(mount, path, fd, stat))
@@ -104,6 +109,8 @@ int access_check_file(struct statbuf *stat, int check, struct mount *mount, cons
 // Takes the attr by pointer because a chmod can be ALLOWED and still changed:
 // see the S_ISGID rule in the mode arm.
 int setattr_check(struct statbuf *stat, struct attr *attr, struct mount *mount, const char *path, struct fd *fd) {
+    if (fusefs_decides(mount))
+        return fusefs_permission(mount, path, fd, stat, attr->type == attr_size ? AC_W : AC_OWNER);
     switch (attr->type) {
         case attr_mode:
             // Linux's inode_owner_or_capable(): the owner, or CAP_FOWNER.
@@ -212,7 +219,7 @@ static dword_t sys_faccessat_common(fd_t at_f, guest_addr_t path_addr, mode_t_ m
             }
             if (err < 0)
                 return err;
-            err = access_check_at(&stat, mode, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
+            err = access_check_at(&stat, mode | AC_ASKED, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
             if (trace_dpkg) {
                 fprintf(stderr,
                         "ish-dpkgstat:faccessat pid=%d comm=%s abi=%d at=%d path=%s mode=%#x flags=%#x phase=check result=%d dev=%llu ino=%llu\n",
@@ -221,7 +228,7 @@ static dword_t sys_faccessat_common(fd_t at_f, guest_addr_t path_addr, mode_t_ m
             }
             return err;
         }
-        int err = generic_accessat(at, path, mode);
+        int err = generic_accessat(at, path, mode | AC_ASKED);
         if (trace_dpkg) {
             fprintf(stderr,
                     "ish-dpkgstat:faccessat pid=%d comm=%s abi=%d at=%d path=%s mode=%#x flags=%#x phase=generic result=%d\n",
@@ -241,7 +248,7 @@ static dword_t sys_faccessat_common(fd_t at_f, guest_addr_t path_addr, mode_t_ m
                     current->pid, current->comm, current->abi, at_f, path, mode, flags, err);
         }
         if (err >= 0)
-            err = access_check_at(&stat, mode, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
+            err = access_check_at(&stat, mode | AC_ASKED, at, path, !(flags & AT_SYMLINK_NOFOLLOW_));
         if (trace_dpkg) {
             fprintf(stderr,
                     "ish-dpkgstat:faccessat pid=%d comm=%s abi=%d at=%d path=%s mode=%#x flags=%#x phase=check result=%d dev=%llu ino=%llu\n",
@@ -249,7 +256,7 @@ static dword_t sys_faccessat_common(fd_t at_f, guest_addr_t path_addr, mode_t_ m
                     (unsigned long long) stat.dev, (unsigned long long) stat.inode);
         }
     } else {
-        err = generic_accessat(at, path, mode);
+        err = generic_accessat(at, path, mode | AC_ASKED);
         if (trace_dpkg) {
             fprintf(stderr,
                     "ish-dpkgstat:faccessat pid=%d comm=%s abi=%d at=%d path=%s mode=%#x flags=%#x phase=generic result=%d\n",

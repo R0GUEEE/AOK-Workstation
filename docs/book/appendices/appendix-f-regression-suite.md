@@ -4,7 +4,7 @@
 
 # Appendix F. The regression suite, annotated
 
-754 C programs in `tests/manual/`, of which **697 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
+761 C programs in `tests/manual/`, of which **703 are listed in `fs/aok-tests.manifest`** and therefore reach the device at `/AOK/tests`.
 
 A row with a directory prefix is a per-architecture or accelerator test, kept
 in a subdirectory of `tests/manual/` and registered under that same prefix.
@@ -50,6 +50,7 @@ does not say what it is for.
 | `arm64/ptrace_singlestep.c` | yes | ptrace_singlestep (arm64-only): PTRACE_SINGLESTEP must execute exactly one guest instruction and stop, not run the tracee to completion. |
 | `arm64/ret_retcache.c` | yes | ret_retcache.c -- the arm64 JIT's br/blr/ret target cache. The aarch64 twin of tests/manual/riscv64/jalr_retcache.c; read that one's header for... |
 | `arm64/simd_elem_moves.c` | yes | SIMD element moves on the arm64 JIT: UMOV, INS (from a GPR and element to element), DUP by element (vector and scalar), the FMOV general<->FP... |
+| `arm64/simd_ext.c` | yes | arm64 instructions from after v8.0 (jit/guest-arm64/simd_ext.S): the dot and matrix products, SQRDMLAH and SQRDMLSH, complex numbers, FRINT32 and... |
 | `arm64/simd_three_same.c` | yes | AdvSIMD three-same on the arm64 JIT: every op and arrangement that has a specialised gadget (jit/guest-arm64/simd_spec3.S), integer, FP and... |
 | `arm64/smc_stale_block.c` | yes | smc_stale_block.c — stale JIT translation surviving code invalidation. |
 | `arm64/stitch_run.c` | yes | Stitched gadgets on the arm64 JIT (jit/guest-arm64/stitch.inc, stitch.h; the "stitch" bit of /proc/ish/arm64_jit_fuse;... |
@@ -95,6 +96,7 @@ does not say what it is for.
 | `checkpoint_seccomp/witness.c` | — | The process checkpoint_seccomp.sh saves and restores: sandboxed with a seccomp filter (getppid -> EPERM) that a second thread shares, and... |
 | `checkpoint_shared.c` | — | Memory that two mappings share is still shared after a checkpoint and a restore, and a file with no name left still has its contents. Run by... |
 | `checkpoint_sockpair.c` | — | checkpoint_sockpair.c -- local sockets across a checkpoint, the way udevd and dbus-daemon hold them. Driven by checkpoint_sockpair.sh, which sets... |
+| `checkpoint_sysv.c` | — | SysV semaphores and message queues after a checkpoint and a restore: the values, who has something to undo, the messages, and those who were... |
 | `checkpoint_threads.c` | — | checkpoint_threads.c -- a multi-threaded process across a checkpoint. Driven by checkpoint_threads.sh. |
 | `checkpoint_timers.c` | — | checkpoint_timers.c -- timers, pending signals and interrupted sleeps across a checkpoint. Driven by checkpoint_timers.sh. |
 | `checkpoint_tty_descriptions.c` | — | checkpoint_tty_descriptions.c -- descriptors on a terminal, across a checkpoint. Driven by checkpoint_tty_descriptions.sh. |
@@ -110,6 +112,7 @@ does not say what it is for.
 | `connect_refused_adjacent.c` | yes | A TCP connect to a loopback port nobody listens on is ECONNREFUSED, the first time as every time. |
 | `connect_unspec.c` | yes | connect(2) with AF_UNSPEC: a socket lets go of its peer. getaddrinfo and resolvers connect one datagram socket to one address after another this way. |
 | `copy_file_range.c` | yes | copy_file_range(): real data-copy behavior, including offset semantics. |
+| `copy_short.c` | yes | read(2) and write(2) with a buffer that is only partly there, and a TCP connect to port 0. |
 | `counter_ns.c` | yes | counter_ns.c -- the guest's cycle counter: x86 RDTSC (i386: EDX:EAX; amd64: RAX/RDX, their upper halves zero), arm64 MRS CNTVCT_EL0 with... |
 | `cpu_count_agree.c` | yes | The CPU counts are shaped like Linux's: the CPUs online, and the ones this task may run on. |
 | `create_eexist_first.c` | yes | Creating a name that already exists, in a directory you cannot write. |
@@ -194,6 +197,7 @@ does not say what it is for.
 | `fuse_fsopen.c` | yes | fuse_fsopen.c -- a FUSE filesystem mounted with the new mount API: fsopen, fsconfig (fd, rootmode, user_id, group_id, CREATE), fsmount,... |
 | `fuse_init_flags.c` | yes | What a FUSE daemon is offered and told, and what it may leave out or say unasked: FUSE_DONT_MASK, the umask, reads and writes larger than one... |
 | `fuse_names.c` | yes | What the kernel remembers of a FUSE mount's files between calls: that it holds on to what it has looked up, believes a name and its attributes for... |
+| `fuse_permissions.c` | yes | Who may do what on a FUSE mount: the daemon says, unless the mount has default_permissions, and then the modes do. |
 | `fuse_threaded_daemon.c` | yes | fuse_threaded_daemon.c — the FUSE daemon is a THREAD of the process using the mount, rather than a separate process. |
 | `fuse_userns.c` | yes | FUSE in a user namespace: a sandbox's root may mount a filesystem served by its own daemon, and the conversation is in the sandbox's terms. |
 | `fuse_xattr.c` | yes | Extended attributes and POSIX ACLs on a FUSE mount: which calls reach the daemon and as what, what the kernel decides without it, and that ACLs... |
@@ -230,6 +234,7 @@ does not say what it is for.
 | `inotify_close_race.c` | yes | Regression test for a use-after-free in kernel/inotify.c's global instance registry. |
 | `inotify_events.c` | yes | The inotify event set file watchers actually key on. |
 | `inotify_fionread.c` | yes | FIONREAD on an inotify descriptor. |
+| `inotify_links.c` | yes | A watch is on the file, whichever of its names it was asked for by. |
 | `inotify_mask_queue.c` | yes | inotify flags that were accepted and ignored, and a queue with no limit. |
 | `inotify_mount_paths.c` | yes | inotify_mount_paths.c — regression lock for inotify event delivery on NON-ROOT mounts, and for bind() of a unix socket raising IN_CREATE. |
 | `interface_names.c` | yes | The loopback interface is "lo", whichever way a program asks. |
@@ -310,6 +315,7 @@ does not say what it is for.
 | `native_stty.c` | yes | native_stty.c -- SmallCLUE's stty against GNU coreutils 9's answers. |
 | `native_tar_quoting.c` | yes | native_tar_quoting.c -- SmallCLUE's tar names against GNU tar 1.35's. |
 | `native_tz_roots.c` | yes | native_tz_roots.c -- native programs read their own time zone, whatever another native program read a moment before. |
+| `native_wait_state.c` | yes | A native program that waits is asleep to /proc/<pid>/stat, and so to ps, top and the load average, whatever it waits for. |
 | `native_zsh_blocked_sigchld.c` | yes | native_zsh_blocked_sigchld.c -- native zsh's SIGCHLD handler never runs while zsh has SIGCHLD blocked |
 | `native_zsh_describe_twice.c` | yes | native_zsh_describe_twice.c -- native zsh completion interrupted with its list unread, then used again |
 | `netlink_audit.c` | yes | netlink_audit.c — regression lock for minimal NETLINK_AUDIT support. |
@@ -565,6 +571,7 @@ does not say what it is for.
 | `unix_scm_before_accept.c` | yes | Linux lets an AF_UNIX SOCK_STREAM client pass file descriptors with SCM_RIGHTS as soon as connect(2) returns. The transport connection exists at... |
 | `unix_seqpacket_msgs.c` | yes | unix_seqpacket_msgs: AF_UNIX SOCK_SEQPACKET delivers messages, not bytes. |
 | `unix_sock_host_isolation.c` | yes | Guest unix sockets, as the host backs them. |
+| `unix_socket_room.c` | yes | How much a unix socket holds before its writer waits, what it says when it is full, and how long a datagram may be. |
 | `unix_unconnected_poll.c` | — | unix_unconnected_poll.c -- poll() on a unix stream socket with no live peer never blocks. Linux reports POLLIN\|POLLHUP once a connected peer is... |
 | `userns_basic.c` | yes | User namespaces: a process that is root in a world of its own, and nobody new in the real one. |
 | `userns_map_opener.c` | yes | userns_map_opener.c -- a user namespace's id maps are written through /proc/<pid>/uid_map and gid_map, and whether a write is allowed is asked of... |

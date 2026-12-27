@@ -44,12 +44,14 @@
 #define IN_ISDIR_ 0x40000000
 
 // What a watch is on: the file at `path` on the mount whose ID is `mnt`. See
-// inotify_resolve.
+// inotify_resolve. `ino` is the file's number, 0 for a directory, which has one
+// name only, and where it is not known.
 struct inotify_watch {
     int_t wd;
     uint_t mask;
     int mnt;
     char *path;
+    uint64_t ino;
     struct list list;
 };
 
@@ -120,8 +122,9 @@ static int inotify_lookup_fd(fd_t fd_no, struct fd **fd_out) {
 //   - a watch on a directory that a mount then covers keeps watching the
 //     covered directory, which nothing reaches any more.
 // Rewriting an event onto every other name for the directory instead would
-// have got the last two wrong. Hard links are still separate files here: a
-// path does not say which names share an inode.
+// have got the last two wrong. A hard link is another name that no path gives
+// away, so a watch on a file keeps its number too, and what is done through any
+// name finds it by that (tests/manual/inotify_links.c).
 //
 // A file can lose the name it is watched by and live on, open or by another
 // link. Its watch is kept as "?<inode>" then (inotify_nameless), which is no
@@ -138,13 +141,20 @@ static bool inotify_resolve(const char *guest_path, int *mnt, char *path) {
     return true;
 }
 
-static struct inotify_watch *inotify_find_watch(struct inotify_state *state, int mnt, const char *path) {
+// The watch on the file at `path`, or with the number `ino`: either may be left out,
+// as NULL and 0.
+static struct inotify_watch *inotify_find_watch(struct inotify_state *state, int mnt, const char *path, uint64_t ino) {
     struct inotify_watch *watch;
     list_for_each_entry(&state->watches, watch, list) {
-        if (watch->mnt == mnt && strcmp(watch->path, path) == 0)
+        if (watch->mnt == mnt && ((ino != 0 && watch->ino == ino) || (path != NULL && strcmp(watch->path, path) == 0)))
             return watch;
     }
     return NULL;
+}
+
+// The number to know a file by, 0 for one that has none to go by.
+static uint64_t inotify_file_ino(struct mount *mount, const struct statbuf *stat) {
+    return S_ISDIR(stat->mode) || mount->fs == &procfs ? 0 : stat->inode;
 }
 
 static void inotify_nameless(uint64_t ino, char *path) {
@@ -263,9 +273,9 @@ static bool inotify_deliver_locked(struct inotify_state *state, struct inotify_w
     return ok;
 }
 
-static bool inotify_notify_exact_locked(struct inotify_state *state, int mnt, const char *path,
+static bool inotify_notify_exact_locked(struct inotify_state *state, int mnt, const char *path, uint64_t ino,
         dword_t mask, dword_t cookie) {
-    struct inotify_watch *watch = inotify_find_watch(state, mnt, path);
+    struct inotify_watch *watch = inotify_find_watch(state, mnt, path, ino);
     if (watch == NULL)
         return false;
     if ((watch->mask & mask & ~IN_ISDIR_) == 0)
@@ -279,7 +289,7 @@ static bool inotify_notify_parent_locked(struct inotify_state *state, int mnt, c
     const char *name;
     if (!inotify_parent_and_name(path, parent, &name))
         return false;
-    struct inotify_watch *watch = inotify_find_watch(state, mnt, parent);
+    struct inotify_watch *watch = inotify_find_watch(state, mnt, parent, 0);
     if (watch == NULL)
         return false;
     if ((watch->mask & mask & ~IN_ISDIR_) == 0)
@@ -342,16 +352,19 @@ static void inotify_for_each_instance(bool (*cb)(struct inotify_state *, void *)
     free(fds);
 }
 
-// An event on the file at `path` on the mount whose ID is `mnt`.
+// An event on the file at `path` on the mount whose ID is `mnt`, or that was there
+// (`gone`: another file may have the name now).
 struct inotify_path_event {
     int mnt;
     const char *path;
+    uint64_t ino;
     dword_t mask;
+    bool gone;
 };
 
 static bool inotify_emit_exact_cb(struct inotify_state *state, void *ctx) {
     struct inotify_path_event *event = ctx;
-    return inotify_notify_exact_locked(state, event->mnt, event->path, event->mask, 0);
+    return inotify_notify_exact_locked(state, event->mnt, event->path, event->ino, event->mask, 0);
 }
 
 static bool inotify_emit_parent_cb(struct inotify_state *state, void *ctx) {
@@ -366,15 +379,15 @@ static bool inotify_emit_parent_cb(struct inotify_state *state, void *ctx) {
 // watching a spool/config directory for content changes missed everything.
 static bool inotify_emit_exact_and_parent_cb(struct inotify_state *state, void *ctx) {
     struct inotify_path_event *event = ctx;
-    bool wake = inotify_notify_exact_locked(state, event->mnt, event->path, event->mask, 0);
+    bool wake = inotify_notify_exact_locked(state, event->mnt, event->gone ? NULL : event->path, event->ino, event->mask, 0);
     wake |= inotify_notify_parent_locked(state, event->mnt, event->path, event->mask, 0);
     return wake;
 }
 
 // A watch's end: its file is gone.
-static bool inotify_retire_locked(struct inotify_state *state, int mnt, const char *path) {
-    bool wake = inotify_notify_exact_locked(state, mnt, path, IN_DELETE_SELF_, 0);
-    struct inotify_watch *watch = inotify_find_watch(state, mnt, path);
+static bool inotify_retire_locked(struct inotify_state *state, int mnt, const char *path, uint64_t ino) {
+    bool wake = inotify_notify_exact_locked(state, mnt, path, ino, IN_DELETE_SELF_, 0);
+    struct inotify_watch *watch = inotify_find_watch(state, mnt, path, ino);
     if (watch == NULL)
         return wake;
     int_t wd = watch->wd;
@@ -425,20 +438,17 @@ struct inotify_unlink_event {
 
 static bool inotify_unlinked_locked(struct inotify_state *state, const struct inotify_unlink_event *event) {
     char nameless[MAX_PATH];
-    inotify_nameless(event->ino, nameless);
+    uint64_t ino = event->is_dir ? 0 : event->ino;
     bool wake = false;
-    if (!event->is_dir) {
-        // Its link count has changed.
-        wake |= inotify_notify_exact_locked(state, event->mnt, event->path, IN_ATTRIB_, 0);
-        wake |= inotify_notify_exact_locked(state, event->mnt, nameless, IN_ATTRIB_, 0);
-    }
+    // Its link count has changed.
+    if (!event->is_dir)
+        wake |= inotify_notify_exact_locked(state, event->mnt, event->path, ino, IN_ATTRIB_, 0);
     if (event->lives) {
+        inotify_nameless(event->ino, nameless);
         inotify_carry_locked(state, event->mnt, event->path, nameless);
         return wake;
     }
-    wake |= inotify_retire_locked(state, event->mnt, event->path);
-    wake |= inotify_retire_locked(state, event->mnt, nameless);
-    return wake;
+    return inotify_retire_locked(state, event->mnt, event->path, ino) || wake;
 }
 
 // A rename never crosses mounts (EXDEV), so both names are on `mnt`.
@@ -446,6 +456,7 @@ struct inotify_move_event {
     int mnt;
     const char *old_path;
     const char *new_path;
+    uint64_t ino;
     bool is_dir;
     dword_t cookie;
     enum inotify_exchange exchange;
@@ -471,7 +482,7 @@ static bool inotify_emit_move_cb(struct inotify_state *state, void *ctx) {
     // Cookie 0: the cookie exists to pair IN_MOVED_FROM with IN_MOVED_TO, and
     // inotify(7) gives IN_MOVE_SELF none. Verified against Linux 6.12, which
     // reports 0 here where AOK was passing the rename's cookie through.
-    return inotify_notify_exact_locked(state, event->mnt, event->new_path, IN_MOVE_SELF_, 0) || wake;
+    return inotify_notify_exact_locked(state, event->mnt, event->new_path, event->ino, IN_MOVE_SELF_, 0) || wake;
 }
 
 int_t sys_inotify_init1(int_t flags) {
@@ -554,6 +565,7 @@ int_t sys_inotify_add_watch_guest(fd_t fd_no, guest_addr_t pathname_addr, uint_t
     // That leaves `path` as the path on the mount holding the file, which,
     // with the mount's ID, is what the watch is kept by; see inotify_resolve.
     int mnt;
+    uint64_t ino = 0;
     {
         struct mount *mount = find_mount_and_trim_path(path);
         if (mount == NULL)
@@ -567,6 +579,8 @@ int_t sys_inotify_add_watch_guest(fd_t fd_no, guest_addr_t pathname_addr, uint_t
         // child name. The stat above already has the mode/uid/gid.
         if (err >= 0)
             err = access_check_file(&stat, AC_R, mount, path, NULL);
+        if (err >= 0)
+            ino = inotify_file_ino(mount, &stat);
         mount_release(mount);
         if (err < 0)
             return err;
@@ -587,10 +601,10 @@ int_t sys_inotify_add_watch_guest(fd_t fd_no, guest_addr_t pathname_addr, uint_t
         unlock(&fd->lock);
         return _EBADF;
     }
-    // Found through any name of the file, bind or source: Linux returns the
+    // Found through any name of the file, bind, source or link: Linux returns the
     // same wd for a second add of one inode, so an instance watching both
     // names is told each event once.
-    struct inotify_watch *watch = inotify_find_watch(state, mnt, path);
+    struct inotify_watch *watch = inotify_find_watch(state, mnt, path, ino);
     if (watch != NULL) {
         // IN_MASK_CREATE: a new watch or none, so that two parts of a program
         // do not overwrite each other's.
@@ -625,6 +639,7 @@ int_t sys_inotify_add_watch_guest(fd_t fd_no, guest_addr_t pathname_addr, uint_t
     watch->wd = state->next_wd++;
     watch->mask = mask;
     watch->mnt = mnt;
+    watch->ino = ino;
     list_add_tail(&state->watches, &watch->list);
     err = watch->wd;
     unlock(&fd->lock);
@@ -881,28 +896,40 @@ static bool inotify_event_path(const char *path, int *mnt, char *buf) {
     return inotify_resolve(path, mnt, buf);
 }
 
-static void inotify_emit(const char *path, dword_t mask,
+static void inotify_emit(const char *path, uint64_t ino, bool gone, dword_t mask,
         bool (*cb)(struct inotify_state *, void *)) {
     char buf[MAX_PATH];
-    struct inotify_path_event event = {.path = buf, .mask = mask};
+    struct inotify_path_event event = {.path = buf, .ino = ino, .mask = mask, .gone = gone};
     if (inotify_event_path(path, &event.mnt, buf))
         inotify_for_each_instance(cb, &event);
+}
+
+// What is at a path from the real root, for an event: its number, and whether it is
+// a directory. False if there is no telling.
+static bool inotify_look(const char *path, uint64_t *ino, bool *is_dir) {
+    char on_mount[MAX_PATH];
+    struct statbuf stat;
+    *ino = 0;
+    *is_dir = false;
+    struct mount *mount = notify_resolve(path, on_mount);
+    if (mount == NULL)
+        return false;
+    if (mount_stat_known(mount, on_mount, &stat) >= 0) {
+        *is_dir = S_ISDIR(stat.mode);
+        *ino = inotify_file_ino(mount, &stat);
+    }
+    mount_release(mount);
+    return true;
 }
 
 // Linux says of a directory that it is one in every event, and to a watch on it
 // as well as to one on its parent.
 void inotify_path(const char *path, dword_t mask) {
-    struct statbuf stat;
-    char on_mount[MAX_PATH];
-    if (!inotify_has_instances())
+    uint64_t ino;
+    bool is_dir;
+    if (!inotify_has_instances() || !inotify_look(path, &ino, &is_dir))
         return;
-    struct mount *mount = notify_resolve(path, on_mount);
-    if (mount == NULL)
-        return;
-    if (mount_stat_known(mount, on_mount, &stat) >= 0 && S_ISDIR(stat.mode))
-        mask |= IN_ISDIR_;
-    mount_release(mount);
-    inotify_emit(path, mask, inotify_emit_exact_and_parent_cb);
+    inotify_emit(path, ino, false, mask | (is_dir ? IN_ISDIR_ : 0), inotify_emit_exact_and_parent_cb);
 }
 
 // The path costs a database lookup on fakefs, and this is every read, write,
@@ -919,22 +946,21 @@ void inotify_fd(struct fd *fd, dword_t mask) {
         mask |= IN_ISDIR_;
     // With its name gone, another file may have it.
     bool deleted = fd->inode != NULL && fd->inode->deleted;
-    inotify_emit(path, mask, deleted ? inotify_emit_parent_cb : inotify_emit_exact_and_parent_cb);
-    if (fd->inode != NULL) {
-        inotify_nameless(fd->inode->number, path);
-        struct inotify_path_event event = {.mnt = fd->mount->id, .path = path, .mask = mask};
-        inotify_for_each_instance(inotify_emit_exact_cb, &event);
-    }
+    uint64_t ino = fd->inode != NULL && !S_ISDIR(fd->type) && fd->mount->fs != &procfs ? fd->inode->number : 0;
+    inotify_emit(path, ino, deleted, mask, inotify_emit_exact_and_parent_cb);
 }
 
 void inotify_created(const char *path, bool is_dir) {
-    inotify_emit(path, IN_CREATE_ | (is_dir ? IN_ISDIR_ : 0), inotify_emit_parent_cb);
+    inotify_emit(path, 0, false, IN_CREATE_ | (is_dir ? IN_ISDIR_ : 0), inotify_emit_parent_cb);
 }
 
 // Linux reports a new link two ways: IN_ATTRIB on the inode whose link count
 // changed, and IN_CREATE in the directory that gained the name.
 void inotify_linked(const char *old_path, const char *new_path) {
-    inotify_emit(old_path, IN_ATTRIB_, inotify_emit_exact_cb);
+    uint64_t ino;
+    bool is_dir;
+    if (inotify_has_instances() && inotify_look(old_path, &ino, &is_dir))
+        inotify_emit(old_path, ino, false, IN_ATTRIB_, inotify_emit_exact_cb);
     inotify_created(new_path, false);
 }
 
@@ -954,7 +980,7 @@ void inotify_deleted(const char *path, bool is_dir, uint64_t ino, bool lives) {
 
 static bool inotify_emit_gone_cb(struct inotify_state *state, void *ctx) {
     struct inotify_path_event *event = ctx;
-    return inotify_retire_locked(state, event->mnt, event->path);
+    return inotify_retire_locked(state, event->mnt, event->path, event->ino);
 }
 
 void inotify_gone(int mnt, uint64_t ino) {
@@ -962,7 +988,7 @@ void inotify_gone(int mnt, uint64_t ino) {
         return;
     char path[MAX_PATH];
     inotify_nameless(ino, path);
-    struct inotify_path_event event = {.mnt = mnt, .path = path};
+    struct inotify_path_event event = {.mnt = mnt, .path = path, .ino = ino};
     inotify_for_each_instance(inotify_emit_gone_cb, &event);
 }
 
@@ -974,6 +1000,10 @@ void inotify_moved(const char *old_path, const char *new_path, bool is_dir, enum
             !inotify_event_path(old_path, &old_mnt, old_buf) ||
             !inotify_resolve(new_path, &new_mnt, new_buf) || old_mnt != new_mnt)
         return;
+    uint64_t ino = 0;
+    bool found_dir;
+    if (!is_dir)
+        inotify_look(new_path, &ino, &found_dir);
     static _Atomic dword_t next_cookie = 1;
     struct inotify_unlink_event unlinked = {.mnt = new_mnt, .path = new_buf, .lives = lost_lives};
     if (lost != NULL) {
@@ -984,6 +1014,7 @@ void inotify_moved(const char *old_path, const char *new_path, bool is_dir, enum
         .mnt = old_mnt,
         .old_path = old_buf,
         .new_path = new_buf,
+        .ino = ino,
         .is_dir = is_dir,
         .cookie = next_cookie++,
         .exchange = exchange,
@@ -1143,6 +1174,10 @@ struct fd *inotify_ckpt_new(const char *blob, size_t len) {
         // resolves to mount ID 0.
         char key[MAX_PATH];
         int mnt = 0;
+        uint64_t ino = 0;
+        bool is_dir;
+        if (!r.bad)
+            inotify_look(path, &ino, &is_dir);
         if (!r.bad && inotify_resolve(path, &mnt, key)) {
             char *resolved = strdup(key);
             if (resolved != NULL) {
@@ -1155,6 +1190,7 @@ struct fd *inotify_ckpt_new(const char *blob, size_t len) {
         w->wd = wd;
         w->mask = mask;
         w->mnt = mnt;
+        w->ino = ino;
         w->path = path;
         list_add_tail(&state->watches, &w->list);
     }

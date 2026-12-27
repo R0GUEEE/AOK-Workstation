@@ -73,10 +73,71 @@ static ssize_t sys_read_buf(fd_t fd_no, void *buf, size_t size, bool *decides_re
     return res;
 }
 
+// ---- a buffer that is not all there
+//
+// Linux moves what it can before it says EFAULT, and says so only if that was
+// nothing (tests/manual/copy_short.c). A file and a device stop at the very byte,
+// a pipe at a whole page of its own, and a socket takes all of a message or none.
+// What was not taken out of a pipe or a stream is still in it, so a read has to
+// know before it asks.
+
+static size_t iovec_reach(const struct guest_iovec_ *iovec, unsigned count, size_t size, bool write) {
+    size_t reach = 0;
+    for (unsigned i = 0; i < count && reach < size; i++) {
+        size_t len = iovec[i].len < size - reach ? iovec[i].len : size - reach;
+        size_t got = user_reach(iovec[i].base, len, write);
+        reach += got;
+        if (got < len)
+            break;
+    }
+    return reach;
+}
+
+// How much to ask `fd_no` for, or EFAULT.
+static ssize_t read_room(fd_t fd_no, const struct guest_iovec_ *iovec, unsigned count, size_t size) {
+    struct fd *fd = f_get_io(fd_no);
+    if (fd == NULL || size == 0)
+        return size;
+    bool queue = S_ISFIFO(fd->type) || (S_ISSOCK(fd->type) && fd->socket.type == SOCK_STREAM_);
+    if (!queue && !S_ISREG(fd->type) && !S_ISBLK(fd->type) && !S_ISCHR(fd->type))
+        return size;
+    size_t reach = iovec_reach(iovec, count, size, true);
+    if (reach == 0)
+        return queue ? _EFAULT : (ssize_t) size;  // at the end of a file it is still 0
+    return reach;
+}
+
+// The copy to the guest failed after all: the file is still where it was.
+static ssize_t read_not_taken(fd_t fd_no, ssize_t res) {
+    struct fd *fd = f_get_io(fd_no);
+    if (fd != NULL && S_ISREG(fd->type) && fd->ops->lseek != NULL)
+        fd->ops->lseek(fd, -res, LSEEK_CUR);
+    return _EFAULT;
+}
+
+// The copy from the guest failed: how much to write all the same, 0 for EFAULT.
+// /dev/null and /dev/zero take anything without looking.
+static size_t write_reach(fd_t fd_no, const struct guest_iovec_ *iovec, unsigned count, size_t size) {
+    struct fd *fd = f_get_io(fd_no);
+    if (fd == NULL)
+        return 0;
+    if (mem_dev_looks_at_nothing(fd))
+        return size;
+    if (S_ISFIFO(fd->type))
+        return iovec_reach(iovec, count, size, false) & ~(size_t) (PAGE_SIZE - 1);
+    if (S_ISREG(fd->type) || S_ISBLK(fd->type) || S_ISCHR(fd->type))
+        return iovec_reach(iovec, count, size, false);
+    return 0;
+}
+
 static dword_t sys_read_common(fd_t fd_no, guest_addr_t buf_addr, dword_t size) {
     STRACE("read(%d, %#llx, %d)", fd_no, (unsigned long long) buf_addr, size);
     if (size > MAX_RW_COUNT)
         size = MAX_RW_COUNT;
+    ssize_t room = read_room(fd_no, &(struct guest_iovec_) {buf_addr, size}, 1, size);
+    if (room < 0)
+        return (dword_t) room;
+    size = (dword_t) room;
 
     char stack_buf[256] __attribute__((aligned(16)));
     char *buf = stack_buf;
@@ -96,7 +157,7 @@ static dword_t sys_read_common(fd_t fd_no, guest_addr_t buf_addr, dword_t size) 
     amd64_tty_stdio_trace("read", fd_no, buf_addr, size, res, buf, res > 0 ? (size_t) res : 0);
     if (res >= 0) {
         if (user_write(buf_addr, buf, res))
-            res = _EFAULT;
+            res = (int_t) read_not_taken(fd_no, res);
     }
     if (buf != stack_buf) free(buf);
     
@@ -288,7 +349,9 @@ static dword_t sys_write_common(fd_t fd_no, guest_addr_t buf_addr, dword_t size)
     }
 
     dword_t res = _EFAULT;
-    if (user_read(buf_addr, buf, size))
+    if (user_read(buf_addr, buf, size) &&
+            ((size = (dword_t) write_reach(fd_no, &(struct guest_iovec_) {buf_addr, size}, 1, size)) == 0 ||
+             (user_read(buf_addr, buf, size) && !mem_dev_looks_at_nothing(f_get_io(fd_no)))))
         goto out;
 
     STRACE("write(%d, %#llx, %d)", fd_no, (unsigned long long) buf_addr, size);
@@ -365,6 +428,12 @@ static dword_t sys_readv_common(fd_t fd_no, guest_addr_t iovec_addr, dword_t iov
     size_t io_size = iovec_size(iovec, iovec_count);
     if (io_size > MAX_RW_COUNT)
         io_size = MAX_RW_COUNT;
+    ssize_t room = read_room(fd_no, iovec, iovec_count, io_size);
+    if (room < 0) {
+        free(iovec);
+        return (dword_t) room;
+    }
+    io_size = (size_t) room;
     char stack_buf[256] __attribute__((aligned(16)));
     char *buf = stack_buf;
     if (io_size > sizeof(stack_buf)) {
@@ -395,7 +464,7 @@ static dword_t sys_readv_common(fd_t fd_no, guest_addr_t iovec_addr, dword_t iov
         STRACE(" {base=%#llx, len=%zu}", (unsigned long long) iovec[i].base, iovec[i].len);
 
         if (user_write(iovec[i].base, buf + offset, len)) {
-            res = _EFAULT;
+            res = read_not_taken(fd_no, res);
             goto error;
         }
         offset += len;
@@ -451,8 +520,14 @@ static dword_t sys_writev_common(fd_t fd_no, guest_addr_t iovec_addr, dword_t io
             copy_len = io_size - offset;
 
         if (user_read(iovec[i].base, buf + offset, copy_len)) {
-            res = _EFAULT;
-            goto error;
+            size_t reach = write_reach(fd_no, iovec, iovec_count, io_size);
+            if (reach == 0 || (reach > offset && user_read(iovec[i].base, buf + offset, reach - offset) &&
+                               !mem_dev_looks_at_nothing(f_get_io(fd_no)))) {
+                res = _EFAULT;
+                goto error;
+            }
+            offset = reach;
+            break;
         }
 
         STRACE(" {base=%#llx, len=%zu}", (unsigned long long) iovec[i].base, iovec[i].len);
@@ -512,6 +587,9 @@ static dword_t sys_preadv_common(fd_t fd_no, guest_addr_t iovec_addr, dword_t io
         res = _EBADF;
         goto out;
     }
+    if ((res = read_room(fd_no, iovec, iovec_count, io_size)) < 0)
+        goto out;
+    io_size = (size_t) res;
     if ((res = fanotify_ask(fd, FAN_ACCESS_PERM_)) < 0)
         goto out;
     task_may_block_start();
@@ -595,8 +673,14 @@ static dword_t sys_pwritev_common(fd_t fd_no, guest_addr_t iovec_addr, dword_t i
         if (offset + copy_len > io_size)
             copy_len = io_size - offset;
         if (user_read(iovec[i].base, buf + offset, copy_len)) {
-            res = _EFAULT;
-            goto out;
+            size_t reach = write_reach(fd_no, iovec, iovec_count, io_size);
+            if (reach == 0 || (reach > offset && user_read(iovec[i].base, buf + offset, reach - offset) &&
+                               !mem_dev_looks_at_nothing(f_get_io(fd_no)))) {
+                res = _EFAULT;
+                goto out;
+            }
+            offset = reach;
+            break;
         }
         offset += copy_len;
     }
@@ -799,6 +883,10 @@ dword_t sys_pread_guest(fd_t f, guest_addr_t buf_addr, dword_t size, off_t_ off)
     struct fd *fd = f_get_io(f);
     if (fd == NULL)
         return _EBADF;
+    ssize_t room = read_room(f, &(struct guest_iovec_) {buf_addr, size}, 1, size);
+    if (room < 0)
+        return (dword_t) room;
+    size = (dword_t) room;
 
     char stack_buf[256] __attribute__((aligned(16)));
     char *buf = stack_buf;
@@ -893,7 +981,9 @@ dword_t sys_pwrite_guest(fd_t f, guest_addr_t buf_addr, dword_t size, off_t_ off
             return _ENOMEM;
     }
 
-    if (user_read(buf_addr, buf, size)) {
+    if (user_read(buf_addr, buf, size) &&
+            ((size = (dword_t) write_reach(f, &(struct guest_iovec_) {buf_addr, size}, 1, size)) == 0 ||
+             (user_read(buf_addr, buf, size) && !mem_dev_looks_at_nothing(fd)))) {
         if (buf != stack_buf) free(buf);
         return _EFAULT;
     }

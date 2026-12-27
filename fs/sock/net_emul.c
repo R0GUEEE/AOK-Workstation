@@ -929,6 +929,7 @@ struct fd *sock_fd_adopt(int sock_fd, int domain, int type, int protocol) {
         cond_init(&fd->socket.unix_got_peer);
         list_init(&fd->socket.unix_scm);
         unix_seqpacket_host_init(fd);
+        unix_host_buffers_init(fd);
     }
     sock_debug_event("fd-create", fd, 0, 0);
     return fd;

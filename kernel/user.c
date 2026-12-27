@@ -800,6 +800,33 @@ int user_read_struct(guest_addr_t addr, void *buf, size_t known, size_t min, qwo
     return 0;
 }
 
+static bool page_reached(struct mem *mem, page_t page, bool write) {
+    unsigned want = write ? P_WRITE : P_READ;
+    struct pt_entry *entry = mem_pt(mem, page);
+    if (entry != NULL)
+        return entry->flags & want;
+    struct mem_lazy_map *lazy = mem_lazy_find(mem, page);
+    if (lazy != NULL)
+        return lazy->flags & want;
+    // A stack that would grow to it. Asking makes the page.
+    return mem_ptr(mem, page << PAGE_BITS, write ? MEM_WRITE : MEM_READ) != NULL;
+}
+
+size_t user_reach(guest_addr_t addr, size_t count, bool write) {
+    if (count == 0)
+        return 0;
+    struct task_mem_read_handle handle;
+    struct mem *mem = task_mem_read_lock(current, &handle);
+    if (mem == NULL)
+        return 0;
+    size_t reach = 0;
+    while (reach < count && user_range_valid_mem(current, mem, addr + reach, 1) &&
+            page_reached(mem, PAGE(addr + reach), write))
+        reach += PAGE_SIZE - PGOFFSET(addr + reach);
+    task_mem_read_unlock(&handle);
+    return reach < count ? reach : count;
+}
+
 int user_write(guest_addr_t addr, const void *buf, size_t count) {
     return user_write_task(current, addr, buf, count);
 }

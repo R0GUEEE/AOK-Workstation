@@ -394,9 +394,9 @@ carries, switched on in Settings → sshd.
 splice. `FUSE_INIT` offers the daemon three optional features, for the umask and
 for ACLs, so a daemon is never told AOK supports something it does not. Missing
 *visibly*, which Chapter 40 explains is the whole difference between an
-unfinished feature and a capability lie. A third is not visible: file modes are
-checked on every mount, where Linux leaves that to the daemon unless it was
-mounted with `default_permissions`.
+unfinished feature and a capability lie. A third was not visible, until 579: file
+modes were checked on every mount, where Linux leaves that to the daemon unless
+it was mounted with `default_permissions`.
 
 One thing is not an absence, and `docs/TODO.md` has it: a mapping and `read()`
 agree only at sync points, where Linux's page cache keeps them coherent all the

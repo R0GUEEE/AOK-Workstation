@@ -7,6 +7,10 @@
 
 extern struct dev_ops mem_dev;
 
+// /dev/null or /dev/zero: a write never looks at its data, so a bad buffer is no
+// error.
+bool mem_dev_looks_at_nothing(struct fd *fd);
+
 // The kernel-log stream behind /dev/kmsg and /proc/kmsg. *pos is an absolute
 // position (kernel/log.h) that the caller keeps; the read blocks until there
 // is something past it unless nonblock.

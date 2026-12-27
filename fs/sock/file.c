@@ -701,6 +701,8 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
         if (drop)
             return (ssize_t) size;
     }
+    if (unix_dgram_too_long(fd, size))
+        return _EMSGSIZE;
     ssize_t res = 0;
     // Plain write(2) on a socket is how most guests actually send, and a
     // blocking one must not come back short. See the sendto path: the host
@@ -743,6 +745,7 @@ static ssize_t sock_write(struct fd *fd, const void *buf, size_t size) {
             }
             if (sock_io_drop_peer_gone(fd, &peer_gone_dropped))
                 continue;
+            unix_dgram_queue_full(fd, &wait);
             bool host_eintr = errno == EINTR; // see sock_read
             if (socket_should_retry_io_eintr(fd, 0))
                 continue;

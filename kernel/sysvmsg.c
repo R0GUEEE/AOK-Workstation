@@ -19,6 +19,7 @@
 #include "kernel/ipc_ns.h"
 #include "fs/proc.h"
 #include "kernel/task.h"
+#include "kernel/anonfd_ckpt.h"
 #include "util/list.h"
 #include "util/sync.h"
 
@@ -574,4 +575,101 @@ void msg_ns_teardown(struct ipc_namespace *ns) {
         msg_queue_maybe_free(queue);
     }
     unlock(&ns->msg_lock);
+}
+
+// ---- checkpoint (kernel/sysvipc.h) -----------------------------------------
+//
+//   int32 next_id, uint32 n_queues
+//   n_queues x { struct msg_ckpt, qnum x { int64 type, uint32 size, data } }
+
+struct msg_ckpt {
+    int32_t id;
+    uint32_t key, uid, gid, cuid, cgid, mode, qnum;
+    uint64_t qbytes;
+    int32_t lspid, lrpid;
+    int64_t stime, rtime, ctime;
+};
+
+void msg_ckpt_save(struct ckpt_blob *b) {
+    struct ipc_namespace *ns = &init_ipc_ns;
+    lock(&ns->msg_lock, 0);
+    int32_t next_id = ns->msg_next_id;
+    uint32_t n_queues = 0;
+    struct msg_queue *q;
+    list_for_each_entry(&ns->msg_queues, q, qlist)
+        n_queues += !q->removed;
+    ckpt_blob_put(b, &next_id, sizeof(next_id));
+    ckpt_blob_put(b, &n_queues, sizeof(n_queues));
+    list_for_each_entry(&ns->msg_queues, q, qlist) {
+        if (q->removed)
+            continue;
+        struct msg_ckpt rec = {
+            .id = q->id, .key = q->key, .uid = q->uid, .gid = q->gid, .cuid = q->cuid, .cgid = q->cgid,
+            .mode = q->mode, .qnum = (uint32_t) q->qnum, .qbytes = q->qbytes, .lspid = q->lspid,
+            .lrpid = q->lrpid, .stime = q->stime, .rtime = q->rtime, .ctime = q->ctime,
+        };
+        ckpt_blob_put(b, &rec, sizeof(rec));
+        struct msg_msg *msg;
+        list_for_each_entry(&q->messages, msg, mlist) {
+            int64_t type = msg->type;
+            uint32_t size = (uint32_t) msg->size;
+            ckpt_blob_put(b, &type, sizeof(type));
+            ckpt_blob_put(b, &size, sizeof(size));
+            ckpt_blob_put(b, msg->data, msg->size);
+        }
+    }
+    unlock(&ns->msg_lock);
+}
+
+static int msg_ckpt_restore_queue(struct ckpt_blob_rd *r, struct ipc_namespace *ns) {
+    struct msg_ckpt rec;
+    ckpt_blob_get(r, &rec, sizeof(rec));
+    if (r->bad)
+        return _EINVAL;
+    struct msg_queue *q = calloc(1, sizeof(*q));
+    if (q == NULL)
+        return _ENOMEM;
+    *q = (struct msg_queue) {
+        .id = rec.id, .key = rec.key, .uid = rec.uid, .gid = rec.gid, .cuid = rec.cuid, .cgid = rec.cgid,
+        .mode = (mode_t_) rec.mode, .qbytes = (size_t) rec.qbytes, .lspid = rec.lspid, .lrpid = rec.lrpid,
+        .stime = (time_t_) rec.stime, .rtime = (time_t_) rec.rtime, .ctime = (time_t_) rec.ctime,
+    };
+    list_init(&q->messages);
+    cond_init(&q->snd_cond);
+    cond_init(&q->rcv_cond);
+    list_add_tail(&ns->msg_queues, &q->qlist);  // a failure from here on is sysv_ckpt_discard's
+    for (uint32_t i = 0; i < rec.qnum; i++) {
+        int64_t type;
+        uint32_t size;
+        ckpt_blob_get(r, &type, sizeof(type));
+        ckpt_blob_get(r, &size, sizeof(size));
+        if (r->bad || size > MSGMAX_)
+            return _EINVAL;
+        struct msg_msg *msg = malloc(sizeof(*msg) + size);
+        if (msg == NULL)
+            return _ENOMEM;
+        msg->type = type;
+        msg->size = size;
+        ckpt_blob_get(r, msg->data, size);
+        list_add_tail(&q->messages, &msg->mlist);
+        q->cbytes += size;
+        q->qnum++;
+    }
+    return r->bad ? _EINVAL : 0;
+}
+
+int msg_ckpt_restore(struct ckpt_blob_rd *r) {
+    struct ipc_namespace *ns = &init_ipc_ns;
+    int32_t next_id;
+    uint32_t n_queues;
+    ckpt_blob_get(r, &next_id, sizeof(next_id));
+    ckpt_blob_get(r, &n_queues, sizeof(n_queues));
+    int err = r->bad ? _EINVAL : 0;
+    lock(&ns->msg_lock, 0);
+    for (uint32_t i = 0; i < n_queues && err == 0; i++)
+        err = msg_ckpt_restore_queue(r, ns);
+    if (err == 0 && next_id > ns->msg_next_id)
+        ns->msg_next_id = next_id;
+    unlock(&ns->msg_lock);
+    return err;
 }

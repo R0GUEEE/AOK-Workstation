@@ -319,15 +319,16 @@ static void exec_set_stack_limits(struct task *save, page_t stack_page) {
 // AT_HWCAP: on aarch64, advertise exactly the ISA features the JIT
 // implements, so libc/OpenSSL take their accelerated paths.
 //   FP(0) ASIMD(1) AES(3) PMULL(4) SHA1(5) SHA2(6) CRC32(7)
-//   ATOMICS(8) CPUID(11) LRCPC(15) SHA3(17) SHA512(21) ILRCPC(26),
-// matching
-// the ID registers gen.c serves. These hold on EVERY host device:
+//   ATOMICS(8) CPUID(11) ASIMDRDM(12) JSCVT(13) FCMA(14) LRCPC(15)
+//   SHA3(17) ASIMDDP(20) SHA512(21) ILRCPC(26) FLAGM(27),
+// matching the ID registers gen.c serves. These hold on EVERY host device:
 // CRC32 and SHA512 run as soft fallbacks where the host CPU lacks
 // the instruction (pre-A10 / pre-A13 — see gen.c's
 // arm64_probe_host_caps), the SHA3 ops are baseline NEON, the LSE
-// atomics run through C helpers, and LDAPR, LDAPUR and STLUR are a
-// plain access and a barrier. Deliberately NOT set: ASIMDDP (nothing
-// implements SDOT/UDOT yet). amd64 keeps 0 (that path
+// atomics run through C helpers, LDAPR, LDAPUR and STLUR are a
+// plain access and a barrier, and what is after v8.1 is made of v8.0
+// instructions (jit/guest-arm64/simd_ext.S). Not set: FPHP and ASIMDHP, the
+// half-precision arithmetic there is no gadget for. amd64 keeps 0 (that path
 // predates any x86 HWCAP need). Kept in sync with the ID_AA64ISAR0
 // and ISAR1 values.
 static qword_t exec_hwcap(void) {
@@ -339,8 +340,9 @@ static qword_t exec_hwcap(void) {
         // and MIDR itself was SIGILL.
         hwcap = (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) |
                 (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) |
-                (1u << 11) | (1u << 15) | (1u << 17) | (1u << 21) |
-                (1u << 26);
+                (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) |
+                (1u << 15) | (1u << 17) | (1u << 20) | (1u << 21) |
+                (1u << 26) | (1u << 27);
     // riscv64 COMPAT_HWCAP_ISA_*: one bit per ISA letter (bit = c-'a'):
     // rv64imafdcv. Linux has no bits here for the multi-letter extensions
     // (Zba/Zbb/Zbs/Zicond, Zvbb ...); those are in riscv_hwprobe and
@@ -365,10 +367,11 @@ static qword_t exec_hwcap(void) {
 // AT_HWCAP2: MOPS(43) on aarch64, the CPY/CPYF/SET memcpy and memset
 // instructions (jit/arm64_mops.c); glibc then picks __memcpy_mops
 // and friends. Matches ID_AA64ISAR2.MOPS in gen.c. ISH_MOPS=0 hides it.
+// Always: FLAGM2(7), FRINT(8) and I8MM(13).
 static qword_t exec_hwcap2(void) {
     qword_t hwcap2 = 0;
-    if (current->abi == GUEST_ABI_ARM64 && arm64_mops_advertised())
-        hwcap2 = 1ull << 43;
+    if (current->abi == GUEST_ABI_ARM64)
+        hwcap2 = (1u << 7) | (1u << 8) | (1u << 13) | (arm64_mops_advertised() ? 1ull << 43 : 0);
     if (current->abi == GUEST_ABI_PPC64)
         hwcap2 = 0x80000000u | 0x08000000u;
     return hwcap2;

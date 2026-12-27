@@ -1417,43 +1417,69 @@ int nlibc_getmntinfo(struct statfs **mntbufp, int flags) {
 // A host sleep parks the thread with nothing watching for signals, which is
 // the main reason `top` could not be quit: it spends almost all its time in a
 // one-second sleep between refreshes, so ^C had nowhere to land. Sleeping in
-// short slices with a checkpoint between them makes the wait interruptible
-// without changing what the program observes -- it still sleeps the requested
-// time, just in pieces.
-#define SC_SLEEP_SLICE_US 50000  // 50ms: responsive to a keypress, negligible overhead
+// short slices with a checkpoint between them makes the wait interruptible.
+#define SC_SLEEP_SLICE_NS 50000000L  // 50ms: responsive to a keypress, negligible overhead
 
-static int nlibc_sleep_us(uint64_t total_us) {
-    struct timespec slice;
-    while (total_us > 0) {
+// 0 once `req` has gone by. -1 once a handler has run, with what was left in
+// *left, as the kernel's nanosleep: a program that sleeps until a handler has
+// set its flag used to sleep on to the end.
+static int nlibc_sleep_for(struct timespec req, struct timespec *left) {
+    struct timespec deadline = timespec_add(timespec_now(CLOCK_MONOTONIC), req);
+    unsigned long handlers = nlibc_handlers_run();
+    for (;;) {
         native_checkpoint();     // may not return, if the signal is fatal
-        uint64_t chunk = total_us < SC_SLEEP_SLICE_US ? total_us : SC_SLEEP_SLICE_US;
-        slice.tv_sec = (time_t) (chunk / 1000000u);
-        slice.tv_nsec = (long) ((chunk % 1000000u) * 1000u);
-        nanosleep(&slice, NULL);
-        total_us -= chunk;
+        *left = timespec_subtract(deadline, timespec_now(CLOCK_MONOTONIC));
+        if (!timespec_positive(*left)) {
+            *left = (struct timespec) {0};
+            return 0;
+        }
+        if (nlibc_handlers_run() != handlers)
+            return -1;
+        struct timespec slice = *left;
+        bool last = slice.tv_sec == 0 && slice.tv_nsec <= SC_SLEEP_SLICE_NS;
+        if (!last)
+            slice = (struct timespec) {.tv_nsec = SC_SLEEP_SLICE_NS};
+        // Asleep to ps, top and the load average, like any other wait.
+        bool was_blocked = current != NULL && current->io_block;
+        if (current != NULL)
+            current->io_block = true;
+        if (last)
+            host_nanosleep_precise(slice, HOST_TIMER_SLACK_NS);
+        else
+            nanosleep(&slice, NULL);
+        if (current != NULL)
+            current->io_block = was_blocked;
     }
-    native_checkpoint();
-    return 0;
 }
 
 unsigned int nlibc_sleep(unsigned int seconds) {
-    nlibc_sleep_us((uint64_t) seconds * 1000000u);
-    return 0;
+    struct timespec left;
+    if (nlibc_sleep_for((struct timespec) {.tv_sec = (time_t) seconds}, &left) == 0)
+        return 0;
+    // Rounded as glibc and Darwin do; never 0, which says it was all slept.
+    unsigned int whole = (unsigned int) left.tv_sec + (left.tv_nsec >= 500000000);
+    return whole != 0 ? whole : 1;
 }
 
 int nlibc_usleep(unsigned int usec) {
-    return nlibc_sleep_us(usec);
+    struct timespec left;
+    if (nlibc_sleep_for((struct timespec) {.tv_sec = (time_t) (usec / 1000000u),
+                .tv_nsec = (long) (usec % 1000000u) * 1000}, &left) == 0)
+        return 0;
+    errno = EINTR;
+    return -1;
 }
 
 int nlibc_nanosleep(const struct timespec *req, struct timespec *rem) {
-    if (req == NULL) {
+    if (req == NULL || req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000) {
         errno = EINVAL;
         return -1;
     }
-    nlibc_sleep_us((uint64_t) req->tv_sec * 1000000u + (uint64_t) (req->tv_nsec / 1000));
-    if (rem != NULL) {
-        rem->tv_sec = 0;
-        rem->tv_nsec = 0;
-    }
-    return 0;
+    struct timespec left;
+    int res = nlibc_sleep_for(*req, &left);
+    if (rem != NULL)
+        *rem = left;
+    if (res < 0)
+        errno = EINTR;
+    return res;
 }

@@ -100,7 +100,8 @@ Memory that programs share is still shared, from build 578: anonymous, a
 file's, a `memfd`'s and System V segments, which keep their ids. (Before, each
 program got a copy of its own and never saw what the others wrote.) A file that
 was deleted while a program had it open comes back with its contents, up to
-1 GB each. System V semaphores and message queues do not come back.
+1 GB each. System V semaphores and message queues come back from build 579,
+with their ids and what was in them, except those of another IPC namespace.
 
 The system consoles are re-attached the same way, each to its own: a getty on
 `tty3` comes back on `tty3`, not alongside everything else on the console.

@@ -1261,6 +1261,23 @@ static int ckpt_save_locked(const char *host_path, unsigned flags) {
         }
     }
     if (err == 0 && w.err == 0) {
+        char *sysv;
+        size_t size;
+        int serr = sysv_ckpt_save(&sysv, &size);
+        if (serr == 0 && size > CKPT_SYSV_MAX) {
+            free(sysv);
+            serr = _E2BIG;
+        }
+        if (serr < 0) {
+            ckpt_refuse("could not write the semaphores and message queues (%d)", -serr);
+            err = serr;
+        } else {
+            wr(&w, sysv, size);
+            h.sysv_size = size;
+            free(sysv);
+        }
+    }
+    if (err == 0 && w.err == 0) {
         int terr = ckpt_tmpfs_save(&w, snap.tasks[0], &h.n_tmpfs);
         if (terr < 0) {
             ckpt_refuse("could not write the tmpfs contents (%d)", -terr);

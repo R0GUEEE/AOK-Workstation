@@ -67,8 +67,10 @@ gids and pids as that namespace has them.
   is handed to the daemon as it is. It is enforced only for a daemon that asks
   for `FUSE_CAP_POSIX_ACL`, as fuse-overlayfs does; for any other only the mode
   counts. A daemon that answers `ENOSYS` is not asked again.
-- **Modes are always checked**, as if every mount had `default_permissions`. On
-  Linux a mount without it leaves that to the daemon.
+- **The daemon says who may do what** (after build 578), as on Linux, so with
+  `sshfs` it is the server that lets you open a file or refuses. With
+  `-o default_permissions`, or a daemon that asks for ACLs, the file modes you see
+  are what counts. Up to 578 they counted on every mount.
 - **fuse-overlayfs works** (after build 578). For layers, the kernel's own
   overlay is faster and needs no daemon: `mount -t overlay`
   ([namespaces](namespaces.md)).

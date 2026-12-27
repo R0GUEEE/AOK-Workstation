@@ -21,6 +21,7 @@
 #include "kernel/ipc_ns.h"
 #include "fs/proc.h"
 #include "kernel/task.h"
+#include "kernel/anonfd_ckpt.h"
 #include "util/list.h"
 #include "util/sync.h"
 
@@ -618,6 +619,23 @@ int_t sys_semctl_guest(int_t semid, int_t semnum, int_t cmd, guest_addr_t arg) {
     return _EINVAL;
 }
 
+// Whether it changed any.
+static bool sem_undo_apply(struct sem_set *set, const struct sem_undo *undo) {
+    bool changed = false;
+    for (unsigned i = 0; i < set->nsems; i++) {
+        if (undo->adj[i] == 0)
+            continue;
+        sdword_t val = (sdword_t) set->sems[i].val + undo->adj[i];
+        if (val < 0)
+            val = 0; // Linux clamps
+        if (val > SEMVMX_)
+            val = SEMVMX_;
+        set->sems[i].val = (word_t) val;
+        changed = true;
+    }
+    return changed;
+}
+
 // Applies and drops a thread group's SEM_UNDO adjustments to the semaphores of
 // `ns`. Called from exit_tgroup() when the last thread of the group exits, and
 // from unshare(CLONE_SYSVSEM or CLONE_NEWIPC).
@@ -630,17 +648,7 @@ void sysv_sem_exit(struct ipc_namespace *ns, struct tgroup *group) {
         list_for_each_entry_safe(&set->undos, undo, utmp, ulist) {
             if (undo->group != group)
                 continue;
-            for (unsigned i = 0; i < set->nsems; i++) {
-                if (undo->adj[i] == 0)
-                    continue;
-                sdword_t val = (sdword_t) set->sems[i].val + undo->adj[i];
-                if (val < 0)
-                    val = 0; // Linux clamps
-                if (val > SEMVMX_)
-                    val = SEMVMX_;
-                set->sems[i].val = (word_t) val;
-                changed = true;
-            }
+            changed |= sem_undo_apply(set, undo);
             list_remove(&undo->ulist);
             free(undo->adj);
             free(undo);
@@ -699,4 +707,118 @@ void sem_ns_teardown(struct ipc_namespace *ns) {
         sem_set_maybe_free(set);
     }
     unlock(&ns->sem_lock);
+}
+
+// ---- checkpoint (kernel/sysvipc.h) -----------------------------------------
+//
+//   int32 next_id, uint32 n_sets
+//   n_sets x { struct sem_ckpt, nsems x { uint32 val, int32 last_pid },
+//              n_undos x { uint32 tgid, nsems x int16 adj } }
+
+struct sem_ckpt {
+    int32_t id;
+    uint32_t key, uid, gid, cuid, cgid, mode, nsems, n_undos, reserved;
+    int64_t otime, ctime;
+};
+
+void sem_ckpt_save(struct ckpt_blob *b) {
+    struct ipc_namespace *ns = &init_ipc_ns;
+    lock(&ns->sem_lock, 0);
+    int32_t next_id = ns->sem_next_id;
+    uint32_t n_sets = 0;
+    struct sem_set *set;
+    list_for_each_entry(&ns->sem_sets, set, slist)
+        n_sets += !set->removed;
+    ckpt_blob_put(b, &next_id, sizeof(next_id));
+    ckpt_blob_put(b, &n_sets, sizeof(n_sets));
+    list_for_each_entry(&ns->sem_sets, set, slist) {
+        if (set->removed)
+            continue;
+        struct sem_ckpt rec = {
+            .id = set->id, .key = set->key, .uid = set->uid, .gid = set->gid, .cuid = set->cuid,
+            .cgid = set->cgid, .mode = set->mode, .nsems = set->nsems, .otime = set->otime, .ctime = set->ctime,
+        };
+        struct sem_undo *undo;
+        list_for_each_entry(&set->undos, undo, ulist)
+            rec.n_undos++;
+        ckpt_blob_put(b, &rec, sizeof(rec));
+        for (unsigned i = 0; i < set->nsems; i++) {
+            uint32_t val = set->sems[i].val;
+            int32_t last_pid = set->sems[i].last_pid;
+            ckpt_blob_put(b, &val, sizeof(val));
+            ckpt_blob_put(b, &last_pid, sizeof(last_pid));
+        }
+        list_for_each_entry(&set->undos, undo, ulist) {
+            uint32_t tgid = (uint32_t) undo->group->leader->pid;
+            ckpt_blob_put(b, &tgid, sizeof(tgid));
+            ckpt_blob_put(b, undo->adj, set->nsems * sizeof(*undo->adj));
+        }
+    }
+    unlock(&ns->sem_lock);
+}
+
+static int sem_ckpt_restore_set(struct ckpt_blob_rd *r, struct ipc_namespace *ns,
+        struct tgroup *(*group_of)(void *, uint32_t), void *ctx) {
+    struct sem_ckpt rec;
+    ckpt_blob_get(r, &rec, sizeof(rec));
+    if (r->bad || rec.nsems == 0 || rec.nsems > SEMMSL_)
+        return _EINVAL;
+    struct sem_set *set = calloc(1, sizeof(*set));
+    struct sem_entry *sems = set == NULL ? NULL : calloc(rec.nsems, sizeof(*sems));
+    if (sems == NULL) {
+        free(set);
+        return _ENOMEM;
+    }
+    *set = (struct sem_set) {
+        .id = rec.id, .key = rec.key, .uid = rec.uid, .gid = rec.gid, .cuid = rec.cuid, .cgid = rec.cgid,
+        .mode = (mode_t_) rec.mode, .nsems = rec.nsems, .otime = (time_t_) rec.otime,
+        .ctime = (time_t_) rec.ctime, .sems = sems,
+    };
+    list_init(&set->undos);
+    cond_init(&set->cond);
+    list_add_tail(&ns->sem_sets, &set->slist);  // a failure from here on is sysv_ckpt_discard's
+    for (unsigned i = 0; i < rec.nsems; i++) {
+        uint32_t val;
+        int32_t last_pid;
+        ckpt_blob_get(r, &val, sizeof(val));
+        ckpt_blob_get(r, &last_pid, sizeof(last_pid));
+        sems[i].val = (word_t) (val > SEMVMX_ ? SEMVMX_ : val);
+        sems[i].last_pid = last_pid;
+    }
+    for (uint32_t n = 0; n < rec.n_undos && !r->bad; n++) {
+        uint32_t tgid;
+        ckpt_blob_get(r, &tgid, sizeof(tgid));
+        struct sem_undo *undo = malloc(sizeof(*undo));
+        int16_t *adj = undo == NULL ? NULL : calloc(rec.nsems, sizeof(*adj));
+        if (adj == NULL) {
+            free(undo);
+            return _ENOMEM;
+        }
+        ckpt_blob_get(r, adj, rec.nsems * sizeof(*adj));
+        *undo = (struct sem_undo) {.group = group_of(ctx, tgid), .adj = adj};
+        if (undo->group != NULL) {
+            list_add_tail(&set->undos, &undo->ulist);
+        } else {
+            sem_undo_apply(set, undo);
+            free(adj);
+            free(undo);
+        }
+    }
+    return r->bad ? _EINVAL : 0;
+}
+
+int sem_ckpt_restore(struct ckpt_blob_rd *r, struct tgroup *(*group_of)(void *, uint32_t), void *ctx) {
+    struct ipc_namespace *ns = &init_ipc_ns;
+    int32_t next_id;
+    uint32_t n_sets;
+    ckpt_blob_get(r, &next_id, sizeof(next_id));
+    ckpt_blob_get(r, &n_sets, sizeof(n_sets));
+    int err = r->bad ? _EINVAL : 0;
+    lock(&ns->sem_lock, 0);
+    for (uint32_t i = 0; i < n_sets && err == 0; i++)
+        err = sem_ckpt_restore_set(r, ns, group_of, ctx);
+    if (err == 0 && next_id > ns->sem_next_id)
+        ns->sem_next_id = next_id;
+    unlock(&ns->sem_lock);
+    return err;
 }
